@@ -13,7 +13,13 @@
 2. **SEO 补全**:加 `canonical` 与 `og:url` = `https://memorysql.top/`,`og:image` 改绝对地址(`https://memorysql.top/assets/02-sessions.png`)—— 相对路径在分享卡片里不解析。
 3. **`tools/website/DEPLOY.md` 重写第 3 步**:原「第 3 步过渡域名 + 第 4 步切主域名」合并成一步「nginx 反代(主域名 memorysql.top)」,顺序 DNS → vhost → certbot → 验收五条。顺手给 nginx 段补 `proxy_buffering off` + `proxy_read_timeout 300s`(**100MB 级安装包经 `/dl` 流式转发时,nginx 默认 60s 读超时与缓冲会掐断/拖慢**)。
 
-**部署命令(未执行,待用户在服务器操作)**:DNS `@`/`www` → ECS → nginx vhost(`server_name memorysql.top www.memorysql.top`)→ `certbot --nginx -d memorysql.top -d www.memorysql.top` → 跑验收五条(health / 首页 / api/download / dl 大文件 HEAD / 目录穿越必须 403/404)。页脚与 SEO 改动只需 `git pull`,html 是 no-cache,刷新即生效。
+**部署命令(已执行,2026-12-02 晚)**:DNS `@`/`www` → ECS(DoH 实测均解析到 121.199.68.192)→ 服务器 `git pull`(**github.com git 链路又卡住,5 次重试全超时** → 改走 `git bundle` 增量:本机 `git bundle create x.bundle 82f6706..main` + scp + `git fetch bundle main:refs/remotes/bundle/main` + `merge --ff-only`)→ pm2 起 `msql-website` → nginx vhost + reload → `certbot --nginx -d memorysql.top -d www.memorysql.top`(**签发成功,至 2027-03-02**)→ 验收全绿:health/首页/api/download/`/dl` HEAD 均 200,目录穿越 400,`www` 200,HTTP 301→HTTPS。
+
+**⚠️ 部署中发现的关键问题:回源两条链路都不可靠。** `/dl` 首次实现是「服务端流式转发」,实测 **59KB/s**(100MB 包要半小时)。逐项测速定位:`gh-proxy` 62KB/s 或直接超时、**直连 github 资产 CDN(`release-assets.githubusercontent.com`)完全超时**(与 git 链路同一个坑)、而 **服务器→npmmirror 7.6MB/s** —— 结论是**服务器出网带宽没问题,是到 GitHub 的两条路径都不通**。另测:`本机→服务器上行 30MB/s`、`本机直连 GitHub 257KB/s`(比本机走 gh-proxy 的 54KB/s 还快)。
+
+**解决方案:本地缓存优先。** `/dl` 改为两级取源 —— `DL_CACHE_DIR`(`/var/www/msql-downloads`)命中直接发文件(实测 **23.4MB/s**,比回源快 400 倍),未命中才回源。配套 `scripts/sync-downloads.mjs`:本机按 release 清单下载资产(直连失败切镜像、已存在且大小一致跳过),再 scp 上传(100MB 上传 3.9s)。`/health` 增加 `dlCacheDir`/`dlCachedFiles` 两个字段 —— **缓存目录空必须一眼看得出**,否则全部静默落入 60KB/s 回源。
+
+**运维约定**:pm2 启动**必须**带 `DL_CACHE_DIR` 环境变量前缀(别用 `pm2 --env`,会静默丢),`pm2 save` 固化;发版后三步 = `gen-releases-json.mjs` → `sync-downloads.mjs` → scp 上传。漏了同步不会报错,只是新资产下载退回 60KB/s。
 
 **已过时的过渡方案**:`site.logic-yjb.top` 若已部署,可 301 到主域名后保留,或直接摘掉 vhost(摘时备份别放 `sites-enabled/`)。
 
