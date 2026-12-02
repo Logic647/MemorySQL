@@ -1,0 +1,50 @@
+{
+  "generatedAt": "2026-11-09T15:16:37.521Z",
+  "version": "0.7.4",
+  "publishedAt": "2026-11-07T13:09:43Z",
+  "releaseUrl": "https://github.com/Logic647/MemorySQL/releases/tag/v0.7.4",
+  "assets": [
+    {
+      "name": "MemorySQL-0.7.4-arm64.dmg",
+      "size": 119320683,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.4/MemorySQL-0.7.4-arm64.dmg",
+      "kind": "dmg",
+      "arch": "arm64"
+    },
+    {
+      "name": "MemorySQL-0.7.4-x64.dmg",
+      "size": 123222658,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.4/MemorySQL-0.7.4-x64.dmg",
+      "kind": "dmg",
+      "arch": "x64"
+    },
+    {
+      "name": "MemorySQL-0.7.4.AppImage",
+      "size": 126101423,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.4/MemorySQL-0.7.4.AppImage",
+      "kind": "appimage",
+      "arch": null
+    },
+    {
+      "name": "memorysql-0.7.4.tar.gz",
+      "size": 120064901,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.4/memorysql-0.7.4.tar.gz",
+      "kind": "targz",
+      "arch": null
+    },
+    {
+      "name": "MemorySQL-Setup-0.7.4.exe",
+      "size": 104354910,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.4/MemorySQL-Setup-0.7.4.exe",
+      "kind": "installer",
+      "arch": null
+    },
+    {
+      "name": "memorysql_0.7.4_amd64.deb",
+      "size": 100743124,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.4/memorysql_0.7.4_amd64.deb",
+      "kind": "deb",
+      "arch": null
+    }
+  ]
+}

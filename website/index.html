@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="no-js">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>MemorySQL:面向个人开发者的本地优先 AI agent 知识库</title>
+<meta name="description" content="MemorySQL 自动捕获 13 家 AI agent 的会话,维护记忆画像与项目状态,并在本机提供 MCP 服务端;任何 agent 一次调用即接回全部上下文。数据 100% 存本机,Windows、macOS、Linux。" />
+<meta property="og:title" content="MemorySQL:agent 通过 MCP「连接即续接」" />
+<meta property="og:description" content="本地优先的个人 AI agent 知识库:会话自动捕获、记忆画像、项目滚动总结、MCP 续接包。数据 100% 本地。" />
+<meta property="og:image" content="https://memorysql.top/assets/02-sessions.png" />
+<meta property="og:url" content="https://memorysql.top/" />
+<meta property="og:type" content="website" />
+<link rel="canonical" href="https://memorysql.top/" />
+<link rel="icon" type="image/png" href="assets/icon.png" />
+<script>document.documentElement.classList.replace('no-js','js')</script>
+<style>
+/* ============================================================
+   MemorySQL 官网 — 单页,零外部依赖(无 CDN 字体/框架)
+   亮色主题;indigo 单强调色(品牌色,取自应用图标)
+   动效:入场/滚动渐现走 IntersectionObserver + CSS transition,
+        全部在 prefers-reduced-motion 下退化为静态
+   圆角体系:卡片 16px / 按钮 10px / chip 8px / pill 全圆
+   ============================================================ */
+:root{
+  --bg:#ffffff; --bg-soft:#fafafa;
+  --border:#e4e4e7; --border-strong:#d4d4d8;
+  --fg:#18181b; --fg-2:#52525b; --fg-3:#8b8b94;
+  --accent:#4f46e5; --accent-deep:#4338ca;
+  --accent-soft:#eef2ff; --accent-line:#c7d2fe;
+  --shadow-sm:0 1px 2px rgba(24,24,27,.05);
+  --shadow-lift:0 2px 6px rgba(24,24,27,.06),0 16px 40px -20px rgba(79,70,229,.22);
+  --radius:16px;
+  --mono:'JetBrains Mono','Cascadia Code',Consolas,'Courier New',monospace;
+  --ease:cubic-bezier(.16,1,.3,1);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;-webkit-font-smoothing:antialiased}
+body{
+  margin:0;background:var(--bg);color:var(--fg);
+  font:15.5px/1.7 -apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',system-ui,sans-serif;
+}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+/* height:auto 必需:HTML 写了 width/height 属性,只给 max-width 的话宽度被夹住、
+   高度仍按属性渲染 → 图片被压扁(实测 1360x860 的图渲染成 960x860) */
+img{max-width:100%;height:auto}
+.wrap{max-width:1080px;margin:0 auto;padding:0 24px}
+h2{font-size:28px;font-weight:700;letter-spacing:-.015em;line-height:1.3;margin:0 0 8px}
+.sub{color:var(--fg-2);max-width:620px;margin:0 0 36px;font-size:15px}
+section{padding:72px 0 6px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+
+/* ── 动效底座 ── */
+@media (prefers-reduced-motion: no-preference){
+  html.js .reveal{
+    opacity:0;transform:translateY(18px);
+    transition:opacity .7s var(--ease),transform .7s var(--ease);
+    transition-delay:var(--d,0s);
+  }
+  html.js .reveal.in{opacity:1;transform:none}
+}
+@media (prefers-reduced-motion: reduce){
+  html{scroll-behavior:auto}
+  html.js .reveal{opacity:1;transform:none;transition:none}
+}
+
+/* ── 导航 ── */
+#nav-sentinel{position:absolute;top:0;height:1px;width:1px}
+.nav{
+  position:sticky;top:0;z-index:50;
+  background:rgba(255,255,255,.82);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border-bottom:1px solid transparent;transition:border-color .25s,box-shadow .25s;
+}
+.nav.scrolled{border-bottom-color:var(--border);box-shadow:0 1px 12px rgba(24,24,27,.05)}
+.nav .wrap{display:flex;align-items:center;gap:22px;height:64px}
+.nav .brand{display:flex;align-items:center;gap:10px;font-weight:700;color:var(--fg);font-size:16px}
+.nav .brand:hover{text-decoration:none}
+.nav .brand img{width:28px;height:28px;border-radius:8px}
+.nav .links{display:flex;gap:22px;margin-left:auto;font-size:14px}
+.nav .links a{color:var(--fg-2)}
+.nav .links a:hover{color:var(--fg);text-decoration:none}
+.nav .gh{display:inline-flex;align-items:center;gap:6px}
+@media(max-width:760px){.nav .links a:not(.keep){display:none}}
+
+/* ── Hero ── */
+.hero{padding:96px 0 8px;text-align:center}
+.hero h1{
+  font-size:clamp(34px,5.6vw,56px);font-weight:800;letter-spacing:-.02em;line-height:1.15;
+  margin:22px auto 16px;max-width:760px;
+}
+.hero .lede{max-width:620px;margin:0 auto;color:var(--fg-2);font-size:16.5px}
+.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin:30px 0 10px}
+.btn{
+  display:inline-flex;align-items:center;gap:8px;border-radius:10px;cursor:pointer;
+  font-size:15px;font-weight:600;padding:12px 22px;transition:transform .15s var(--ease),box-shadow .15s,background .15s;
+  text-decoration:none!important;
+}
+.btn:active{transform:scale(.98)}
+.btn.primary{background:var(--accent);color:#fff;box-shadow:0 1px 2px rgba(79,70,229,.4),0 8px 24px -8px rgba(79,70,229,.45)}
+.btn.primary:hover{background:var(--accent-deep);text-decoration:none!important}
+.btn.ghost{border:1px solid var(--border-strong);color:var(--fg);background:var(--bg)}
+.btn.ghost:hover{border-color:var(--accent);color:var(--accent)}
+.btn svg{width:18px;height:18px}
+.btn .ver{font-size:11.5px;font-weight:600;background:rgba(255,255,255,.2);border-radius:999px;padding:2px 9px}
+.btn .ver.unknown{display:none}
+.trust{font-size:13px;color:var(--fg-3);margin-top:2px}
+.alt-links{font-size:13.5px;color:var(--fg-3);margin:0 0 6px}
+.shot{
+  border:1px solid var(--border);border-radius:var(--radius);display:block;width:100%;
+  background:var(--bg);box-shadow:var(--shadow-lift);
+}
+
+/* ── Agent 药丸墙 ── */
+.sec-soft{background:var(--bg-soft);border-top:1px solid var(--border);border-bottom:1px solid var(--border);padding:72px 0;margin-top:72px}
+.pills{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;max-width:860px;margin:0 auto}
+.chip{
+  font-size:13.5px;font-weight:550;color:var(--fg-2);
+  border:1px solid var(--border);border-radius:999px;padding:8px 18px;background:var(--bg);
+  transition:border-color .15s,color .15s,transform .15s var(--ease),box-shadow .15s;
+}
+.chip:hover{border-color:var(--accent-line);color:var(--accent);transform:translateY(-2px);box-shadow:var(--shadow-sm)}
+.pills-note{font-size:13px;color:var(--fg-3);text-align:center;margin:18px 0 0}
+
+/* ── 截图(单列通栏,不再两联挤放) ── */
+.shot-stack{display:grid;gap:40px}
+.cap{font-size:13px;color:var(--fg-3);margin:12px 2px 0;line-height:1.6}
+.cap b{color:var(--fg-2);font-weight:600}
+
+/* ── Bento 特性 ── */
+.bento{display:grid;grid-template-columns:repeat(6,1fr);gap:16px}
+.cell{
+  border:1px solid var(--border);border-radius:var(--radius);background:var(--bg);
+  padding:24px;transition:transform .2s var(--ease),box-shadow .2s;
+}
+.cell:hover{transform:translateY(-2px);box-shadow:var(--shadow-lift)}
+.cell h3{font-size:16.5px;font-weight:700;margin:0 0 8px;letter-spacing:-.01em}
+.cell p{margin:0;font-size:13.5px;color:var(--fg-2);line-height:1.7}
+.cell-a{grid-column:span 4;background:linear-gradient(135deg,#eef2ff,#f5f3ff);border-color:var(--accent-line)}
+.cell-b{grid-column:span 2;background:var(--bg-soft)}
+.cell-s{grid-column:span 3}
+@media(max-width:900px){
+  .cell-a,.cell-b,.cell-s{grid-column:span 6}
+}
+/* 续接包示意流 */
+.flow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:16px 0 14px}
+.flow .chip{padding:6px 13px;font-size:12.5px;font-family:var(--mono)}
+.flow .arr{color:var(--fg-3);display:inline-flex}
+.flow .arr svg{width:16px;height:16px}
+.flow .core{
+  font-weight:650;font-size:12.5px;color:var(--accent);background:var(--bg);
+  border:1.5px solid var(--accent);border-radius:999px;padding:6px 14px;
+}
+/* 检索示意 */
+.qline{
+  font-family:var(--mono);font-size:12px;color:var(--fg);background:var(--bg);
+  border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin:14px 0 12px;
+  overflow-x:auto;white-space:nowrap;scrollbar-width:none;
+}
+.qline::-webkit-scrollbar{display:none}
+.qline .fn{color:var(--accent)}
+.qline .str{color:#0e9f6e}
+.tags{display:flex;gap:8px;flex-wrap:wrap}
+.tag{font-size:12px;font-weight:550;color:var(--fg-2);background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:5px 11px}
+
+/* ── MCP 工具 ── */
+.tools{display:grid;grid-template-columns:1fr 1fr;gap:0 40px;border-top:1px solid var(--border)}
+.tool{display:flex;gap:14px;align-items:baseline;padding:13px 4px;border-bottom:1px solid var(--border)}
+.tool .n{font-family:var(--mono);font-size:13px;color:var(--accent);font-weight:600;white-space:nowrap}
+.tool .d{font-size:13.5px;color:var(--fg-2)}
+@media(max-width:700px){.tools{grid-template-columns:1fr}}
+
+/* ── 快速开始 ── */
+.steps{display:grid;gap:0;max-width:720px}
+.step{display:flex;gap:16px;position:relative;padding-bottom:28px}
+.step:last-child{padding-bottom:0}
+.step::before{
+  content:"";position:absolute;left:15px;top:36px;bottom:6px;width:2px;background:var(--border);
+}
+.step:last-child::before{display:none}
+.step .num{
+  flex:none;width:32px;height:32px;border-radius:10px;background:var(--accent-soft);
+  border:1px solid var(--accent-line);color:var(--accent);
+  font-weight:700;font-size:14px;display:flex;align-items:center;justify-content:center;
+  position:relative;z-index:1;
+}
+.step .t{font-weight:700;font-size:15.5px;margin-bottom:4px}
+.step .d{font-size:14px;color:var(--fg-2)}
+code,.inline-code{
+  font-family:var(--mono);font-size:12.5px;background:var(--bg-soft);
+  border:1px solid var(--border);border-radius:6px;padding:1.5px 7px;color:var(--fg);
+}
+
+/* ── 下载区 ── */
+.dl-head{display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:14px}
+.dl-ver{font-size:14px;color:var(--fg-2);margin:2px 0 0}
+.dl-ver b{color:var(--fg)}
+.dl-ver .stale-note{color:#b45309}
+.plat{scroll-margin-top:84px}
+.plat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-top:24px}
+.plat{padding:22px}
+.plat h4{margin:0 0 4px;font-size:16px;font-weight:700}
+.plat .hint{font-size:12.5px;color:var(--fg-3);margin:0 0 14px}
+.dl-row{display:flex;align-items:center;gap:10px;padding:10px 2px;border-top:1px solid var(--border)}
+.dl-row:first-of-type{border-top:none}
+.dl-row .fname{font-family:var(--mono);font-size:12px;color:var(--fg);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dl-row .fsize{font-size:11.5px;color:var(--fg-3);flex:none;font-variant-numeric:tabular-nums}
+.dl-row a{font-size:13px;font-weight:600;flex:none}
+.dl-row .pending{font-size:12px;color:var(--fg-3)}
+.pkg{
+  margin-top:20px;background:var(--bg-soft);border:1px solid var(--border);border-radius:var(--radius);
+  padding:20px 22px;
+}
+.pkg h4{margin:0 0 12px;font-size:14.5px}
+.cmdline{
+  display:flex;align-items:center;gap:10px;background:var(--bg);border:1px solid var(--border);
+  border-radius:10px;padding:10px 12px;margin-bottom:8px;
+}
+.cmdline code{font-family:var(--mono);font-size:12.5px;color:var(--fg);flex:1;overflow-x:auto;white-space:nowrap;background:none;border:none;padding:0;scrollbar-width:none}
+.cmdline code::-webkit-scrollbar{display:none}
+.cmdline button{
+  flex:none;display:inline-flex;align-items:center;gap:5px;
+  background:var(--bg);border:1px solid var(--border-strong);color:var(--fg-2);
+  border-radius:7px;font-size:12px;padding:5px 11px;cursor:pointer;font-family:inherit;
+  transition:border-color .15s,color .15s;
+}
+.cmdline button:hover{color:var(--accent);border-color:var(--accent)}
+.cmdline button svg{width:13px;height:13px}
+.pkg .note{font-size:12px;color:var(--fg-3);margin-top:8px}
+.dl-foot{font-size:13.5px;color:var(--fg-3);margin-top:20px;line-height:1.8}
+
+/* ── 隐私 ── */
+.privacy{
+  border:1px solid var(--border);border-left:3px solid #b45309;border-radius:var(--radius);
+  background:var(--bg-soft);padding:18px 22px;font-size:14px;color:var(--fg-2);line-height:1.8;
+  display:flex;gap:14px;align-items:flex-start;
+}
+.privacy svg{width:20px;height:20px;flex:none;color:#b45309;margin-top:3px}
+.privacy b{color:var(--fg)}
+/* 明细条 */
+.details{display:grid;grid-template-columns:repeat(4,1fr);gap:24px;border-top:1px solid var(--border);margin-top:64px;padding-top:36px}
+.details .it .k{font-size:14px;font-weight:650;margin-bottom:4px}
+.details .it .v{font-size:13px;color:var(--fg-2);line-height:1.65}
+@media(max-width:900px){.details{grid-template-columns:1fr 1fr}}
+@media(max-width:560px){.details{grid-template-columns:1fr}}
+
+footer{border-top:1px solid var(--border);margin-top:76px;padding:28px 0 36px}
+footer .wrap{display:flex;gap:18px;flex-wrap:wrap;align-items:center;font-size:13px;color:var(--fg-3)}
+footer a{color:var(--fg-2);display:inline-flex;align-items:center;gap:5px}
+footer svg{width:15px;height:15px}
+footer .spacer{flex:1}
+footer #icp{color:var(--fg-3);font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+
+<!-- 内联图标(来源:GitHub 官方 mark;download/copy/check/shield/arrow 为 MIT 的 Tabler 路径) -->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+  <symbol id="i-github" viewBox="0 0 24 24">
+    <path fill="currentColor" d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/>
+  </symbol>
+  <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/>
+  </symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>
+  </symbol>
+  <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5 12l5 5L20 7"/>
+  </symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3a12 12 0 0 0 8.5 3A12 12 0 0 1 12 21a12 12 0 0 1-8.5-15A12 12 0 0 0 12 3"/>
+  </symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5 12h14"/><path d="M13 18l6-6-6-6"/>
+  </symbol>
+</svg>
+
+<div id="nav-sentinel"></div>
+<nav class="nav">
+  <div class="wrap">
+    <a class="brand" href="#">
+      <img src="assets/icon.png" alt="MemorySQL" width="28" height="28" />
+      MemorySQL
+    </a>
+    <div class="links">
+      <a href="#capture">会话捕获</a>
+      <a href="#showcase">界面</a>
+      <a href="#features">特性</a>
+      <a href="#mcp">MCP 工具</a>
+      <a href="#quickstart">快速开始</a>
+      <a href="#download">下载</a>
+      <a class="keep gh" href="https://github.com/Logic647/MemorySQL" target="_blank" rel="noopener">
+        <svg width="16" height="16"><use href="#i-github"/></svg>GitHub
+      </a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero wrap">
+  <h1 class="reveal">换个 agent,上下文不断线</h1>
+  <p class="lede reveal" style="--d:.06s">
+    MemorySQL 自动捕获 13 家 agent 的会话,维护你的记忆画像与项目状态;
+    任何 agent 连上本机 MCP 服务,一次调用接回全部上下文。
+  </p>
+  <div class="cta reveal" style="--d:.12s">
+    <a class="btn primary" id="dl-main" href="#download">
+      <svg><use href="#i-download"/></svg>下载 Windows 安装包
+      <span class="ver unknown" id="ver-chip">v</span>
+    </a>
+    <a class="btn ghost" href="https://github.com/Logic647/MemorySQL" target="_blank" rel="noopener">
+      <svg><use href="#i-github"/></svg>GitHub
+    </a>
+  </div>
+  <p class="alt-links reveal" style="--d:.18s">
+    其他平台:<a href="#dl-mac">macOS</a> · <a href="#dl-linux">Linux</a>
+  </p>
+  <p class="trust reveal" style="--d:.22s">除 LLM API 外零服务器依赖,语义检索全程离线</p>
+</header>
+
+<main>
+
+  <section id="capture" class="sec-soft">
+    <div class="wrap">
+      <h2 class="reveal">13 家 agent,开箱即捕获</h2>
+      <p class="sub reveal" style="--d:.06s">增量监听、零手动操作、默认全开。装完即自动入库,按项目分组、全文本地可搜。</p>
+      <div class="pills">
+        <span class="chip reveal" style="--d:.02s">Codex</span>
+        <span class="chip reveal" style="--d:.05s">ZCode</span>
+        <span class="chip reveal" style="--d:.08s">Claude Code</span>
+        <span class="chip reveal" style="--d:.11s">Hermes</span>
+        <span class="chip reveal" style="--d:.14s">Gemini</span>
+        <span class="chip reveal" style="--d:.17s">Cursor</span>
+        <span class="chip reveal" style="--d:.20s">OpenCode</span>
+        <span class="chip reveal" style="--d:.23s">Qwen Code</span>
+        <span class="chip reveal" style="--d:.26s">Kimi CLI</span>
+        <span class="chip reveal" style="--d:.29s">CodeBuddy Code</span>
+        <span class="chip reveal" style="--d:.32s">WorkBuddy</span>
+        <span class="chip reveal" style="--d:.35s">Qoder</span>
+        <span class="chip reveal" style="--d:.38s">DeepSeek Harness</span>
+      </div>
+      <p class="pills-note reveal" style="--d:.42s">子代理会话自动折叠在父会话之下,不挤占列表;每条会话并排显示「开始」与「最后」时间。</p>
+    </div>
+  </section>
+
+  <section id="showcase">
+    <div class="wrap">
+      <h2 class="reveal">会话库,一眼分清「还在聊」和「已结束」</h2>
+      <p class="sub reveal" style="--d:.06s">以下截图为应用内虚构的演示数据,不含任何真实记录,可直接公开。</p>
+      <div class="shot-stack">
+        <div class="reveal">
+          <img class="shot" src="assets/02-sessions.png?v=light1" width="1360" height="860" loading="lazy" alt="会话库:多家 agent 的会话按项目分组" />
+          <p class="cap"><b>会话库</b>:13 家 agent 的会话自动入库,按项目分组、全文本地可搜;子代理会话折叠在父会话下。</p>
+        </div>
+        <div class="reveal">
+          <img class="shot" src="assets/03-session-detail.png?v=light1" width="1360" height="860" loading="lazy" alt="会话详情:完整消息时间线" />
+          <p class="cap"><b>会话详情</b>:完整消息时间线,用户、助手、工具分色;可按需回读更早的消息。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="features" class="sec-soft">
+    <div class="wrap">
+      <h2 class="reveal">为「续接」而生的核心能力</h2>
+      <p class="sub reveal" style="--d:.06s">一切功能皆插件:捕获、检索、记忆、MCP 跑在同一套协议上,外部插件与内置插件走完全相同的加载协议。</p>
+      <div class="bento">
+        <div class="cell cell-a reveal">
+          <h3>MCP 续接包</h3>
+          <p>画像、长期记忆、项目状态、最近会话、上一棒交接摘要,一次 <code>memory_get_context</code> 全部拉回。协议层自带调用时机说明,agent 会主动查记忆、记决策、做收工汇报。</p>
+          <div class="flow" aria-label="agent 连接 MemorySQL 续接上下文的示意">
+            <span class="chip">Codex</span>
+            <span class="chip">ZCode</span>
+            <span class="chip">Claude Code</span>
+            <span class="chip">+10</span>
+            <span class="arr"><svg><use href="#i-arrow"/></svg></span>
+            <span class="core">MemorySQL</span>
+            <span class="arr"><svg><use href="#i-arrow"/></svg></span>
+            <span class="chip">上下文就位</span>
+          </div>
+          <p>连接向导对 13 家 agent 一键写入配置,写完自动回读校验;还可把使用规则写进 agent 自己读的规则文件。</p>
+        </div>
+        <div class="cell cell-b reveal" style="--d:.08s">
+          <h3>全文 + 语义检索</h3>
+          <div class="qline"><span class="fn">memory_search</span>({ query: <span class="str">"并发怎么定的"</span> })</div>
+          <p>FTS5 trigram 中文全文检索;概念性提问字面搜不到,本地语义模型补足召回。</p>
+          <div class="tags">
+            <span class="tag">trigram 全文</span>
+            <span class="tag">bge-small-zh</span>
+            <span class="tag">全程离线</span>
+          </div>
+        </div>
+        <div class="cell cell-s reveal">
+          <h3>项目滚动总结</h3>
+          <p>定期把新会话总结成摘要、待办、决策,agent 读一份就接手,不必翻大量历史会话。默认关闭,素材先脱敏再发送。</p>
+        </div>
+        <div class="cell cell-s reveal" style="--d:.08s">
+          <h3>记忆治理</h3>
+          <p>画像、偏好、事实、决策分类管理;收工汇报先落候选,人工确认后才进正式记忆,带冲突检测与续接链。</p>
+        </div>
+        <div class="cell cell-s reveal">
+          <h3>托盘常驻 + 全局秒搜</h3>
+          <p>关窗即驻留托盘,MCP 保持在线;任意界面按 <code>Alt+Shift+M</code> 唤起秒搜,秒级回到任何一段对话。</p>
+        </div>
+        <div class="cell cell-s reveal" style="--d:.08s">
+          <h3>自动项目日志</h3>
+          <p>按项目在 <code>vault/devlog/</code> 生成开发日志:时间线、决策、待办。纯 Markdown,随时进 Obsidian。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="mcp">
+    <div class="wrap">
+      <h2 class="reveal">8 个工具,连接即续接</h2>
+      <p class="sub reveal" style="--d:.06s">本机端点 <code>http://127.0.0.1:8642/mcp</code>,仅绑 127.0.0.1;对外暴露可在设置中随时关闭。</p>
+      <div class="tools reveal">
+        <div class="tool"><span class="n">memory_get_context</span><span class="d">续接包:画像 + 记忆 + 项目 + 最近会话 + 上一棒摘要</span></div>
+        <div class="tool"><span class="n">memory_get_project_brief</span><span class="d">项目交接简报,有滚动总结时置顶引用</span></div>
+        <div class="tool"><span class="n">memory_get_project_digest</span><span class="d">项目滚动总结:摘要 + 待办 + 决策 + 覆盖范围</span></div>
+        <div class="tool"><span class="n">memory_list_sessions</span><span class="d">会话枚举,按项目 / agent / 时间过滤</span></div>
+        <div class="tool"><span class="n">memory_get_session</span><span class="d">完整消息时间线回读,full 模式去截断</span></div>
+        <div class="tool"><span class="n">memory_search</span><span class="d">全文检索会话 / 消息 / 记忆 + 本地语义补足</span></div>
+        <div class="tool"><span class="n">memory_write</span><span class="d">写入长期记忆,带 agent 归因、标签、去重</span></div>
+        <div class="tool"><span class="n">memory_log_progress</span><span class="d">收工汇报 → 候选记忆 → 交接简报可见</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="quickstart" class="sec-soft">
+    <div class="wrap">
+      <h2 class="reveal">三步接入</h2>
+      <p class="sub reveal" style="--d:.06s">安装包自带全部能力,装完即是一个完整的 MCP 服务端。</p>
+      <div class="steps">
+        <div class="step reveal">
+          <span class="num">1</span>
+          <div><div class="t">安装并启动</div>
+          <div class="d">它就是 MCP 服务端,默认 <code>http://127.0.0.1:8642/mcp</code>;验证连通:<code>curl http://127.0.0.1:8642/health</code></div></div>
+        </div>
+        <div class="step reveal" style="--d:.08s">
+          <span class="num">2</span>
+          <div><div class="t">连接你的 agent</div>
+          <div class="d">设置 → 连接 Agent 向导 → 一键写入配置(自动备份原配置),或手工填端点。</div></div>
+        </div>
+        <div class="step reveal" style="--d:.16s">
+          <span class="num">3</span>
+          <div><div class="t">说一句「续接 &lt;项目名&gt;」</div>
+          <div class="d">讲到哪、你的偏好、踩过什么坑,全部就位。</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="download">
+    <div class="wrap">
+      <div class="dl-head">
+        <div>
+          <h2 class="reveal">下载 MemorySQL</h2>
+          <div class="dl-ver reveal" id="dl-ver" style="--d:.06s">正在读取最新版本…</div>
+        </div>
+      </div>
+      <p class="sub reveal" style="--d:.1s;margin-bottom:4px">所有下载均经由本站服务器镜像;文件与 <a href="https://github.com/Logic647/MemorySQL/releases" target="_blank" rel="noopener">GitHub Releases</a> 官方发布一致。</p>
+      <div class="plat-grid">
+        <div class="card plat cell reveal" id="dl-win">
+          <h4>Windows</h4>
+          <p class="hint">Windows 10/11 x64 · 安装后驻留托盘</p>
+          <div id="list-win"><div class="dl-row"><span class="pending">加载中…</span></div></div>
+        </div>
+        <div class="card plat cell reveal" id="dl-mac" style="--d:.08s">
+          <h4>macOS</h4>
+          <p class="hint">Apple Silicon + Intel · <b>未签名</b>:首启需「右键 → 打开」确认一次</p>
+          <div id="list-mac"><div class="dl-row"><span class="pending">加载中…</span></div></div>
+        </div>
+        <div class="card plat cell reveal" id="dl-linux" style="--d:.16s">
+          <h4>Linux</h4>
+          <p class="hint">x64 · AppImage 免安装,deb 走系统卸载项</p>
+          <div id="list-linux"><div class="dl-row"><span class="pending">加载中…</span></div></div>
+        </div>
+      </div>
+      <div class="pkg reveal">
+        <h4>包管理器</h4>
+        <div class="cmdline"><code>winget install Logic647.MemorySQL</code><button data-copy="winget install Logic647.MemorySQL"><svg><use href="#i-copy"/></svg>复制</button></div>
+        <div class="cmdline"><code>scoop bucket add logic647 https://github.com/Logic647/scoop-bucket</code><button data-copy="scoop bucket add logic647 https://github.com/Logic647/scoop-bucket"><svg><use href="#i-copy"/></svg>复制</button></div>
+        <div class="cmdline"><code>scoop install memorysql</code><button data-copy="scoop install memorysql"><svg><use href="#i-copy"/></svg>复制</button></div>
+        <p class="note">winget 源版本可能滞后(装完可在应用内自动更新);scoop 装的是解包版,不写系统卸载项。</p>
+      </div>
+      <p class="dl-foot reveal">
+        首次启用语义检索时,应用会自动下载约 20MB 推理组件与模型,无需手动操作。<br />
+        历史版本与完整更新日志:<a href="https://github.com/Logic647/MemorySQL/releases" target="_blank" rel="noopener">GitHub Releases</a>
+        · 文档:<a href="https://github.com/Logic647/MemorySQL/blob/main/README.md" target="_blank" rel="noopener">README</a>
+        · <a href="https://github.com/Logic647/MemorySQL/blob/main/PRIVACY.md" target="_blank" rel="noopener">隐私与安全说明</a>
+      </p>
+    </div>
+  </section>
+
+  <section id="privacy">
+    <div class="wrap">
+      <h2 class="reveal">本地明文,出口脱敏</h2>
+      <div class="privacy reveal" style="--d:.06s">
+        <svg aria-hidden="true"><use href="#i-shield"/></svg>
+        <div>
+          本机会以<b>明文</b>保存全部对话与记忆,并开一个<b>无鉴权的本地 MCP 端点</b>(仅绑 <code>127.0.0.1</code>)供 agent 读取。
+          入库不做脱敏,本地界面与 MCP 全量可见;任何导出、分享路径强制过脱敏模块;不导入任何 agent 的密钥文件;所有适配器对 agent 数据只读。
+          完整的数据流向、信任假设与关闭方式见 <a href="https://github.com/Logic647/MemorySQL/blob/main/PRIVACY.md" target="_blank" rel="noopener">隐私与安全说明</a>。
+        </div>
+      </div>
+      <div class="details reveal">
+        <div class="it"><div class="k">LLM 永远可切换</div><div class="v">免费档一键预置,任意 OpenAI 兼容端点可自定义;不可用时自动降级本地规则。</div></div>
+        <div class="it"><div class="k">深色 / 浅色主题</div><div class="v">跟随系统或手动切换,顶栏一键完成,全部窗口同步换肤。</div></div>
+        <div class="it"><div class="k">端点开关随时关</div><div class="v">对外提供 MCP 端点可在设置中当场关闭,开关即时生效。</div></div>
+        <div class="it"><div class="k">自动更新</div><div class="v">GitHub Releases 直达,下载进度与安装时机都由你决定。</div></div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>© 2026 Logic647</span>
+    <a href="https://github.com/Logic647/MemorySQL" target="_blank" rel="noopener"><svg><use href="#i-github"/></svg>GitHub</a>
+    <a href="https://github.com/Logic647/MemorySQL/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+    <span class="spacer"></span>
+    <!-- 工信部要求页脚展示备案号并链接到 beian.miit.gov.cn -->
+    <a id="icp" href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">滇ICP备2026013676号-3</a>
+  </div>
+</footer>
+
+<script>
+/* 零依赖。下载区数据来自 /api/download(服务端实时拉 GitHub,失败回落 releases.json 快照) */
+(function(){
+  'use strict';
+  var $ = function(id){ return document.getElementById(id); };
+
+  var manifest = null;   // {version, publishedAt, releaseUrl, assets[]}
+  var live = false;      // true = 实时数据,false = 快照兜底
+
+  /* 下载统一走本站服务器镜像 /dl?file=<资产名>(服务端校验资产名后流式转发);
+     页面上不出现任何 GitHub 直链,国内直连不稳定的问题由服务器侧吸收 */
+  function dlHref(asset){ return '/dl?file=' + encodeURIComponent(asset.name); }
+
+  /* ── 滚动渐现(IntersectionObserver,不用 scroll 监听) ── */
+  if ('IntersectionObserver' in window){
+    var io = new IntersectionObserver(function(entries){
+      entries.forEach(function(e){
+        if (e.isIntersecting){ e.target.classList.add('in'); io.unobserve(e.target); }
+      });
+    }, {threshold:.1, rootMargin:'0px 0px -36px 0px'});
+    document.querySelectorAll('.reveal').forEach(function(el){ io.observe(el); });
+  } else {
+    document.querySelectorAll('.reveal').forEach(function(el){ el.classList.add('in'); });
+  }
+
+  /* ── 导航投影:哨兵元素离开视口即加影(同样不用 scroll 监听) ── */
+  var nav = document.querySelector('.nav');
+  var sentinel = $('nav-sentinel');
+  if (nav && sentinel && 'IntersectionObserver' in window){
+    new IntersectionObserver(function(entries){
+      nav.classList.toggle('scrolled', !entries[0].isIntersecting);
+    }, {threshold:0}).observe(sentinel);
+  }
+
+  /* ── 下载列表 ── */
+  function fmtMB(bytes){ return (bytes / 1048576).toFixed(1) + ' MB'; }
+  function fmtDate(iso){
+    try { return new Date(iso).toLocaleDateString('zh-CN', {year:'numeric', month:'long', day:'numeric'}); }
+    catch(e){ return ''; }
+  }
+
+  var NEEDS = {
+    win:   [{kind:'installer'}],
+    mac:   [{kind:'dmg', arch:'arm64'}, {kind:'dmg', arch:'x64'}],
+    linux: [{kind:'appimage'}, {kind:'deb'}, {kind:'targz'}]
+  };
+  function assetFor(re){
+    return manifest.assets.filter(function(a){ return a.kind === re.kind && (!re.arch || a.arch === re.arch); })[0] || null;
+  }
+  function renderLists(){
+    ['win','mac','linux'].forEach(function(os){
+      var box = $('list-' + os);
+      box.innerHTML = '';
+      NEEDS[os].forEach(function(re){
+        var a = manifest ? assetFor(re) : null;
+        var row = document.createElement('div');
+        row.className = 'dl-row';
+        if (a){
+          var name = document.createElement('span');
+          name.className = 'fname'; name.textContent = a.name; name.title = a.name;
+          var size = document.createElement('span');
+          size.className = 'fsize'; size.textContent = fmtMB(a.size);
+          var link = document.createElement('a');
+          link.href = dlHref(a);
+          link.className = 'dl-link';
+          link.textContent = '下载';
+          row.appendChild(name); row.appendChild(size); row.appendChild(link);
+        } else {
+          var n2 = document.createElement('span');
+          n2.className = 'fname';
+          n2.textContent = {win:'安装包', mac:'dmg', linux:'AppImage / deb / tar.gz'}[os];
+          var pend = document.createElement('span');
+          pend.className = 'pending'; pend.textContent = '版本信息不可用,请去 GitHub Releases';
+          row.appendChild(n2); row.appendChild(pend);
+        }
+        box.appendChild(row);
+      });
+    });
+  }
+  function renderMeta(){
+    var chip = $('ver-chip'), verLine = $('dl-ver'), main = $('dl-main');
+    if (!manifest){
+      chip.classList.add('unknown');
+      verLine.textContent = '版本信息加载失败,可直接前往 GitHub Releases 下载。';
+      return;
+    }
+    chip.classList.remove('unknown');
+    chip.textContent = 'v' + manifest.version;
+    var html = '最新版 <b>v' + manifest.version + '</b>' + (manifest.publishedAt ? ' · ' + fmtDate(manifest.publishedAt) : '');
+    if (!live) html += ' <span class="stale-note">· 实时信息获取失败,当前为页面快照</span>';
+    verLine.innerHTML = html;
+    // 主 CTA 固定 Windows 优先,点击直接发起下载(数据没到之前回落到下载区锚点)
+    var pick = assetFor({kind:'installer'});
+    if (pick) main.href = dlHref(pick);
+  }
+
+  /* ── 复制按钮 ── */
+  document.querySelectorAll('[data-copy]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var text = btn.getAttribute('data-copy');
+      var original = btn.innerHTML;
+      function done(){
+        btn.innerHTML = '<svg><use href="#i-check"/></svg>已复制';
+        setTimeout(function(){ btn.innerHTML = original; }, 1400);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(text).then(done, function(){ fallbackCopy(text, done); });
+      } else fallbackCopy(text, done);
+    });
+  });
+  function fallbackCopy(text, done){
+    var ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch(e){}
+    document.body.removeChild(ta);
+  }
+
+  /* ── 拉版本数据 ── */
+  fetch('/api/download', {cache:'no-store'})
+    .then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(function(d){
+      if (!d || !d.assets || !d.assets.length) throw new Error('empty');
+      manifest = d; live = d.source === 'live';
+      renderMeta(); renderLists();
+    })
+    .catch(function(){
+      manifest = null;
+      renderMeta(); renderLists();
+    });
+})();
+</script>
+</body>
+</html>

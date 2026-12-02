@@ -4,6 +4,41 @@
 
 ---
 
+## 2026-12-02 · 备案通过,官网切主域名 memorysql.top(滇ICP备2026013676号-3)
+
+**备案已通过**(备案号 `滇ICP备2026013676号-3`),官网不必再走 `site.logic-yjb.top` 过渡。
+
+落地三件:
+1. **页脚备案号**:`website/index.html` 的占位 `<span id="icp">` 改成 `<a id="icp" href="https://beian.miit.gov.cn/">滇ICP备2026013676号-3</a>`(工信部要求展示且可点),颜色压到 `--fg-3` 不抢视觉。
+2. **SEO 补全**:加 `canonical` 与 `og:url` = `https://memorysql.top/`,`og:image` 改绝对地址(`https://memorysql.top/assets/02-sessions.png`)—— 相对路径在分享卡片里不解析。
+3. **`tools/website/DEPLOY.md` 重写第 3 步**:原「第 3 步过渡域名 + 第 4 步切主域名」合并成一步「nginx 反代(主域名 memorysql.top)」,顺序 DNS → vhost → certbot → 验收五条。顺手给 nginx 段补 `proxy_buffering off` + `proxy_read_timeout 300s`(**100MB 级安装包经 `/dl` 流式转发时,nginx 默认 60s 读超时与缓冲会掐断/拖慢**)。
+
+**部署命令(未执行,待用户在服务器操作)**:DNS `@`/`www` → ECS → nginx vhost(`server_name memorysql.top www.memorysql.top`)→ `certbot --nginx -d memorysql.top -d www.memorysql.top` → 跑验收五条(health / 首页 / api/download / dl 大文件 HEAD / 目录穿越必须 403/404)。页脚与 SEO 改动只需 `git pull`,html 是 no-cache,刷新即生效。
+
+**已过时的过渡方案**:`site.logic-yjb.top` 若已部署,可 301 到主域名后保留,或直接摘掉 vhost(摘时备份别放 `sites-enabled/`)。
+
+---
+
+## 2026-11-29 · winget 渠道补齐 0.7.10(0.5.6 → 0.7.10)
+
+**包已上架**:`winget show --id Logic647.MemorySQL --exact` 返回 **Version 0.7.10**,
+Installer Url 指向 v0.7.10 Release,`Installer SHA256: 3b31e1e4…c9ddd8`
+与 GitHub Release asset digest 一致(104,384,215 B)。
+PR [microsoft/winget-pkgs#491862](https://github.com/microsoft/winget-pkgs/pull/491862)
+`merged 2026-11-28T15:59Z`,标签 `Azure-Pipeline-Passed` / `Validation-Completed` /
+`Moderator-Approved` / `Publish-Pipeline-Succeeded`(校验 01–07 全绿后当天人工合并,无需改稿)。
+顺带把清单里过时的 7 家 agent 列表更新为 24 家,并补 rolling project digests。
+
+**下次升版照做**(两个坑):
+1. wingetcreate 1.28 需要 .NET 9,本机只有 8/10 → 每次运行加 `DOTNET_ROLL_FORWARD=Major`;
+   `winget install Microsoft.WingetCreate` 在本机会卡死(300s 无输出),直接下
+   `https://github.com/microsoft/winget-create/releases/latest/download/wingetcreate.exe`。
+2. `--urls` 必须写 `<exe URL>|x64` 覆盖架构:electron-builder 的 NSIS 引导器是 x86,
+   不写会被检测成 X86 与原清单(x64)匹配不上,报「检测到 X86 Nullsoft 安装程序的多个匹配项」。
+3. 先生成到 `--out` 目录人工看一遍(URL/SHA/字段继承),再
+   `wingetcreate submit --prtitle "Update: Logic647.MemorySQL version <x>" --token "$(gh auth token)" --no-open <dir>`;
+   提交走 GitHub API,不做本地 git 提交(不触发 Mimosa)。CLI 版更新清单 `Update: … version X` 会被 01 校验接受。
+
 ## 2026-11-28 · v0.7.10 已发版
 
 **https://github.com/Logic647/MemorySQL/releases/tag/v0.7.10**(20 资产,三清单公网 200,
