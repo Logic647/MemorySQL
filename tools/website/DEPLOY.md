@@ -14,9 +14,13 @@
 
 ## 关键设计(改代码前先读)
 
-- **所有下载走本站服务器镜像**:页面链接全部指向 `/dl?file=<资产名>`,服务端校验资产名必须在当前 release 清单里命中(不是开放代理),然后流式转发给客户端(支持 Range 透传,断点续传取决于上游)。上游默认 `gh-proxy.com` 前缀(ECS 到 github.com 资产链路间歇抽风,gh-proxy 实测资产字节一致),**设 `DL_UPSTREAM=''` 走直连**。流量直接走 ECS 带宽,100MB 级资产注意带宽档位。
+- **下载走服务器镜像,两级取源**:
+  1. `DL_CACHE_DIR`(生产设为 `/var/www/msql-downloads`)里的**本地缓存优先** —— 命中直接发文件,支持 Range 断点续传(实测 23MB/s);
+  2. 未命中才回源流式转发。
+  **回源链路实测都不可靠**:ECS→github.com 资产 CDN **超时**(和 git 链路同一个坑),ECS→gh-proxy 只有 **~60KB/s**(100MB 包要半小时)。所以生产环境必须预先铺缓存 —— 见下面「发新版后的例行维护」。
+  页面链接全部指向 `/dl?file=<资产名>`,服务端校验文件名(字符白名单;缓存命中直接发,未命中才要求命中 release 清单),**不是开放代理**。`DL_UPSTREAM` 默认 `gh-proxy.com` 前缀,设空走直连。
 - **`/api/download` 内存缓存 10 分钟**;GitHub 拉失败回落 `releases.json` 快照并把重试间隔压到 1 分钟。页脚版本信息区分 `live`/`fallback`(`source` 字段),绝不冒充实时。
-- **安全**:服务只绑 `127.0.0.1`(公网必须经 nginx);静态服务有目录穿越守卫(`path.normalize` 后必须在 root 内 + 拒绝点文件) + 无目录列表 + 写请求 405;`/dl` 的文件名只认 `[A-Za-z0-9._-]` 且必须命中资产清单。页面无鉴权是有意的 —— 纯静态公开内容,唯一"写"路径 `/dl` 也只读上游。**没有 token 注入问题**(与 upstream-watch 不同,这里 nginx 不要注入任何 header)。
+- **安全**:服务只绑 `127.0.0.1`(公网必须经 nginx);静态服务有目录穿越守卫(`path.normalize` 后必须在 root 内 + 拒绝点文件) + 无目录列表 + 写请求 405;`/health` 会报 `dlCacheDir` 与 `dlCachedFiles` —— **缓存目录空/不存在要一眼能看出来**(否则全部落入不可靠回源)。页面无鉴权是有意的,nginx 不要注入任何 header。
 - 截图 URL 带 `?v=<标记>` 查询参数:换图后改参数即可击穿浏览器缓存(静态服务忽略查询参数)。
 - 页脚备案号 `滇ICP备2026013676号-3`(2026-12-02 备案通过)已写死在 `index.html` 的 `<a id="icp">`,链到 `beian.miit.gov.cn` —— 工信部要求展示且可点。
 
@@ -32,14 +36,18 @@ cd /root/MemorySQL && git pull   # 确认 website/ 与 tools/website/ 在
 node tools/website/server.mjs    # 前台裸跑验证一次,看到 serving ... 后 Ctrl+C
 ```
 
-### 第 2 步:pm2 常驻
+### 第 2 步:pm2 常驻(必须带缓存目录)
 
 ```bash
-pm2 start tools/website/server.mjs --name msql-website   # 环境变量无需任何(默认 127.0.0.1:8790)
+mkdir -p /var/www/msql-downloads
+cd /root/MemorySQL
+DL_CACHE_DIR=/var/www/msql-downloads pm2 start tools/website/server.mjs --name msql-website
 pm2 save
-curl http://127.0.0.1:8790/health     # 期望 {"ok":true,...}
+curl http://127.0.0.1:8790/health     # 期望 {"ok":true,...,"dlCacheDir":"/var/www/msql-downloads"}
 curl -s http://127.0.0.1:8790/api/download | head -c 120   # 期望 {"source":"live",...
 ```
+
+> **`DL_CACHE_DIR` 必须用环境变量前缀传,别用 `pm2 --env`**(它会静默失败,照抄则缓存目录为空 → 所有下载退回 60KB/s 回源)。改完用 `pm2 restart msql-website --update-env` 让变量生效。
 
 ### 第 3 步:nginx 反代(主域名 memorysql.top)
 
@@ -86,13 +94,21 @@ code https://memorysql.top/../package.json # 期望 404/403,绝不能 200
 
 > 如果之前按旧文档先上了过渡域名 `site.logic-yjb.top`,现在可把它 301 到 `https://memorysql.top` 后保留(或直接删掉那段 vhost)。
 
-## 发新版后的例行维护(两条命令)
+## 发新版后的例行维护(三步)
 
 ```bash
-node scripts/gen-releases-json.mjs   # 本地:更新快照 → 提交推送
-# 服务器无需任何操作:/api/download 实时拉 GitHub,10 分钟内自动带上新版
-# 只有快照兜底才会显示旧版,所以快照要跟着发版更新
+# 1. 本机:更新版本快照并下载新资产(中断可重跑续上)
+node scripts/gen-releases-json.mjs
+node scripts/sync-downloads.mjs          # 下到 out/downloads,已存在的跳过
+
+# 2. 上传到服务器缓存目录(-O 必须,Git Bash 的 scp 默认用 SFTP)
+scp -O out/downloads/* root@<server>:/var/www/msql-downloads/
+
+# 3. 服务器:确认缓存命中数
+curl -s http://127.0.0.1:8790/health      # dlCachedFiles 应 = 资产数
 ```
+
+**只上传新增的资产**也行(旧版本文件留着没用可以删,但删了用户点旧链接会回源很慢)。`/api/download` 是实时的,服务器不用重启就能显示新版本号 —— **但没铺缓存的资产下载会退回 60KB/s 的回源**,所以同步这步别省。
 
 ## 本地预览
 

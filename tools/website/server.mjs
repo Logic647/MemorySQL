@@ -144,14 +144,83 @@ function serveStatic(req, res, pathname) {
   })
 }
 
-/* ── /dl?file=<资产名>:下载走服务器镜像(流式转发) ──
+/* ── /dl?file=<资产名>:下载走服务器镜像 ──
  * 文件名必须在当前 release 资产清单里命中,否则 404 —— 不是开放代理,
- * 不能拿这个端点去拉任意 URL。上游默认 gh-proxy.com 前缀(阿里云 ECS 到
- * github.com 的资产链路间歇性抽风,api.github.com 稳定 ≠ 下载链路稳定);
- * 设 DL_UPSTREAM='' 走直连。流量直接走 ECS 带宽,100MB 级资产注意带宽档位。
+ * 不能拿这个端点去拉任意 URL。
+ *
+ * 两级取源(2026-12-02 起):
+ *  1. `DL_CACHE_DIR` 里的本地缓存 —— 命中直接发文件(实测 ECS 出网 7.6MB/s,
+ *     用户体验与本地站一致),支持 Range 断点续传;
+ *  2. 未命中才回源流式转发。**回源链路实测都不可靠**:ECS→github.com 资产 CDN
+ *     超时(同 git 链路那个坑),ECS→gh-proxy 只有 ~60KB/s。所以生产环境务必
+ *     用 `scripts/sync-downloads.mjs` 把资产预先放到缓存目录。
+ * `DL_UPSTREAM` 默认 gh-proxy 前缀,设空走直连。
  */
 const DL_UPSTREAM =
   process.env.DL_UPSTREAM !== undefined ? process.env.DL_UPSTREAM : 'https://gh-proxy.com/'
+const DL_CACHE_DIR = process.env.DL_CACHE_DIR || ''
+
+/** 解析单段 Range;不合法返回 null(退回整文件)。只支持 `bytes=a-b` / `bytes=a-` / `bytes=-n` */
+function parseRange(header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim())
+  if (!m) return null
+  let start = m[1] === '' ? null : Number(m[1])
+  let end = m[2] === '' ? null : Number(m[2])
+  if (start === null) {
+    if (end === null || end === 0) return null
+    start = Math.max(0, size - end)
+    end = size - 1
+  } else {
+    if (end === null || end >= size) end = size - 1
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) return null
+  return { start, end }
+}
+
+/** 发本地缓存文件(带 Range / HEAD 支持)。返回 true 表示已处理 */
+function serveLocalCopy(req, res, file) {
+  if (!DL_CACHE_DIR) return false
+  const local = path.join(DL_CACHE_DIR, file)
+  // 防御:file 已过白名单正则,这里再确认解析后仍在缓存目录内
+  if (!path.normalize(local).startsWith(path.normalize(DL_CACHE_DIR) + path.sep)) return false
+  let st
+  try {
+    st = fs.statSync(local)
+  } catch {
+    return false
+  }
+  if (!st.isFile() || st.size === 0) return false
+
+  const headers = {
+    'Content-Type': 'application/octet-stream',
+    'Content-Disposition': `attachment; filename="${file}"; filename*=UTF-8''${encodeURIComponent(file)}`,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+  }
+  const range = parseRange(req.headers.range, st.size)
+  if (range) {
+    headers['Content-Range'] = `bytes ${range.start}-${range.end}/${st.size}`
+    headers['Content-Length'] = range.end - range.start + 1
+    if (req.method === 'HEAD') {
+      res.writeHead(206, headers).end()
+      return true
+    }
+    fs.createReadStream(local, { start: range.start, end: range.end })
+      .on('error', () => res.destroy())
+      .pipe(res.writeHead(206, headers))
+    return true
+  }
+  headers['Content-Length'] = st.size
+  if (req.method === 'HEAD') {
+    res.writeHead(200, headers).end()
+    return true
+  }
+  fs.createReadStream(local)
+    .on('error', () => res.destroy())
+    .pipe(res.writeHead(200, headers))
+  return true
+}
 
 async function serveDownload(req, res) {
   const file = new URL(req.url, 'http://x').searchParams.get('file') || ''
@@ -159,6 +228,9 @@ async function serveDownload(req, res) {
     res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('bad file name')
     return
   }
+  // 本地缓存优先 —— 不查 release 清单(缓存就是权威,且省一次 GitHub API)
+  if (serveLocalCopy(req, res, file)) return
+
   const data = await getReleases()
   const asset = data && data.assets.find((a) => a.name === file)
   if (!asset) {
@@ -222,9 +294,20 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/health') {
     // 同时探静态目录与快照文件是否可读 —— 两者任一缺失,服务等于残废
     const okStatic = fs.existsSync(path.join(STATIC_ROOT, 'index.html'))
+    // 本地下载缓存:目录不存在/为空意味着全部走不可靠回源,必须能一眼看出来
+    let cached = null
+    if (DL_CACHE_DIR) {
+      try {
+        cached = fs.readdirSync(DL_CACHE_DIR).filter((f) => !f.startsWith('.')).length
+      } catch {
+        cached = -1
+      }
+    }
     const body = JSON.stringify({
       ok: okStatic,
       releasesCache: cache.data ? (cache.data.source === 'live' ? 'live' : 'snapshot') : 'cold',
+      dlCacheDir: DL_CACHE_DIR || null,
+      dlCachedFiles: cached,
     })
     res.writeHead(okStatic ? 200 : 500, { 'Content-Type': 'application/json; charset=utf-8' }).end(body)
     return
