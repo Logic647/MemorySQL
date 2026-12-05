@@ -4,6 +4,230 @@
 
 ---
 
+## 2026-12-05 · 「按编号查子代理会话提示没有」证伪:子代理读得到,真因是那个会话里**根本没有 memorysql 工具**(ZCode 按会话连一次 MCP,失败不重试)
+
+**结论先行:读侧没有 bug。** `memory_get_session` 的 SQL 从来不过滤子代理;对运行中的装机版真实调用,子代理会话 #563 与辅助对话 #583(ZCode「Selection side chat」,`task_type=selection_side_chat` 且带 `parent_id`,所以被标成子代理)都读得到 —— #583 共 566 条(从父会话 #326 分叉),默认清单不列,`includeSubagents:true` 才列。**本条的改动随 v0.7.11 提交推送。**
+
+### 真因:会话打开那一刻 MemorySQL 没在监听,连接一次性失败,之后没人知道
+
+- ZCode 0.18.x 的 MCP 连接是**每个会话打开时建一次**(日志字段 `mcpIsolation:"session"`);打包文件里 `startConnection` 是 `j = recovering ? 5 : 1` —— 首次连接只试 1 次,失败即 `failed`,该会话**保持打开期间**不再重试(重新打开会话会再连一次 —— #326 在 16:13:38 重新打开时就连上了;「连上后掉线」另有 5 次退避重连)。
+- 直接证据是 ZCode 自己的日志 `~/.zcode/cli/log/zcode-<日期>.jsonl`(按 `context.mcpServerName === 'memorysql'` 筛 `mcp.server.*` 事件):11/29 全天 `connected toolCount=8`;**11/30 → 12/05 13:25 共 26 次 `connect.started` 全部 `failed: Version negotiation probe failed: fetch failed`**(24–143ms 快速失败 = 8642 没人监听);今天 13:28:19 MemorySQL 启动后,13:29 / 14:09 / 16:13 新开的会话全部 `connected toolCount=8`。
+- 今天的顺序:13:22 magpie → 13:23:58 ZCode → 13:28:19 MemorySQL。13:23:43 与 13:25:42 两次失败的正是本条所在的长会话 `sess_deee2486`(库里 #71);同批失败的还有 `sess_07739f2e`(#326,也就是 #583 的父会话)。
+- 为什么这几天都连不上:本机登录项(HKCU Run)里**没有 MemorySQL**(设置里 `plugin.core-launcher.enabled=true` 只是插件开着;登录项不随文件迁移,推测是换机后没重开)。MemorySQL 不开,ZCode 的会话就拿不到工具 —— 真库里 **11/12 之后没有任何一次 `mcp__memorysql__*` 调用**。
+- agent 手里没有这套工具时不会说「没连上」,而是拿客户端自带的会话工具(ZCode 的 `ListSessions` / `ReadSessionContext`,用的是 ZCode 自己的会话 id)按 MemorySQL 的编号去找,于是「没有这个会话」。
+- 顺带证伪:①没有漏采 —— ZCode 0.18.3(`mcpClientVersion`)下 12/02–12/03 的活动都在旧会话里,库是全的;②与 TUN 假应答 / SSH 限流无关,那些失败都发生在 MemorySQL 启动之前。
+- 恢复办法(不重启 ZCode):**在受影响的会话里输入 `/mcp connect memorysql`**(ZCode 自带 `/mcp [list|status|connect <server>|disconnect <server>]`),或新开会话。
+
+### 修了什么:让「agent 连不上」看得见、让 agent 别误报
+
+- **`src/shared/agent-processes.ts` + `src/main/core/agent-processes.ts`(新)**:MCP 开始监听时回头查进程表,报出「比这次监听起得早的 agent」—— 失败的连接到不了服务端,这是服务端唯一能知道的办法。进程名**只登记实测过的**(本机:`ZCode.exe` / `claude.exe` 即 Claude Code CLI / `OpenCode.exe` / `hermes-agent-cn-desktop.exe`);CLI 形态跑在 node 下认不出来就当没有,启动时间取不到的不报 —— 宁可漏报不误报。Windows 走 `Get-Process -Name …`(StartTime 的 o 格式),POSIX 走 `ps -axo etime=,comm=`;8s 超时,失败即空。
+- **`mcp-server` 插件**:`status` 多带 `listeningSince` / `earlyAgents`;监听成立时查一次并写一条 warn 日志。
+- **界面**:壳横幅(`.mcp-early-banner`,warning 色,「查看 / 知道了」)+ 设置 → MCP 服务的提示块(`.mcp-early-hint`)+ 使用指引第 1 条与连接向导说明补「先于 agent 启动」。文案由 `describeEarlyAgents()` 生成,单测锁住。
+- **agent 侧**:①规则块加一条「工具列表里没有 `memory_get_context` 等 memorysql 工具 = 本会话没连上,别拿客户端自带的会话工具按 MemorySQL 编号去查,让用户重连(ZCode:`/mcp connect memorysql`)或新开会话」—— 没连上的会话里 instructions 和工具尾注都到不了,规则块是唯一入口;②`memory_list_sessions` 默认隐藏子代理时在末尾注明「另有 N 个符合条件的子代理会话没列出来 —— 存在且可读」,只有子代理符合条件时不再回「没有符合条件的会话」;③`memory_get_session` 读到子代理会话时抬头加「类型: 子代理会话(父会话 #N)」,未找到时说明编号以 `memory_list_sessions` 的 `#数字` 为准;④两个工具描述与 initialize instructions 各补一句「清单里没有 ≠ 不存在」。
+
+### 验证
+
+- vitest **796 passed / 7 skipped(803)**、typecheck 0、`npm run build` 通过。新增 `test/agent-processes.test.ts` 11 条(解析 / 早晚判定 / 文案 / **真的查一次进程表**);`mcp-tools` +3、`rules-writer` +2(含旧版块原位升级不留第二块)、`mcp-instructions` +1;`subagent-sessions` 一条断言改按行里的编号判断(种子标题「子代理会话」与新注记措辞撞车)。
+- 真机:此刻检测报出 `ZCode @13:23:58`,监听时刻拨到 0 点则为空;临时实例(单实例锁按 userData 算,与装机版同目录会直接退出 —— 11-06 也记过 —— 所以单独给 `--user-data-dir`,再加 `MEMORYSQL_DATA_DIR` 隔离数据、关掉全部捕获插件;`npm run build` 后 `npx electron . --remote-debugging-port=9223 …`)经 CDP 验证 `status.earlyAgents=[ZCode]`、壳横幅、设置页提示、「知道了」只收横幅(截图 `out/tmp/shots/mcp-hint-*.png`);装机版真库只读打开跑新工具 —— 清单注记「另有 129 个」与库里 `is_subagent=1` 的数量一致,`memory_get_session(583)` 抬头带「子代理会话(父会话 #326)」。
+
+### 踩坑
+
+- 筛 ZCode 日志先按「同一行同时出现 memorysql 和 mcp」过滤,结果全是工作区路径里带 `MemorySQL` 的无关事件;要按 `context.mcpServerName` 精确筛。
+- 用 PowerShell 按 `CommandLine -match '<标记>'` 清理临时实例时,这条 PowerShell 自己的命令行里也含该标记 → 把自己杀了(退出码 -1);标记要拼出来(`'gui-smoke-' + 'profile'`)。
+- Edit 工具的 `old_string` 末尾带换行、`new_string` 不带,会把下一行接到当前行尾(测试文件里出现 `{    db.prepare(`);靠 `git diff --stat` 的「0 deletions」与 `cat -A` 发现。
+
+### 待用户
+
+- **本会话(#71)恢复工具**:在**聊天输入框**里把 `/mcp connect memorysql` 作为斜杠命令发送(或关掉重开 / 新开会话)。17:05 用户发来的同名文本经浏览器面板包装成普通消息到了模型手里(带 `## My request for ZCode:` 与 in-app-browser-context),**没有被执行** —— 日志里本会话 13:25:42 之后没有任何连接尝试,模型也替用户跑不了客户端命令。#326 已在 16:13:38 重新打开时连上,不用处理。
+- **要不要开 MemorySQL 的开机自启动**(设置 → 通用 → 启动):不开就得先手动开 MemorySQL 再开 agent。
+- 其余同下一条(提交 / 发版、NAS 的 magpie 网关)。
+
+## 2026-12-05 · 看板巡检:opencode ≥2.4 **需要适配**(已修未发版);dsh/pi「高风险」证伪;NAS 探针「从不升级」修掉并真机验证;hermes 连接器两处修掉
+
+**结论先行:需要一次适配发版 —— opencode ≥2.4。** 看板上其余 high/medium 逐个读完 changelog + 上游源码后证伪。
+**改动随 v0.7.11 提交推送**(发版记录见本文件顶部)。
+
+### opencode ≥2.4:助手消息被拆进 `session_part`,旧解析器静默丢数据
+
+**为什么看板没抓到**:白盒靠 release notes 的风险词 + LLM 复核,而 **schema 变更从不写进 release notes**
+(v2.4.5 正文只讲 MCP 断线容错,LLM 据此判「表结构未受影响」)。看板给出的真实信号只有 `versionGap` ——
+黑盒数据(11-23)早于上游发布(12-04)。顺藤摸瓜比对**本机库 `migration` 表末条 id(20260622)与上游迁移目录
+(末条 20261203)**,才发现中间差 32 个迁移:
+
+- `20260804233008_loose_psylocke`:`session` → `session_v2`,`session_message` 重建;
+- `20261029002625_session_part`:新增 `session_part`。`packages/core/src/session/projector.ts` 写明
+  「The default write path: each assistant part is its own session_part row」,`session_message.data.content` 置为 `[]`;
+- 从 ≤1.x 升级时旧 `session/message/part` **原地保留**(下文实测证实)。
+
+旧解析器两处中招:① `detectLayout` 见到 `session` 就判 legacy → 升级后新会话一条都读不到;
+② 即便走 v2 分支也只读 `session_message` → 助手回复与工具调用全丢。
+
+**实测(不是合成样本)**:GitHub release 下载 `opencode-windows-x64.zip`(SHA256 与官方 `SHA256SUMS` 一致)到
+`out/tmp` 隔离目录,用临时 HOME/XDG + 本地 OpenAI 兼容 mock 端点(`127.0.0.1:18999`,不碰任何真实凭据)
+让它真跑一轮 `user → shell 工具 → 文本回复`:
+
+| 库 | 旧解析器 | 新解析器 |
+|---|---|---|
+| 2.4.5 全新建库(27 表,迁移 70 条,无 legacy 三表) | 只剩 `[user]` 1 条 | `user / tool(shell) / assistant(ok)` |
+| 1.x → 2.4.5 **真实升级**(旧三表原地保留 1/2/2 行;`session_v2` 里多一条旧会话 id 的空壳信封,0 条 `session_message`) | 只看得到升级前那条旧会话 | 新旧两个会话都读到 |
+
+升级库的造法:取本机 1.x 库的**真实 DDL + 已应用迁移 id**(不含任何会话内容)建库、塞一条合成会话,
+再交给 2.4.5 跑迁移 —— 不拿用户真实数据去喂新版本二进制(库里有 account/credential 表)。
+
+**改动**:
+- `_lib/agent-db-parser.ts`:按表存在性读**每一种**布局(legacy / v2 内联 / v2 拆分),拆分布局下 `session_part`
+  按会话一次取回、按 `message_id, ordinal` 还原(顺序同上游 `hydrateParts`:`[...parts, ...inline]`),
+  多布局结果按会话 id 去重(消息多的留下)。zcode / mimocode / deveco 共用这一份。
+- 台账:`SqliteExpect.optionalColumns`(表在场才校验的列);opencode 补 `session_message/message/part` 必需列
+  与 `session_part` 可选列,deveco/mimocode 同步;`ledger:export`。
+- `upstream/check.ts`:在场的**每一组**布局都校验列(原先只认第一组,并存库会漏检 legacy 的列漂移)+ 可选表校验
+  + 详情带出迁移水位 —— 本机库现在显示「迁移 38 条,末条 20260622202450_simplify_session_input」,
+  这正是看板上一眼能看出「库还停在旧 schema」的地方。
+- 测试:`agent-db-parser` +7(含逐字取自真实 2.4.5 库的 DDL/行样本、并存、去重,以及设
+  `MEMORYSQL_OPENCODE_DB=<库路径>` 才跑的选测)、`upstream-selftest` +4、`upstream-contract` +1。
+
+**回归**:本机三份真实库(opencode 22 / mimocode 224 / zcode 106 会话)新旧解析器逐会话逐消息**完全一致**。
+
+**发版前补的缺口(解析器升版回填)**:解析器修好了,但**已经升级到 2.4.x 的用户**装上新版也补不回来 ——
+增量扫描只重读 `time_updated > 水位` 的会话,而「旧解析器只读到用户消息」的会话内容没再变过,永远等不到重读。
+新增 `CaptureSpec.parserVersion`:解析器读法有实质变更时 +1,本次升版后该适配器**忽略水位做一次全量重扫**,
+成功后落盘版本号(失败不落,下次重试),之后回到增量。`opencode/mimocode/deveco`(工厂)与 `zcode`(自带扫描)
+四处共用 `agent-db-parser`,一起置为 1。`test/capture-backfill.test.ts` 5 条(首轮全量→增量、升版回填、
+失败不落盘、未声明版本行为不变、版本更高时不回填);真库只读验证:水位设 1 小时前 + 版本 0 → 读到全部 107 个会话,
+第二轮只读 1 个。
+
+**可复用的手法**:判断 opencode 系有没有存储漂移,别读 release notes ——
+比对本机库 `SELECT max(id) FROM migration` 与上游 `packages/core/src/database/migration/` 目录;
+再用「隔离 HOME + mock 模型端点」让新版 CLI 真写一轮数据(`out/tmp/mock-llm/` 下的
+`iso-opencode.sh` / `server.mjs` / `build-v1-store.mjs` / `capture-ddl.mjs` 是这次的脚手架)。
+
+### 其余 high/medium:逐个证伪
+
+| agent | 看板 | 实际 |
+|---|---|---|
+| dsh `dsh-v0.2.3-alpha.3` | high(强词 migration guide/迁移/存储) | 「迁移」指**插件接口**与 UI 包;SQLite 会话存储是**显式选择才启用**的可选后端(`packages/session/session-persistence-sqlite/README.zh.md`:「内置 profile 继续使用 JSONL」)→ 捕获不受影响;MCP cordis 条目 `serverName/transport/url` 未变 |
+| pi `v1.8.0` | high(强词 breaking change/session file) | 三条 breaking 全是扩展 API(`getShellConfig`/`SessionManager.open`/OpenRouter 模型 API 改名);会话文件格式不变;MCP「仍以 initialize 起步」 |
+| hermes `v0.23.6` | medium,LLM 判捕获+MCP 受影响 | 协议改 **discover-first**(`tools/mcp/transport.py::_negotiate_session`:先 `server/discover`,非超时/非凭据拒绝则回落 `initialize`)。实测 memorysql 端点对 `server/discover` **1.3ms 返回 `-32601`** → 正常回落。`mcp_servers.<name>.url` 不变;`policy.py` 的 fail-closed 是**工具调用**的 trust gating,与连接无关 |
+| claudecode `v2.1.337` | medium | 本机 winget 升到 2.1.334 跑最小会话:新 transcript 多出 `queue-operation/attachment/atis-latch/api-request*/last-prompt/cost-state` 行类型,生产 parser 正确忽略(解析出 user+assistant 2 条) |
+
+看板自身的两点:dsh 的 `llm: null` 就是 brief 里那个 `error:1`(17KB 中英双语 changelog 把 LLM 调用搞挂了);
+强词命中不降级是设计(「只能加严」),所以 high 会一直挂着 —— **判断适配要看 llmReason + 自己读源码/迁移目录,别看颜色**。
+
+### 真问题 1:NAS 探针从不升级任何 agent(监控链路缺陷)
+
+`scripts/nas-probe.mjs` 的判定是 `changed = version !== prev.version`,而 `version` 是**当前已安装版本** ——
+探针自己不升级,它当然永远不变。journal 证实 11-22 → 12-05 每天都是「版本未变,跳过升级与会话」:
+NAS 上 11 家一次没升过(cline 3.0.75 vs 上游 4.1.28、qwen 0.26.1 vs 0.29.4、pi 1.6.0 vs 1.8.0…),
+**「黑盒 0 漂移」验的全是旧格式**。
+
+修复(`nas-targets.mjs` 新增 `normalizeVersion` / `decideUpgrade` / `shouldRunSession`,探针改调它们):
+- npm 类 8 家加 `latestCmd`(`npm view <pkg> version`,NAS 实测每家几秒)→ 远端 ≠ 本地才装;
+- 安装器类(droid/omp/omo)没有廉价的版本源 → 距上次成功升级满 `forceUpgradeDays`(7)强制重装(安装器幂等);
+- omp 的 `updateTimeoutMs` 放宽到 1 小时(R2 二进制 300MB、NAS 实测 40 分钟,原 300s 必超时);
+- **部署前把 runner 重读一遍,又揪出三处会被这次修复自己触发的坑**(第一版「修好了」其实不能上线):
+  ①`nas-probe.service` 的 `TimeoutStartSec=1800` 罩不住 omp 的 40 分钟 —— 轮到它重装那天,整轮在 30 分钟处被 systemd
+  杀掉,而进度只在整轮结束时落盘 → 第二天又判「满 7 天该重装」→ 再被杀,**上报永久中断**。改为 3h(最坏 ≈2.7h)
+  + **版本水位逐家落盘**(`updateAndSession` 每跑完一家就写 `versions.json`,被打断只丢在飞的那一家)。
+  ②第一版写的「强制重装但版本没变就不跑会话」是错的:装过就记 `updatedAt = now`,而数据必须比它新才算 🟢
+  → 同版本重装的 droid/omp/omo **每 7 天被误降成 🟠**。改为 `shouldRunSession`:**本轮装过(升级/强制重装/重装恢复)
+  就跑**;没装的话,数据早于当前版本的更新时间才重试 —— 会话偶发失败(登录过期、网络抖动)能自愈,而不是挂到下一个版本。
+  ③「版本探测失败 → 重装恢复」那条路还写死 300s(omp 修不回来),且恢复后 `decideUpgrade` 会按旧水位**再强制重装第二遍**
+  (omp = 80 分钟)。现统一用 `a.updateTimeoutMs`,重装恢复也算本轮升过。
+`test/nas-probe-units.test.ts` +13 条(升级判定 7 / 会话判定 5 / 单元超时 1);`scripts/nas-targets.d.mts` 同步声明。
+⚠ **永远不要在开发机上直接跑 `node scripts/nas-probe.mjs`**(连 `--dry-run` 也不行):版本探测失败就 `npm install -g`
+往本机装 CLI,第一步还是对当前仓库 `git pull`。
+
+**NAS 真机跑了一轮**(15:08:54 → 15:59:48,经真实的 `nas-probe.service`;NAS 是先用 WoL 叫醒的,见下一节):
+- **升级这回是真的**:qoder 1.1.78→1.1.106、copilot 1.0.108→1.0.121、qwencode 0.26.1→0.29.4、gemini 0.65→0.72.0、
+  kimicli 2.3.2→2.9.0、pi 1.6.0→1.8.0;omp 强制重装完成(19.1.0 已是最新)。11-22 以来第一次。
+- 4 家升级超时:codebuddy / cline(`npm install` 300s)、droid / omo(`curl|sh` 安装器 300s)。
+- 7 个最小会话**全部失败** —— 但不是报告里那句「多半是登录过期」:手动逐个跑才看到真话,**5 家是同一个根因**:
+  NAS 上这些 CLI 的模型都指向本机 magpie 网关 `127.0.0.1:3425`(pi/omp `ECONNREFUSED`、copilot/kimi
+  `magpie/zcode/GLM-5.3-Flash-Trial` 没注册、qoder `fetch failed`、qwen 卡到超时),而它 **11-23 16:17 之后就没再运行**
+  (`~/下载/magpie-linux-amd64`,手动起的二进制,没有 autostart / cron / systemd)。gemini 是一直没登录(缺 `GEMINI_API_KEY`)。
+  会话虽然失败,CLI 仍建出了当天的会话文件 → qoder/copilot/qwencode/pi/omp 黑盒 🟢 且版本是新的;**但这只证明
+  新版本能建文件、检查器能解析,没有助手/工具调用的消息可验** —— 网关不起来,NAS 侧的「新格式已验证」就要打这个折。
+- 黑盒 🔴 0 漂移 · 🟠 4(codebuddy/droid/cline/omo:升级失败 → `versionError` → 降级),云端上报成功(24 条)。
+- `git pull` 三次全超时(`github.com` 15s 无响应,`api.github.com` 1.4s 正常)→ 用本地版本继续,设计内。
+
+**这一轮暴露、跑完后又补的四处**:
+1. `curl|sh` 安装器超时后 Node 只杀了外层 sh,**管道里的 curl 成了孤儿继续下载**(droid 的下载在超时后又跑了 7 分钟以上,
+   跟后面 omp 的 300MB 抢同一条慢链路)。新增 `scripts/nas-run-step.mjs`:`sh -c` 形态一律套 coreutils `timeout`
+   (整组进程一起杀)—— NAS 上实测 0.8s 超时后无孤儿。
+2. 失败只记 `Command failed: <命令>`,为什么失败完全看不出(上面 5 家的真实原因全靠手动重跑)。`failureSummary`
+   改为带退出码 + stderr/stdout 末行(各截 120 字):`exit 1 — Error: please login first`、`timeout(124)`。
+3. 超时按实测放宽:codebuddy(解压 233MB,官方 npm 源慢)20 分钟、droid(官方下载站)30 分钟;单元 `TimeoutStartSec`
+   再从 3h 提到 **4h**,测试改为**按看守表逐项加总**校验(加人/调超时忘了改 unit 会红)。
+4. 日志措辞:强制重装后版本没变时跑会话,原因写的是「数据早于版本更新时间」(数据其实可能是新的,原因是「装过就跑」)→ 分开写。
+
+**端到端自检 `scripts/nas-probe-selftest.mjs`**(`test/nas-probe-e2e.test.ts` 在 CI 的 Linux job 上跑):临时 HOME +
+假 PATH(git / npm / curl / 11 家 CLI 全是 shim,启动前逐个确认 shim 排在 PATH 最前),让**真的** runner 跑三轮 ——
+首轮全部升级并注入三处故障(codebuddy 装失败 / copilot 会话失败 / droid 版本探测失败),次轮故障清除后只重试那两家,
+第三轮把 omp 的水位拨回 10 天前验证强制重装。断言覆盖:逐家落盘、重装恢复不二次重装、失败的家次日重试、数据过期重跑会话、
+同版本重装照旧跑会话。**在 NAS 上跑通(exit 0)** —— 最终版 runner 代码在真实目标平台上整条走通过。
+
+### NAS 为什么连不上:两个原因叠在一起(都不是故障)
+
+1. **直连网线被拔**(会话 288,13:33):主力机↔NAS 的 2.5G 直连线被用户拔掉,`192.168.10.2` 整条失效;NAS 只剩
+   `enp2s0 = 192.168.31.100`(路由器路径),`ssh nas` 一直指向它。文档已由会话 288 改好(`6a3efbd`)。
+2. **NAS 被用户挂起**(journal:`13:53:10 PM: suspend entry (deep)`):所以路由器路径 13:50 之后也不通。
+   **唤醒**:从主力机发 WoL 魔术包(MAC `9c:5c:8e:d1:e4:8d` → 定向广播 `192.168.31.255:9`,socket 绑源 `192.168.31.36`
+   以免进 TUN;脚本 `out/tmp/wol-nas.mjs`),14:55:46 发包 → **14:55:53 `Waking up from system sleep state S3`**;
+   +8 秒 `nas-post-resume.service` 重启网络/sshd 并重新武装 WoL,+40 秒 SSH 可用。用户原话:「nas我挂起了,你唤醒就行」。
+
+**判读教训两条**:
+- `ssh nas` 报 `Connection closed by 192.168.31.100 port 22` **不等于对端拒绝/限流**:本机 Mihomo 的 TUN 会替不可达主机
+  假应答 TCP 再关掉(同一时刻 ARP `Incomplete`、ping 全丢)。连不上先查 `Get-NetNeighbor 192.168.31.100`,`Incomplete`
+  就是对端没醒。AGENTS.md 里「路由器路径高频连 SSH 会触发限流」的老说法,这一天的情况与限流无关。
+- 普通用户跑 `ethtool enp2s0` 看不到 `Wake-on` 两行(netlink `Operation not permitted`),不是 WoL 丢了 ——
+  看 `sudo ethtool` / `/sys/class/net/enp2s0/device/power/wakeup` / `journalctl -u nas-post-resume`。
+
+### 真问题 2 + 3:hermes 连接器两处写错(2026-09-30 的旧结论已过时)
+
+1. **配置路径写死 `D:\Hermes Agent CN Desktop\data\hermes-home` + `~/hermes-home`** —— 用户机器装在 **G 盘**,
+   捕获插件(走 `resolveHermesHome()` 探测链)找得到库,连接向导却报「未检测到 Hermes」,
+   本机 `config.yaml` 里也确实从来没有 memorysql 条目。现改为复用 `resolveHermesHome()`,
+   非 CN Desktop 安装再兜底 `~/hermes-home`、`~/.hermes`;挑 profile 的逻辑抽成可注入的 `hermesConfigInRoots()`。
+2. **写了 `trust: "untrusted"`** —— 上游 **0.21.0 起** `trust` 就是 MCP 服务器的真配置键
+   (`tools/mcp_tool.py::_trust_gate_check`):untrusted 服务器上**没有 `readOnlyHint` 注解的工具每次调用都走审批门**。
+   MemorySQL 的工具全不带注解 → agent 每调一次 `memory_get_context` 都得用户点批准,「主动调用」直接作废。
+   已删该键(缺省 = `full`);`protocol: "stateless"` 保留(新旧版本都认:先 discover、被拒回落 initialize)。
+   台账 hermes/dsh 的 note 同步更正(旧 note 写着「上游忽略 protocol/trust」,不成立)。
+
+`test/agent-connect.test.ts` +8 条(含「重跑会抹掉旧版写入的 trust」;用 `vi.mock` 把探测根指到临时目录,
+否则在装了 Hermes 的机器上跑测试会写用户真实 config.yaml)。
+
+### 验证
+
+vitest **779 passed / 7 skipped**(786;原 730。skip 的 7 条 = 环境选测 + 只能在 POSIX 上跑的 2 条:安装器整组杀、
+nas-probe 端到端自检 —— 后者已在 NAS 上单独跑通)、typecheck 0、build 通过(之后的改动只在 `scripts/` 与 `test/`,
+不进打包产物)、本机 `upstream:check` 🟢 7 正常 0 漂移。
+
+### 待办 / 遗留
+
+- **发版**:opencode 适配要发版才到用户手里。装机版(0.7.9)的用户一旦把 OpenCode Desktop 升到 2.4.x
+  (winget 已在推 2.4.5),新会话会静默捕获不到 —— **本机也先别升 OpenCode Desktop**(schema 迁移不可逆),
+  发版后再升,顺手跑 `MEMORYSQL_OPENCODE_DB=… npx vitest run test/agent-db-parser.test.ts -t "真实"` 做真机验收。
+- **NAS 探针修复已真机验证、但代码未提交**:为了不弄脏 NAS 的 clone(它的 runner 每轮开头 `git pull`),跑完后已把临时
+  覆盖的 3 个脚本还原 —— 所以**明天 10:37 的定时轮仍是旧逻辑**(不升级,只检查 + 上报)。提交推送后 runner 会自己
+  pull 到;`nas-probe.service`(4h)已装在 NAS 上。最终版脚本留档在 NAS 的 `~/memorysql-nas/staging/`。
+- **请用户启动 magpie 网关**(NAS 上 `~/下载/magpie-linux-amd64`,监听 3425):不启动的话 NAS 上 7 家的最小会话每天
+  都会失败,新版本只验到「能建会话文件」。建议给它配 autostart / systemd —— 它 11-23 停了以后没有任何东西把它拉起来。
+- **4 家升级超时**(codebuddy / cline / droid / omo):超时已按实测放宽,放宽后能否装完要下一轮才见分晓。npm 类想根治
+  可在 NAS 上 `npm config set registry https://registry.npmmirror.com`(实测同一个包的元数据 14s → 0.8s)—— 未擅自改。
+- dsh 可选 SQLite 持久化:用户显式 patch 切过去后新事件只进 `<root>/.segments/sessions.sqlite`,JSONL 只剩导入前缀 →
+  捕获静默停滞,目前无告警(已知限制,记在台账 note)。
+- 本机 `~/.dsh/cordis.patch.yml` 的 memorysql `url` 是 `127.0.0.1:8645`(MemorySQL 实际在 **8642**),11-23 被手改过 →
+  这条连接是坏的,重跑连接向导即可纠正(未擅自改用户配置)。
+- DSH NEXT 2.0.24-next 构建于 11-19,早于 harness alpha.3,winget 无更新,暂无法实测;MiMo Desktop 26.1120 → 26.1201
+  可升未升(mimocode 是 opencode fork,若跟进 ≥2.4 的拆分布局,本次适配同样覆盖)。
+- Claude Code 升级后默认模型 `workbuddy/hy4free` 报 `400 service info not found`(WorkBuddy 反代侧下线了该模型),与适配无关。
+- 验证留下的痕迹:`~/.claude/projects/H-----MemorySQL-out-tmp-claude-probe/`(claudecode 探针会话,未删);
+  `out/tmp/opencode-2.4.5/`(两份真实 2.4.5 库留档,274MB 二进制已删);`out/tmp/wol-nas.mjs`(WoL 发包脚本,未入库)。
+  NAS 侧的临时目录(`/tmp/msql-*`)已清,clone 干净。
+
+---
+
 ## 2026-12-05 · 直连网线拔掉后,NAS 访问入口切到路由器(192.168.31.100)
 
 **背景:** 主力机↔NAS 的 2.5G 直连网线被拔,`192.168.10.2` 那条路径整体失效 —— NAS 面板(`:8789`)打不开,`ssh -F none … 192.168.10.2` 也不通。
