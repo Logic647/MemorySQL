@@ -31,7 +31,8 @@ import { fileURLToPath } from 'node:url'
 import { ledgerFingerprint } from '../tools/upstream-watch/fingerprint.mjs'
 import { shouldRetryUpload, uploadBackoffMs } from '../tools/upstream-watch/retry.mjs'
 import { applyFreshness, scanLatestMtime } from '../tools/upstream-watch/nas-freshness.mjs'
-import { NAS_AGENTS } from './nas-targets.mjs'
+import { NAS_AGENTS, decideUpgrade, normalizeVersion, shouldRunSession } from './nas-targets.mjs'
+import { runStep } from './nas-run-step.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.join(HERE, '..')
@@ -64,21 +65,6 @@ function log(...a) {
 }
 
 // 看守表在 scripts/nas-targets.mjs(与面板共用一份,避免两边漂移)。
-
-
-function runStep(cmd, timeoutMs) {
-  try {
-    const out = execFileSync(cmd[0], cmd.slice(1), {
-      encoding: 'utf-8',
-      timeout: timeoutMs,
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
-    return { ok: true, out }
-  } catch (e) {
-    // 超时/非零退出/命令不存在都到这;只留第一行,报告里够定位即可
-    return { ok: false, out: String(e?.message ?? e).split('\n')[0].slice(0, 200) }
-  }
-}
 
 function firstLine(s) {
   return String(s ?? '').split('\n')[0].trim().slice(0, 80)
@@ -115,73 +101,128 @@ function dataRootsFromLedger() {
 }
 
 /**
- * 步骤一:逐家「探测版本 → 升级 → 逼会话」。
- * 版本没变就不跑会话(省额度、省时间);版本变了才跑 —— 新会话的目的就是
- * 让新版本写下它的格式。单家任何失败都不中断其他家,失败进 sponsored[id] 的
- * error 字段,由 applyFreshness 把对应的 🟢 降级成 🟠(宁可黄也不假绿)。
+ * 步骤一:逐家「探测版本 → 问上游有没有新版 → 升级 → 逼会话」。
+ * 升级与否由 decideUpgrade 决定(nas-targets.mjs):npm 类先 `npm view` 比远端,
+ * 二进制安装器类按周期强制重装。跑不跑会话由 shouldRunSession 决定:本轮装过,
+ * 或当前版本还没有自己的数据。单家任何失败都不中断其他家,失败进 sponsored[id]
+ * 的 error 字段,由 applyFreshness 把对应的 🟢 降级成 🟠(宁可黄也不假绿)。
+ *
+ * ⚠ 版本水位**逐家落盘**,不等整轮结束:一轮可能跑一小时以上(omp 的 300MB
+ * 安装器 NAS 实测 40 分钟),中途被单元超时/人工 stop 打断时,已跑完的几家不能
+ * 白跑 —— 不落盘的话 versions.json 还是旧的,第二天安装器类又判「距上次升级
+ * 满 7 天」再强制重装,天天如此,上报永远走不到最后一步。dry-run 不写盘。
  */
 function updateAndSession(ledgerRoots, nasState) {
   const sponsored = {}
   for (const a of NAS_AGENTS) {
     if (!ledgerRoots[a.id]) continue
-    const fact = { version: null, updatedAt: null, dataAt: null, versionError: null, sessionError: null, sessionRan: false }
+    const fact = processAgent(a, ledgerRoots[a.id], nasState.versions?.[a.id])
     sponsored[a.id] = fact
-
-    const v1 = runStep(a.versionCmd, 20_000)
-    let version = v1.ok ? firstLine(v1.out) : null
-    const prev = nasState.versions?.[a.id]
-
-    if (skipUpdate) {
-      // 调试路径:沿用持久化的版本元数据,不升级不跑会话
-      fact.version = version ?? prev?.version ?? null
-      fact.updatedAt = prev?.updatedAt ?? null
-      fact.dataAt = scanLatestMtime(ledgerRoots[a.id], HOME)
-      continue
-    }
-
-    // 版本探测失败不直接放弃:可能 CLI 坏了/被卸了,试着装回来
-    if (!v1.ok) {
-      const fix = runStep(a.updateCmd, 300_000)
-      const v2 = runStep(a.versionCmd, 20_000)
-      if (v2.ok) {
-        version = firstLine(v2.out)
-        log(`${a.id}: 版本探测失败后重装恢复 → ${version}`)
-      } else {
-        fact.versionError = v1.out
-        log(`⚠ ${a.id}: 版本探测失败(${v1.out}),重装也未恢复(${fix.out})`)
-        fact.dataAt = scanLatestMtime(ledgerRoots[a.id], HOME)
-        continue
-      }
-    }
-
-    const changed = !prev || (version && version !== prev.version)
-    if (changed) {
-      const upd = runStep(a.updateCmd, 300_000)
-      if (!upd.ok) {
-        fact.versionError = `升级失败: ${upd.out}`
-        log(`⚠ ${a.id}: 升级失败(${upd.out})`)
-        fact.dataAt = scanLatestMtime(ledgerRoots[a.id], HOME)
-        continue
-      }
-      const v2 = runStep(a.versionCmd, 20_000)
-      fact.version = v2.ok ? firstLine(v2.out) : version
-      fact.updatedAt = new Date().toISOString()
-      fact.sessionRan = true
-      log(`${a.id}: ${prev?.version ?? '(首次)'} → ${fact.version},跑最小会话逼新格式…`)
-      const sess = runStep(a.sessionCmd, 180_000)
-      if (!sess.ok) {
-        fact.sessionError = sess.out
-        log(`⚠ ${a.id}: 最小会话失败(${sess.out})—— 若是登录过期,需人工重新登录`)
-      }
-    } else {
-      fact.version = version
-      fact.updatedAt = prev.updatedAt ?? null
-      fact.sessionRan = false
-      log(`${a.id}: 版本未变(${version}),跳过升级与会话`)
-    }
-    fact.dataAt = scanLatestMtime(ledgerRoots[a.id], HOME)
+    nasState.versions ??= {}
+    nasState.versions[a.id] = { version: fact.version, updatedAt: fact.updatedAt }
+    if (!dryRun) saveNasState({ ...nasState, lastError: null })
   }
   return sponsored
+}
+
+/**
+ * 单家处理。返回运行时事实(applyFreshness / 报告 / 面板的输入),任何失败都不抛。
+ */
+function processAgent(a, root, prev) {
+  const fact = { version: null, updatedAt: null, dataAt: null, versionError: null, sessionError: null, sessionRan: false }
+  const timeout = a.updateTimeoutMs ?? 300_000
+  const runSession = (why) => {
+    fact.sessionRan = true
+    log(`${a.id}: ${why},跑最小会话逼新格式…`)
+    const sess = runStep(a.sessionCmd, 180_000)
+    if (!sess.ok) {
+      fact.sessionError = sess.out
+      log(`⚠ ${a.id}: 最小会话失败(${sess.out})—— 若是登录过期,需人工重新登录`)
+    }
+  }
+
+  const v1 = runStep(a.versionCmd, 20_000)
+  let version = v1.ok ? firstLine(v1.out) : null
+
+  if (skipUpdate) {
+    // 调试路径:沿用持久化的版本元数据,不升级不跑会话
+    fact.version = version ?? prev?.version ?? null
+    fact.updatedAt = prev?.updatedAt ?? null
+    fact.dataAt = scanLatestMtime(root, HOME)
+    return fact
+  }
+
+  // 本轮跑过 updateCmd 的时刻(重装恢复 / 升级);没跑过就是 null
+  let installedAt = null
+
+  // 版本探测失败不直接放弃:可能 CLI 坏了/被卸了,试着装回来
+  if (!v1.ok) {
+    const fix = runStep(a.updateCmd, timeout)
+    const v2 = runStep(a.versionCmd, 20_000)
+    if (v2.ok) {
+      version = firstLine(v2.out)
+      installedAt = new Date().toISOString()
+      log(`${a.id}: 版本探测失败后重装恢复 → ${version}`)
+    } else {
+      fact.versionError = v1.out
+      log(`⚠ ${a.id}: 版本探测失败(${v1.out}),重装也未恢复(${fix.out})`)
+      fact.dataAt = scanLatestMtime(root, HOME)
+      return fact
+    }
+  }
+
+  // 先问上游再决定装不装(decideUpgrade)。旧实现只比较「当前版本 vs 上次
+  // 记录」—— 可探针自己从不升级,当前版本永远不变,等于从不升级:11-22 到
+  // 12-05 这 11 家一次没升过,「0 漂移」验的全是旧格式。
+  let remote = null
+  if (a.latestCmd) {
+    const r = runStep(a.latestCmd, 60_000)
+    if (r.ok) remote = firstLine(r.out)
+    else log(`⚠ ${a.id}: 远端版本探测失败(${r.out}),退回按周期强制升级`)
+  }
+  const { upgrade, reason } = decideUpgrade({
+    current: version,
+    remote,
+    // 重装恢复也算本轮升过:安装器类不能再按旧水位强制重装第二遍(omp 一遍 40 分钟)
+    prevUpdatedAt: installedAt ?? prev?.updatedAt,
+    forceUpgradeDays: a.forceUpgradeDays
+  })
+
+  fact.version = version
+  if (upgrade) {
+    const upd = runStep(a.updateCmd, timeout)
+    if (!upd.ok) {
+      // 装的还是旧版本:水位不动,明天接着试(安装器类按周期、npm 类按远端版本)
+      fact.updatedAt = prev?.updatedAt ?? null
+      fact.versionError = `升级失败: ${upd.out}`
+      log(`⚠ ${a.id}: 升级失败(${upd.out})`)
+      fact.dataAt = scanLatestMtime(root, HOME)
+      return fact
+    }
+    const v2 = runStep(a.versionCmd, 20_000)
+    fact.version = v2.ok ? firstLine(v2.out) : version
+    installedAt = new Date().toISOString()
+  }
+
+  const dataBefore = scanLatestMtime(root, HOME)
+  // 重装恢复之前装的是什么版本无从得知,拿上次记录的比
+  const before = v1.ok ? version : prev?.version
+  const versionChanged = normalizeVersion(fact.version) !== normalizeVersion(before)
+  const installed = Boolean(installedAt)
+  if (shouldRunSession({ installed, versionChanged, dataAt: dataBefore, updatedAt: prev?.updatedAt })) {
+    // 版本没变还跑会话只有两种原因,日志里要分清(数据新不新与「装过」无关)
+    const why = versionChanged
+      ? `${before ?? '?'} → ${fact.version}(${v1.ok ? reason : '重装恢复'})`
+      : installed
+        ? `重装后仍是 ${fact.version}(版本没变)`
+        : `仍是 ${fact.version},但数据早于该版本的更新时间`
+    runSession(why)
+  } else {
+    log(`${a.id}: 已是最新(${fact.version},${reason}),跳过升级与会话`)
+  }
+  fact.updatedAt = installedAt ?? prev?.updatedAt ?? null
+  fact.dataAt = fact.sessionRan ? scanLatestMtime(root, HOME) : dataBefore
+  return fact
 }
 
 /** 跑黑盒检查,拿 JSON。子进程而非 import,与 dev 探针同款(工具与生产代码解耦) */
@@ -361,8 +402,9 @@ for (let i = 1; i <= 3; i++) {
 const nasState = loadNasState()
 const ledgerRoots = dataRootsFromLedger()
 const sponsored = updateAndSession(ledgerRoots, nasState)
+// versions 已在 updateAndSession 里逐家写入,这里只清掉已不在看守表/台账里的旧条目
 nasState.versions = Object.fromEntries(
-  Object.entries(sponsored).map(([id, s]) => [id, { version: s.version, updatedAt: s.updatedAt }])
+  Object.entries(nasState.versions ?? {}).filter(([id]) => id in sponsored)
 )
 nasState.lastRunAt = new Date().toISOString()
 

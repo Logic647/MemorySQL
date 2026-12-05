@@ -25,7 +25,52 @@
  */
 
 /** @typedef {{ id: string, label: string, updateCmd: string[], versionCmd: string[],
- *              sessionCmd: string[], loginCmd: string[] | null, sshFallback: string }} NasAgent */
+ *              sessionCmd: string[], loginCmd: string[] | null, sshFallback: string,
+ *              latestCmd?: string[], updateTimeoutMs?: number, forceUpgradeDays?: number }} NasAgent */
+
+/**
+ * 版本字符串归一:取首个 x.y.z。各家 `--version` 的输出前缀五花八门
+ * (`omp/19.1.0`、`omo 5.1.81 (engine: …)`、`GitHub Copilot CLI 1.0.108.`、
+ * `v4.1.28`),只认数字三元组才比得动。
+ */
+export function normalizeVersion(s) {
+  const m = String(s ?? '').match(/(\d+)\.(\d+)\.(\d+)/)
+  return m ? m[0] : null
+}
+
+/**
+ * 该不该跑 updateCmd。
+ *
+ * 旧逻辑只比较「当前版本 vs 上次记录」—— 可探针自己从不升级,当前版本当然
+ * 永远不变:2026-11-22 到 12-05,NAS 上 11 家**一次都没升过**,「黑盒 0 漂移」
+ * 验的全是旧版本(看板 versionGap 因此挂着 9 家)。正确顺序是先问上游:
+ *  - `latestCmd` 探测成功:远端 ≠ 本地 → 升(npm 类,`npm view` 几秒钟)
+ *  - 探测不到(二进制安装器类/闭源):距上次成功升级满 `forceUpgradeDays` 天就
+ *    强制升一次 —— 安装器幂等,重跑即更新
+ */
+export function decideUpgrade({ current, remote, prevUpdatedAt, now = Date.now(), forceUpgradeDays = 7 }) {
+  const cur = normalizeVersion(current)
+  const rem = normalizeVersion(remote)
+  if (cur && rem) return { upgrade: rem !== cur, reason: rem !== cur ? 'upstream' : 'latest' }
+  const ageDays = prevUpdatedAt ? (now - Date.parse(prevUpdatedAt)) / 86_400_000 : Infinity
+  const upgrade = !(ageDays < forceUpgradeDays)
+  return { upgrade, reason: upgrade ? 'forced' : 'fresh' }
+}
+
+/**
+ * 升级之后还要不要跑最小会话。
+ *  - 本轮装过(升级 / 强制重装 / 重装恢复)或版本变了:**一律跑**。装过就记
+ *    `updatedAt = now`,而数据必须比它新才算 🟢 —— 不跑的话旧数据立刻「早于
+ *    当前版本」,同版本重装也会把 🟢 误降成 🟠(每 7 天一次,安装器类三家全中)。
+ *  - 没装、版本没变:数据早于当前版本的更新时间才跑 —— 那是上次会话失败/被
+ *    跳过(登录过期、临时网络问题)。不重试的话一次偶发失败会挂到下一个版本
+ *    才被重跑,🟠 永远不自愈。
+ *  - 没数据/没水位不重试:没数据本来就不是 🟢,不存在假绿。
+ */
+export function shouldRunSession({ installed, versionChanged, dataAt, updatedAt }) {
+  if (installed || versionChanged) return true
+  return Boolean(updatedAt && dataAt && Date.parse(dataAt) < Date.parse(updatedAt))
+}
 
 /** @type {NasAgent[]} */
 export const NAS_AGENTS = [
@@ -33,6 +78,8 @@ export const NAS_AGENTS = [
     id: 'qoder',
     label: 'Qoder',
     updateCmd: ['npm', 'install', '-g', '@qoder-ai/qodercli@latest'],
+    // 先问 registry 再决定装不装(见 decideUpgrade);npm 类一律如此
+    latestCmd: ['npm', 'view', '@qoder-ai/qodercli', 'version'],
     versionCmd: ['qoder', '--version'],
     // -p = print 模式(Claude 系 CLI 惯例):跑一轮真会话写 JSONL,成功即退出
     sessionCmd: ['qoder', '-p', 'Reply with exactly: ok'],
@@ -43,6 +90,9 @@ export const NAS_AGENTS = [
     id: 'codebuddy',
     label: 'CodeBuddy',
     updateCmd: ['npm', 'install', '-g', '@tencent-ai/codebuddy-code@latest'],
+    latestCmd: ['npm', 'view', '@tencent-ai/codebuddy-code', 'version'],
+    // 包解压后 233MB,NAS 走官方 npm 源很慢(2026-12-05 实测:默认 300s 必超时)
+    updateTimeoutMs: 1_200_000,
     versionCmd: ['codebuddy', '--version'],
     sessionCmd: ['codebuddy', '-p', 'Reply with exactly: ok'],
     loginCmd: ['codebuddy', 'login'],
@@ -52,6 +102,7 @@ export const NAS_AGENTS = [
     id: 'copilot',
     label: 'GitHub Copilot CLI',
     updateCmd: ['npm', 'install', '-g', '@github/copilot@latest'],
+    latestCmd: ['npm', 'view', '@github/copilot', 'version'],
     versionCmd: ['copilot', '--version'],
     sessionCmd: ['copilot', '-p', 'Reply with exactly: ok'],
     // `copilot login` 是真实子命令(2026-11-10 在 NAS 上 --help 核对;1.0.108)
@@ -62,6 +113,11 @@ export const NAS_AGENTS = [
     id: 'droid',
     label: 'Droid (Factory)',
     updateCmd: ['sh', '-c', 'curl -fsSL https://app.factory.ai/cli | sh'],
+    // 闭源 + 无版本源:只能按周期强制重装(默认 7 天,见 decideUpgrade)。
+    // 官方下载站从 NAS 拉得慢:2026-12-05 实测 300s 超时后下载还在跑(孤儿,见
+    // nas-run-step 的 withGroupKill),放宽到 30 分钟
+    forceUpgradeDays: 7,
+    updateTimeoutMs: 1_800_000,
     versionCmd: ['droid', '--version'],
     sessionCmd: ['droid', 'exec', 'Reply with exactly: ok'],
     // droid **没有 login 子命令**(--help 只有 resume/exec/daemon/search/update/
@@ -73,6 +129,7 @@ export const NAS_AGENTS = [
     id: 'qwencode',
     label: 'Qwen Code',
     updateCmd: ['npm', 'install', '-g', '@qwen-code/qwen-code@latest'],
+    latestCmd: ['npm', 'view', '@qwen-code/qwen-code', 'version'],
     versionCmd: ['qwen', '--version'],
     sessionCmd: ['qwen', '-p', 'Reply with exactly: ok'],
     loginCmd: ['qwen', 'login'],
@@ -82,6 +139,7 @@ export const NAS_AGENTS = [
     id: 'gemini',
     label: 'Gemini CLI',
     updateCmd: ['npm', 'install', '-g', '@google/gemini-cli@latest'],
+    latestCmd: ['npm', 'view', '@google/gemini-cli', 'version'],
     versionCmd: ['gemini', '--version'],
     sessionCmd: ['gemini', '-p', 'Reply with exactly: ok'],
     loginCmd: ['gemini', 'login'],
@@ -91,6 +149,7 @@ export const NAS_AGENTS = [
     id: 'kimicli',
     label: 'Kimi Code',
     updateCmd: ['npm', 'install', '-g', '@moonshot-ai/kimi-code@latest'],
+    latestCmd: ['npm', 'view', '@moonshot-ai/kimi-code', 'version'],
     versionCmd: ['kimi', '--version'],
     sessionCmd: ['kimi', '-p', 'Reply with exactly: ok'],
     loginCmd: ['kimi', 'login'],
@@ -102,6 +161,7 @@ export const NAS_AGENTS = [
     label: 'Pi',
     // 官方 npm 安装文档带 --ignore-scripts(pi 不需要依赖生命周期脚本,照抄)
     updateCmd: ['npm', 'install', '-g', '--ignore-scripts', '@earendil-works/pi-coding-agent@latest'],
+    latestCmd: ['npm', 'view', '@earendil-works/pi-coding-agent', 'version'],
     versionCmd: ['pi', '--version'],
     // docs/cli.md:--print 跑完写会话即退出(-p 同义)
     sessionCmd: ['pi', '--print', 'Reply with exactly: ok'],
@@ -115,6 +175,10 @@ export const NAS_AGENTS = [
     label: 'omp (oh-my-pi)',
     // 预编译二进制 + SHA-256 校验的官方安装器(重跑即更新);仓库 can1357/oh-my-pi
     updateCmd: ['sh', '-c', 'curl -fsSL https://omp.sh/install | sh'],
+    // 没有廉价的「远端最新版」可问(curl|sh 安装器)→ 每 7 天强制重装一次;
+    // R2 二进制 300MB,NAS 实测 40 分钟,默认 300s 超时必然失败(2026-11-22 踩过)
+    forceUpgradeDays: 7,
+    updateTimeoutMs: 3_600_000,
     versionCmd: ['omp', '--version'],
     // README:「omp -p answers a single prompt and exits」
     sessionCmd: ['omp', '-p', 'Reply with exactly: ok'],
@@ -128,6 +192,7 @@ export const NAS_AGENTS = [
     // 2026-11-22 在 NAS 上实测 npm -g 装了 25+ 分钟没装完(依赖树太大),
     // 二进制安装器十几秒完成 —— 探针的 300s 升级超时等不起 npm 路线
     updateCmd: ['sh', '-c', 'curl -fsSL https://get.omo.dev/install.sh | bash'],
+    forceUpgradeDays: 7,
     versionCmd: ['omo', '--version'],
     // NAS 实测(2026-11-22,omo 5.1.81):没有 run 子命令,print 模式同 pi 系是
     // 主命令上的 -p/--print(docs 里的 `run <message>` 是 OpenCode 版的用法)
@@ -141,6 +206,7 @@ export const NAS_AGENTS = [
     id: 'cline',
     label: 'Cline CLI',
     updateCmd: ['npm', 'install', '-g', 'cline@latest'],
+    latestCmd: ['npm', 'view', 'cline', 'version'],
     versionCmd: ['cline', '--version'],
     // npm README:位置参数 one-shot(yolo 默认,跑完即退)
     sessionCmd: ['cline', 'Reply with exactly: ok'],
