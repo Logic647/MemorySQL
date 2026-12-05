@@ -72,20 +72,28 @@ function isoUtcMs(iso: string): number | null {
   return Number.isNaN(ms) ? null : ms
 }
 
-/** ps 的 etime:[[dd-]hh:]mm:ss → 秒;认不出来返回 null */
+/** ps 的 etime:[[dd-]hh:]mm:ss 或 etimes 的纯秒数 → 秒;认不出来返回 null */
 export function parseElapsedSeconds(etime: string): number | null {
-  const m = /^(?:(\d+)-)?(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(etime.trim())
+  const t = etime.trim()
+  // `ps -o etimes=` 直接给整数秒(不需要推断格式,优先用它)
+  if (/^\d+$/.test(t)) return Number(t)
+  const m = /^(?:(\d+)-)?(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(t)
   if (!m) return null
   // 只有两段时是 mm:ss(macOS 不足一小时),三段是 hh:mm:ss
   const [h, mi] = m[4] === undefined ? [0, Number(m[2])] : [Number(m[2]), Number(m[3])]
   return ((Number(m[1] ?? 0) * 24 + h) * 60 + mi) * 60 + Number(m[4] ?? m[3])
 }
 
-/** `ps -axo etime=,comm=` 的输出;启动时刻 = now - etime */
+/**
+ * `ps -e -o etimes=,comm=` 的输出;启动时刻 = now - 秒数。
+ * 用 `-e` 而不是 `-axo`:`-a` 会漏掉**会话首进程**(实测 CI 上 node 正是会话首进程,
+ * 于是 listProcesses(['node']) 永远找不到自己)。etimes 是整数秒,比 etime 的
+ * 多格式稳,也不需要在客户端推断 dd-/hh: 前缀。
+ */
 export function parsePosixProcessLines(stdout: string, nowMs: number): RunningProcess[] {
   const out: RunningProcess[] = []
   for (const raw of stdout.split('\n')) {
-    const m = /^(\S+)\s+(.+)$/.exec(raw.trim())
+    const m = /^(\d+)\s+(.+)$/.exec(raw.trim())
     if (!m) continue
     const secs = parseElapsedSeconds(m[1])
     out.push({ name: processNameOf(m[2]), startedAt: secs === null ? null : nowMs - secs * 1000 })

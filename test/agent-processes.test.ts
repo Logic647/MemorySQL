@@ -46,29 +46,34 @@ describe('Windows:Get-Process 输出', () => {
 })
 
 describe('ps 输出', () => {
-  it('etime 三种写法都认;启动时刻 = now - etime', () => {
+  it('etimes 的整数秒直接认;etime 的三种写法也认(dd-/hh:mm:ss/mm:ss)', () => {
+    expect(parseElapsedSeconds('207')).toBe(207)
     expect(parseElapsedSeconds('03:27')).toBe(207)
     expect(parseElapsedSeconds('1:02:03')).toBe(3723)
     expect(parseElapsedSeconds('2-01:00:00')).toBe(2 * 86400 + 3600)
     expect(parseElapsedSeconds('1:2')).toBeNull()
+  })
+
+  it('etimes 行(启动时刻 = now - 秒数);认不出的行跳过', () => {
     const now = Date.parse('2026-12-05T05:30:00Z')
     const out = parsePosixProcessLines(
       [
-        '     03:27 /Applications/ZCode.app/Contents/MacOS/ZCode',
-        '1:02:03 zcode',
-        '  2-01:00:00 /usr/bin/opencode',
+        '    207 /Applications/ZCode.app/Contents/MacOS/ZCode',
+        '3723 zcode',
+        '176400 /usr/bin/opencode',
         'bogus'
       ].join('\n'),
       now
     )
-    expect(out[0]).toEqual({ name: 'zcode', startedAt: now - 207_000 })
-    expect(out[1].startedAt).toBe(now - 3_723_000)
-    expect(out[2].startedAt).toBe(now - (2 * 86400 + 3600) * 1000)
-    expect(out).toHaveLength(3)
+    expect(out).toEqual([
+      { name: 'zcode', startedAt: now - 207_000 },
+      { name: 'zcode', startedAt: now - 3_723_000 },
+      { name: 'opencode', startedAt: now - 176_400_000 }
+    ])
   })
 
-  it('etime 认不出来时 startedAt 为 null', () => {
-    expect(parsePosixProcessLines('xx:yy zcode', 1000)[0].startedAt).toBeNull()
+  it('etime 格式的行不再由 parsePosixProcessLines 处理(它只读 etimes)', () => {
+    expect(parsePosixProcessLines('03:27 /Applications/ZCode.app/Contents/MacOS/ZCode', 1000)).toEqual([])
   })
 })
 

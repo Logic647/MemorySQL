@@ -21,16 +21,13 @@ const LIST_TIMEOUT_MS = 8000
 /** `names` 只是给测试换成一定存在的进程名(如 node);生产用登记表 */
 export function listProcesses(names: readonly string[] = AGENT_PROCESSES.flatMap((a) => a.names)): Promise<RunningProcess[]> {
   return new Promise((resolve) => {
-    if (names.length === 0) {
+    // 名字来自常量表;正则只是保证没有任何奇怪字符进命令行
+    if (names.length === 0 || names.some((n) => !/^[a-z0-9][a-z0-9-]*$/i.test(n))) {
       resolve([])
       return
     }
+    const wanted = new Set(names.map((n) => n.toLowerCase()))
     if (process.platform === 'win32') {
-      // 名字来自常量表;正则只是保证没有任何奇怪字符进命令行
-      if (names.some((n) => !/^[a-z0-9][a-z0-9-]*$/i.test(n))) {
-        resolve([])
-        return
-      }
       const script =
         `$p = Get-Process -Name ${names.join(',')} -ErrorAction SilentlyContinue\n` +
         "foreach ($x in $p) { $t = ''; try { $t = $x.StartTime.ToUniversalTime().ToString('o') } catch {}; '{0}|{1}' -f $x.ProcessName, $t }"
@@ -42,9 +39,12 @@ export function listProcesses(names: readonly string[] = AGENT_PROCESSES.flatMap
       )
       return
     }
-    execFile('ps', ['-axo', 'etime=,comm='], { timeout: LIST_TIMEOUT_MS }, (err, stdout) => {
+    // -e 取全部进程:-a 会漏掉会话首进程(CI 上 node 正是会话首进程)
+    execFile('ps', ['-e', '-o', 'etimes=,comm='], { timeout: LIST_TIMEOUT_MS }, (err, stdout) => {
       const text = String(stdout ?? '')
-      resolve(err && !text ? [] : parsePosixProcessLines(text, Date.now()))
+      // ps 没有按名字过滤的通用写法(-C 不含会话首进程且 macOS 行为不同),
+      // 取完在 JS 里筛,与 Windows 分支的语义一致
+      resolve(err && !text ? [] : parsePosixProcessLines(text, Date.now()).filter((p) => wanted.has(p.name)))
     })
   })
 }

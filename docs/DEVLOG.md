@@ -34,6 +34,7 @@
 
 - 筛 ZCode 日志先按「同一行同时出现 memorysql 和 mcp」过滤,结果全是工作区路径里带 `MemorySQL` 的无关事件;要按 `context.mcpServerName` 精确筛。
 - 用 PowerShell 按 `CommandLine -match '<标记>'` 清理临时实例时,这条 PowerShell 自己的命令行里也含该标记 → 把自己杀了(退出码 -1);标记要拼出来(`'gui-smoke-' + 'profile'`)。
+- **`ps -axo` 在 CI 的 Linux 上取不到 node 自己**:`-a` 排除会话首进程,而 runner 下 node/npm 正是会话首进程 —— 本地 Windows 测不出来,CI 的 ubuntu job 当场红(它连我自己那两条「真查一次进程表」的用例)。改用 `ps -e -o etimes=,comm=`(全部进程 + 整数秒,不必再推断 `dd-`/`hh:` 格式),并在 JS 里按名字筛。
 - Edit 工具的 `old_string` 末尾带换行、`new_string` 不带,会把下一行接到当前行尾(测试文件里出现 `{    db.prepare(`);靠 `git diff --stat` 的「0 deletions」与 `cat -A` 发现。
 
 ### 待用户
