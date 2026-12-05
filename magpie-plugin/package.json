@@ -1,6 +1,6 @@
 {
   "name": "@logic647/tools-memorysql",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Cross-agent session archive and project handoff inside magpie: a built-in local SQLite knowledge base that archives local agent conversations by default (capture: false opts out), per-agent memory injection, memory activity and recall stats, LLM project summaries and memory tidying with undo, 10 memory/session tools, and a MemorySQL page. No separate app needed.",
   "type": "module",
   "main": "./index.mjs",
@@ -61,7 +61,7 @@
       "skipSubagents": true,
       "recallRemote": false,
       "captureRemote": false,
-      "pagePort": 3488
+      "pagePort": 3493
     },
     "page": {
       "title": "MemorySQL",
@@ -73,7 +73,7 @@
       "file": "page/index.html",
       "icon": "page/icon.png",
       "service": {
-        "port": 3488,
+        "port": 3493,
         "option": "pagePort"
       }
     },

@@ -4,6 +4,28 @@
 
 ---
 
+## 2026-12-05 · magpie 插件 0.7.2：页面默认端口 3488 与 page-fingerprint 冲突
+
+PR #1403 五天内没有进度，复查发现不是评审问题，而是**默认端口撞了**：社区仓库
+在 11-28 之后合入了 `packages/fingerprint`，它的页面服务默认也是 **3488**；
+最新 `scripts/registry.mjs` 的 `portProblems` 会判
+「`page-fingerprint` 和 `tools-memorysql` 都声明 3488」，`check.mjs` 直接红。
+因为首次贡献者的 `pr`/`bumped` 工作流一直停在 `action_required`，CI 没跑过，
+所以这个错在 PR 页面上看不出来；评审也只是 CHANGES_REQUESTED 后等人复审。
+
+- 默认页面端口 **3488 → 3493**：`service.mjs` 的 `DEFAULT_PORT`、`page/boot.js`
+  的两处回退、`package.json` 的 `magpie.page.service.port` / `magpie.options.pagePort`、
+  README 与设计文档同步；`pagePort` 选项本身不变，只是默认值改了。
+- 用最新 main 的 `scripts/check.mjs` + `registry.mjs` 复测：
+  - 旧 3488：`✗ ports`，两条（与 page-fingerprint 冲突 + 代码里的 3493 未声明）；
+  - 新 3493：`✓ registry.json`、`✓ ports`，exit 0。
+- 版本 **0.7.1 → 0.7.2**（社区包与上游同步）。测试仍 54（53 pass + 1 skip）。
+- **教训**：新插件 PR 等待期间要定期用**最新 main 的 check 脚本**跑一次；端口
+  冲突这类新增规则不会体现在 PR 的 `mergeable` 上，而 action_required 又会把
+  CI 红掩盖掉。
+
+---
+
 ## 2026-11-28 · magpie 插件 0.7.1：按 PR #1403 审查修复（数据安全 + 测试进包）
 
 yetone 在 #1403 给出 CHANGES_REQUESTED（7 must / 5 should / 7 nit），逐条修：

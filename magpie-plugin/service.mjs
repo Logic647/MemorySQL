@@ -13,7 +13,7 @@ import { getBackend } from './lib/backend/index.mjs'
 import { mapAgent } from './lib/agent-map.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
-const DEFAULT_PORT = 3488
+const DEFAULT_PORT = 3493
 // 每次宿主启动换一个 token，注入到页面 HTML 的 <meta>；API 必须带它。
 // sandbox iframe 的 Origin 是 null，任何站点都能嵌一个 sandbox 去 fetch
 // loopback——没有 token 的话本地记忆会被任意网页读走。

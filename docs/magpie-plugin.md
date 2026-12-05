@@ -84,7 +84,7 @@ magpie tool server /mcp/magpie/tools ──► backend.call('memory_*')
         │ tools/call
 agent 的 MCP 客户端
 
-magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3488 ──► backend
+magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3493 ──► backend
 ```
 
 ### 3.1 后端抽象
@@ -372,6 +372,14 @@ schema 一改就漂移。app 模式走 MCP 契约；embedded 模式用自己的�
   （只在工具描述和续接包里声明，不改写用户文件）。
 - 未做：真实 agent 经网关的多天活动数据（本地只用模拟请求验证计数）；
   整理取消（在途一轮仍不可中断）。
+
+2026-12-05（端口修复，0.7.2）：
+
+- 社区仓库在 11-28 之后合入了 `packages/fingerprint`，其页面服务默认 **3488**；
+  最新 `scripts/registry.mjs` 的 `portProblems` 会判它与本包冲突，`check.mjs` 红。
+  本包默认页面端口改为 **3493**（`service.mjs` / `page/boot.js` / `package.json` /
+  README / 设计文档同步），`pagePort` 选项不变。用最新 main 的 check 复测：
+  旧 3488 报 2 条，新 3493 为 `✓ registry.json` + `✓ ports`。
 
 2026-11-28（审查修复，0.7.1）：
 
