@@ -1,48 +1,48 @@
 {
-  "generatedAt": "2026-12-02T13:46:37.156Z",
-  "version": "0.7.10",
-  "publishedAt": "2026-11-28T14:54:51Z",
-  "releaseUrl": "https://github.com/Logic647/MemorySQL/releases/tag/v0.7.10",
+  "generatedAt": "2026-12-05T09:42:45.174Z",
+  "version": "0.7.11",
+  "publishedAt": "2026-12-05T09:41:57Z",
+  "releaseUrl": "https://github.com/Logic647/MemorySQL/releases/tag/v0.7.11",
   "assets": [
     {
-      "name": "MemorySQL-0.7.10-arm64.dmg",
-      "size": 119389986,
-      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.10/MemorySQL-0.7.10-arm64.dmg",
+      "name": "MemorySQL-0.7.11-arm64.dmg",
+      "size": 119395421,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.11/MemorySQL-0.7.11-arm64.dmg",
       "kind": "dmg",
       "arch": "arm64"
     },
     {
-      "name": "MemorySQL-0.7.10-x64.dmg",
-      "size": 125014165,
-      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.10/MemorySQL-0.7.10-x64.dmg",
+      "name": "MemorySQL-0.7.11-x64.dmg",
+      "size": 125012972,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.11/MemorySQL-0.7.11-x64.dmg",
       "kind": "dmg",
       "arch": "x64"
     },
     {
-      "name": "MemorySQL-0.7.10.AppImage",
-      "size": 126142359,
-      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.10/MemorySQL-0.7.10.AppImage",
+      "name": "MemorySQL-0.7.11.AppImage",
+      "size": 126146433,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.11/MemorySQL-0.7.11.AppImage",
       "kind": "appimage",
       "arch": null
     },
     {
-      "name": "memorysql-0.7.10.tar.gz",
-      "size": 120101462,
-      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.10/memorysql-0.7.10.tar.gz",
+      "name": "memorysql-0.7.11.tar.gz",
+      "size": 120106371,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.11/memorysql-0.7.11.tar.gz",
       "kind": "targz",
       "arch": null
     },
     {
-      "name": "MemorySQL-Setup-0.7.10.exe",
-      "size": 104384215,
-      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.10/MemorySQL-Setup-0.7.10.exe",
+      "name": "MemorySQL-Setup-0.7.11.exe",
+      "size": 104388090,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.11/MemorySQL-Setup-0.7.11.exe",
       "kind": "installer",
       "arch": null
     },
     {
-      "name": "memorysql_0.7.10_amd64.deb",
-      "size": 100693820,
-      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.10/memorysql_0.7.10_amd64.deb",
+      "name": "memorysql_0.7.11_amd64.deb",
+      "size": 100697456,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.7.11/memorysql_0.7.11_amd64.deb",
       "kind": "deb",
       "arch": null
     }

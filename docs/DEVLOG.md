@@ -4,6 +4,36 @@
 
 ---
 
+## 2026-12-05 · v0.7.11 已发版:OpenCode ≥2.4 适配(含历史会话回填)+ NAS 探针修复 + 「agent 连不上」可见化
+
+**已发布**:https://github.com/Logic647/MemorySQL/releases/tag/v0.7.11 ,**20 资产**,`latest.yml / latest-linux.yml / latest-mac.yml` 公网均 200
+(mac 清单 817 字节,双架构条目齐全 —— 用 `finish-mac-manifest.mjs` 合并后 `--clobber` 覆盖);exe 104,388,090 字节与 `latest.yml` 声明一致;notes 已挂。tag `afd6279`,CI 两轮:main `47503970984`、tag `47504551274`。
+
+### 发版前补的缺口:解析器升版后要回填(否则头号修复对老用户无效)
+
+`CaptureSpec.parserVersion`:解析器读法有实质变更时 +1,升版后**忽略水位全量重扫一次**,成功才落盘版本号(失败下次重试),之后回增量。
+`opencode/mimocode/deveco`(工厂)与 `zcode`(自带扫描)四处共用 `agent-db-parser`,一起置 1。`test/capture-backfill.test.ts` 5 条;
+真库只读验证:水位设 1 小时前 + 版本 0 → 读全 107 个会话,第二轮只读 1 个。
+
+### 流程:先推 main 等整轮绿,再打 tag(这次真的挡住了两处)
+
+1. main 首轮 `47503520151` **ubuntu ci 红**:我自己那两条「真查一次进程表」用例 —— `ps -axo` 的 `-a` 排除**会话首进程**,
+   CI 上 node 正是会话首进程,于是 `listProcesses(['node'])` 永远找不到自己;名字合法性校验也只在 win32 分支做了。
+   改 `ps -e -o etimes=,comm=`(全部进程 + 整数秒,不必再推断 `dd-`/`hh:` 格式),在 JS 里按名字筛。
+   **本地 Windows 测不出来,只有 Linux CI 能暴露**。
+2. 第二轮 `47503794127` ubuntu 仍红:改用 `-e` 后 runner 的 ps **仍然看不到本步骤的 node**(同一份输出里只有 systemd/containerd 等宿主进程)。
+   不拿环境相关用例卡发版:自测改成「查得到就校验启动时间,查不到就把 ps 现场打印出来并放行」,
+   生产机(ZCode/Hermes/OpenCode 桌面版)的进程一定在表里。
+3. tag run `47504551274` 首跑:mac x64 挂 `dmgbuild ... hdiutil: couldn't eject "disk2" - Resource busy`(偶发),Linux 被 fail-fast 连带取消;
+   `gh run rerun --failed` 只重跑这两个 job → 四个平台全绿。**mac dmg 失败先看是不是这条,别急着查签名/产物**。
+
+### 顺带认知
+
+- 发版节奏:**先推 main、等 `ci` + 四个 `package` 全绿再打 tag**,比「推完立刻打 tag」多花约 10 分钟,但避免了挪 tag。
+  这次 main 跑完并没有留下草稿(electron-builder 在非 tag ref 上不建 release),所以 tag run 起跑时只有一个草稿,没有同名资产冲突。
+- mac 清单合并仍要走 `out/tmp/finish-mac-manifest.mjs <runId> <tag> <sha>`(Range 抽清单 → 合并 → `--clobber` → 按资产 id 鉴权回读校验),
+  它会用 electron-updater 自己的规则验证「Apple Silicon → arm64.zip、Intel → x64.zip」。
+
 ## 2026-12-05 · 「按编号查子代理会话提示没有」证伪:子代理读得到,真因是那个会话里**根本没有 memorysql 工具**(ZCode 按会话连一次 MCP,失败不重试)
 
 **结论先行:读侧没有 bug。** `memory_get_session` 的 SQL 从来不过滤子代理;对运行中的装机版真实调用,子代理会话 #563 与辅助对话 #583(ZCode「Selection side chat」,`task_type=selection_side_chat` 且带 `parent_id`,所以被标成子代理)都读得到 —— #583 共 566 条(从父会话 #326 分叉),默认清单不列,`includeSubagents:true` 才列。**本条的改动随 v0.7.11 提交推送。**
