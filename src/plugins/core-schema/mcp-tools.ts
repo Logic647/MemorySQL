@@ -581,7 +581,8 @@ export function createMcpTools(deps: {
     {
       name: 'memory_list_sessions',
       description:
-        '【何时调用】需要按项目/agent/时间**列清单**时(例如"这个项目都有哪些会话""上周跑过什么"),或要拿会话 id 去 memory_get_session 深读时。按内容找东西用 memory_search。',
+        '【何时调用】需要按项目/agent/时间**列清单**时(例如"这个项目都有哪些会话""上周跑过什么"),或要拿会话 id 去 memory_get_session 深读时。按内容找东西用 memory_search。\n' +
+        '子代理/辅助对话会话默认不列(传 includeSubagents:true 可列出),清单里没有 ≠ 不存在:拿到编号就直接 memory_get_session。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -614,8 +615,9 @@ export function createMcpTools(deps: {
         const where = ['deleted = 0']
         const params: unknown[] = []
         // 子代理会话默认不进列表:它们是父会话派生的内部过程,数量和长度都
-        // 会压过真正的项目会话(真机 100 条 zcode 里 37 条是子代理)
-        if (!includeSubagents) where.push('is_subagent = 0')
+        // 会压过真正的项目会话(真机 100 条 zcode 里 37 条是子代理)。
+        // 但「不在清单里」≠「不存在」—— 过滤条件单放,查完再数一数藏了多少
+        const subagentFilter = includeSubagents ? [] : ['is_subagent = 0']
         if (matched.length > 0) {
           where.push(`project_id IN (${matched.map(() => '?').join(',')})`)
           params.push(...matched.map((p) => p.id))
@@ -633,21 +635,34 @@ export function createMcpTools(deps: {
         const rows = sqlite
           .prepare(
             `SELECT id, title, summary, started_at, last_message_at, agent_type, message_count FROM sessions
-             WHERE ${where.join(' AND ')}
+             WHERE ${[...where, ...subagentFilter].join(' AND ')}
              ORDER BY COALESCE(last_message_at, started_at, updated_at) DESC LIMIT ? OFFSET ?`
           )
           .all(...params, limit, offset) as SessionRow[]
-        if (rows.length === 0) return '没有符合条件的会话。'
+        // 藏起来的子代理会话要报名字:用户在界面上看得到它们的编号(折叠条里),
+        // agent 拿编号来清单里对,对不上就回「没有这个会话」—— 本机真事
+        const hidden = subagentFilter.length
+          ? (
+              sqlite.prepare(`SELECT count(*) AS n FROM sessions WHERE ${[...where, 'is_subagent = 1'].join(' AND ')}`).get(
+                ...params
+              ) as { n: number }
+            ).n
+          : 0
+        const hiddenNote = hidden
+          ? `> 另有 ${hidden} 个符合条件的子代理会话(子代理/辅助对话)没列出来 —— 它们存在且可读:拿编号直接 memory_get_session({id}),或传 includeSubagents:true 列出。`
+          : ''
+        if (rows.length === 0) return hiddenNote ? `没有符合条件的普通会话。\n\n${hiddenNote}` : '没有符合条件的会话。'
         const body = rows.map((s, i) => `${i + 1}. ${sessionLine(s)}`).join('\n')
         // 命中方式不是"精确单个"时明说:合并了谁 / 还有哪些候选,否则 agent 会以为"就这些"
         const note = match ? describeProjectMatch(match, keyword ?? '') : null
-        return note ? `${body}\n\n${note}` : body
+        return [body, note, hiddenNote].filter(Boolean).join('\n\n')
       }
     },
     {
       name: 'memory_get_session',
       description:
-        '【何时调用】已有会话 id、需要逐条看原始对话时(排查"当时到底怎么说的"、复核某个决定)。只要结论不要细节时,优先 memory_get_project_digest。\n' +
+        '【何时调用】已有会话编号、需要逐条看原始对话时(排查"当时到底怎么说的"、复核某个决定)。只要结论不要细节时,优先 memory_get_project_digest。\n' +
+        '任何未删除的会话都能按编号读,包括默认清单里不列的子代理/辅助对话会话(用户在界面折叠条里看得到它们的编号)。\n' +
         '返回消息时间线(角色/内容/时间/工具名);默认取最后若干条并按 4 万字符预算截断,要更早内容用 tail,单条长消息用 full=true。',
       inputSchema: {
         type: 'object',
@@ -661,9 +676,11 @@ export function createMcpTools(deps: {
       handler: (args) => {
         const id = Number(args.id)
         if (!id || Number.isNaN(id)) return '参数错误:需要数字 id'
+        // 子代理标记一起取:读到折叠的子代理/辅助对话时要在抬头里说明,
+        // 否则 agent 会疑惑「清单里没有,这里怎么有」
         const session = sqlite
           .prepare(
-            'SELECT title, agent_type, started_at, last_message_at, summary FROM sessions WHERE id = ? AND deleted = 0'
+            'SELECT title, agent_type, started_at, last_message_at, summary, is_subagent, parent_session_id FROM sessions WHERE id = ? AND deleted = 0'
           )
           .get(id) as
           | {
@@ -672,9 +689,14 @@ export function createMcpTools(deps: {
               started_at: number | null
               last_message_at: number | null
               summary: string | null
+              is_subagent?: number | null
+              parent_session_id?: number | null
             }
           | undefined
-        if (!session) return `未找到会话 #${id}`
+        // 编号是 MemorySQL 自己的会话编号:客户端自带的会话工具用的是另一套 id,
+        // 拿那个 id 来查只会得到「未找到」—— 把取编号的正路一并给出
+        if (!session)
+          return `未找到会话 #${id}(编号以 memory_list_sessions / memory_get_context 列出的 #数字 为准;其它工具里的会话 id 不是这个编号)`
         const tail = Number(args.tail)
         const totalMsgs = (
           sqlite.prepare('SELECT count(*) AS n FROM session_messages WHERE session_id = ?').get(id) as {
@@ -747,7 +769,10 @@ export function createMcpTools(deps: {
         const lines = kept
         const droppedByCap = messages.length - kept.length
         const body = lines.join(SEP)
-        const head = `# ${session.title ?? `会话 #${id}`}\n- id: ${id}\n- agent: ${session.agent_type}\n- 开始: ${when(session.started_at)}\n- 最后: ${when(session.last_message_at)}\n- 消息数: ${totalMsgs}${omitted > 0 ? `(本次取最后 ${messages.length} 条,已省略前 ${omitted} 条 — 用 tail 调整)` : ''}\n`
+        const subLine = session.is_subagent
+          ? `- 类型: 子代理会话${session.parent_session_id ? `(父会话 #${session.parent_session_id})` : ''} —— 不在默认清单里,但按编号可读\n`
+          : ''
+        const head = `# ${session.title ?? `会话 #${id}`}\n- id: ${id}\n- agent: ${session.agent_type}\n${subLine}- 开始: ${when(session.started_at)}\n- 最后: ${when(session.last_message_at)}\n- 消息数: ${totalMsgs}${omitted > 0 ? `(本次取最后 ${messages.length} 条,已省略前 ${omitted} 条 — 用 tail 调整)` : ''}\n`
         const capNote = capped
           ? `\n\n> [输出已达 ${TOTAL_CAP} 字符上限,保留了**最近** ${lines.length}/${messages.length} 条(最早 ${droppedByCap} 条未显示)。要看更早的内容:tail=N 取最近 N 条,或先读本会话的 summary/项目总结再决定是否深读]`
           : ''

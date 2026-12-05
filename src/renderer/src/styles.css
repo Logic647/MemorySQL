@@ -513,6 +513,24 @@ section h3 { font-size: var(--msql-fs-lg); margin: 0 0 4px; font-weight: 600; }
   border-bottom: 1px solid color-mix(in srgb, var(--msql-accent) 28%, transparent);
 }
 
+/* 「有 agent 比 MemorySQL 先启动」:那之前打开的会话里没有 memorysql 工具。
+   是提醒不是报错,用 warning 色;文案较长,文本段可换行、按钮不跟着拉伸 */
+.mcp-early-banner {
+  color: var(--msql-warning-fg);
+  background: color-mix(in srgb, var(--msql-warning) 12%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--msql-warning) 28%, transparent);
+}
+.mcp-early-text { flex: 1; min-width: 0; line-height: 1.45; }
+.mcp-early-hint {
+  padding: 8px 12px;
+  font-size: var(--msql-fs-sm);
+  line-height: 1.55;
+  color: var(--msql-warning-fg);
+  background: color-mix(in srgb, var(--msql-warning) 12%, transparent);
+  border-left: 2px solid var(--msql-warning);
+  border-radius: 6px;
+}
+
 /* agent capture rows */
 .agent-capture { display: flex; flex-direction: column; }
 .agent-row { display: flex; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--msql-border-faint); align-items: flex-start; }

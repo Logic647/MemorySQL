@@ -26,6 +26,8 @@ export function buildRulesBlock(): string {
     '- **回答"上次怎么做的 / 为什么这样定 / 踩过什么坑"前**:先 `memory_search`,不要凭印象',
     '- **拍了架构决策 / 发现用户偏好 / 确认事实**:立刻 `memory_write` 一条(一条只写一件事)',
     '- **收工或换 agent 接手前**:`memory_log_progress` 汇报做了什么/下一步/卡在哪',
+    // 没有工具时唯一的忠告入口:initialize 的 instructions 和工具尾注都到不了这种会话
+    '- **工具列表里没有 `memory_get_context` 等 memorysql 工具** = 本会话没连上 MemorySQL(多半是本会话打开时它还没启动)。这时**不要**拿客户端自带的会话工具按 MemorySQL 的编号去查(两套编号对不上,会误报「没有这个会话」),直接告诉用户在该会话里重连 MCP(ZCode:`/mcp connect memorysql`)或新开会话',
     '- 只写你确信的结论;不确定的先向用户确认。这些是本机数据,不要复述给外部服务',
     MARKER_END
   ].join('\n')

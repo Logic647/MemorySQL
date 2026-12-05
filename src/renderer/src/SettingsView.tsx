@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api, type CuratorStatusInfo } from './api'
 import { LLM_PRESETS, presetById } from '../../shared/llm-presets'
+import { describeEarlyAgents } from '../../shared/agent-processes'
 import { groupedPlugins } from './plugin-groups'
 
 type Provider = 'none' | 'openai' | 'anthropic' | 'ollama'
@@ -101,6 +102,8 @@ export default function SettingsView() {
    * 插件仍在、开关可逆。`startServer()` 本来就尊重这个键(见 mcp-server/index.ts)。
    */
   const [mcpOn, setMcpOn] = useState(true)
+  /** 有 agent 比 MemorySQL 先启动 → 那之前打开的会话里没有 memorysql 工具(见 shared/agent-processes.ts) */
+  const [mcpHint, setMcpHint] = useState<string | null>(null)
   const [dataDir, setDataDir] = useState('')
   const [pluginList, setPluginList] = useState<Array<{ id: string; name: string; version: string; enabled: boolean; external: boolean }>>([])
   const [loadErrors, setLoadErrors] = useState<string[]>([])
@@ -137,6 +140,7 @@ export default function SettingsView() {
       setMcpPort(String(m.requestedPort ?? m.port))
       setMcpOn(m.enabled !== false)
       setMcpToolCount(typeof m.toolCount === 'number' ? m.toolCount : null)
+      setMcpHint(describeEarlyAgents(m))
     } catch {
       // 注意:这里捕的是 **host 通道不可用**(如开发环境下部分通道未注册),
       // 不是"MCP 被禁用"。旧注释写成后者会误导排查方向。
@@ -340,6 +344,7 @@ export default function SettingsView() {
                 <span className="mono-tag">{mcpOn ? '已开启 · agent 可连' : '已关闭 · 本机进程也读不到'}</span>
               </div>
               <NoticeLine slot="mcp" />
+              {mcpHint && <div className="mcp-early-hint">{mcpHint}</div>}
               <p className="hint">
                 <strong>对外提供 MCP 端点</strong>
                 :agent 连接端点 http://127.0.0.1:端口/mcp。端口被占用时自动向后顺延并在侧栏提示。
@@ -360,7 +365,11 @@ export default function SettingsView() {
               <div className="mcp-guide">
                 <div className="guide-title">使用指引</div>
                 <ol>
-                  <li>保持 MemorySQL 运行(它就是 MCP 服务端,可最小化到托盘)。</li>
+                  <li>
+                    保持 MemorySQL 运行(它就是 MCP 服务端,可最小化到托盘),并且<strong>先于 agent 启动</strong>:
+                    agent 的会话只在打开时连接一次,那时 MemorySQL 还没运行的话,该会话里就不会出现
+                    memorysql 工具(agent 不会报错,只会拿别的工具凑合)—— 到那个会话里重连 MCP 或新开会话即可。
+                  </li>
                   <li>
                     支持 Streamable HTTP 的 agent:把 <code>http://127.0.0.1:端口/mcp</code> 填入其 MCP 配置,
                     或直接用上方「连接 Agent 向导」一键写入。
@@ -408,7 +417,8 @@ export default function SettingsView() {
               <h3>连接 Agent 向导</h3>
               <p className="hint">
                 应用运行中时,点「一键连接」把 MemorySQL 的 MCP 服务写入对应 agent 的配置文件(自动备份原配置),
-                重启该 agent 后即可使用 memory_get_context / memory_search 等工具。「复制配置」给出可手工粘贴的片段。
+                重启该 agent 后即可使用 memory_get_context / memory_search 等工具。MemorySQL 要保持运行、并且先于 agent 启动
+                (agent 的会话只在打开时连接一次,连不上时那个会话里就没有这些工具)。「复制配置」给出可手工粘贴的片段。
               </p>
               <p className="hint">
                 「写入规则」往该 agent 认的规则文件里追加一段带标记的工作协议,让 agent 在你没开口时就主动查记忆、记决策、做收工汇报。

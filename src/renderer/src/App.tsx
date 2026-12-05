@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Reac
 import { Brain, Settings2, History, Sun, Moon } from 'lucide-react'
 import appIcon from './assets/icon.png'
 import type { SearchHit, SessionSummaryRow } from '../../shared/types'
+import { describeEarlyAgents } from '../../shared/agent-processes'
 import { api, type DigestLatest, type DigestStatusInfo, type Overview, type SessionDetail } from './api'
 import { edgeScrollDelta } from './drag-autoscroll'
 import { orderAgentChips } from './chips-order'
@@ -274,6 +275,19 @@ export default function App() {
     error?: string
     progress?: { percent: number; transferred: number; total: number }
   } | null>(null)
+  /**
+   * 「有 agent 比 MemorySQL 先启动」的提示。MCP 客户端(ZCode 0.18 实测)是会话
+   * 打开时连一次、失败不重试:MemorySQL 起晚了,那些已经打开的会话里就没有
+   * memorysql 工具,而失败的连接到不了服务端 —— 只能靠 mcp-server 启动时回头查
+   * 进程表(见 shared/agent-processes.ts)。放壳横幅是因为用户不知道该去设置里找。
+   */
+  const [mcpHint, setMcpHint] = useState<string | null>(null)
+  useEffect(() => {
+    void api
+      .mcpStatus()
+      .then((m) => setMcpHint(describeEarlyAgents(m)))
+      .catch(() => {})
+  }, [])
   // "later" dismissal of the ready-to-install dialog, keyed by version so a
   // NEWLY downloaded version re-asks instead of staying silenced
   const [updateAskDismissed, setUpdateAskDismissed] = useState<string | null>(null)
@@ -953,6 +967,18 @@ export default function App() {
           </button>
           <button className="btn btn-ghost btn-small" onClick={() => setUpBanner(null)}>
             稍后
+          </button>
+        </div>
+      )}
+
+      {mcpHint && (
+        <div className="update-banner mcp-early-banner" role="status">
+          <span className="mcp-early-text">{mcpHint}</span>
+          <button className="btn btn-small" style={{ marginLeft: 10 }} onClick={() => setView('settings')}>
+            查看
+          </button>
+          <button className="btn btn-ghost btn-small" onClick={() => setMcpHint(null)}>
+            知道了
           </button>
         </div>
       )}

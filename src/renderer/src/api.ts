@@ -1,4 +1,5 @@
 import type { MemorySqlApi } from '../../preload/index'
+import type { EarlyAgent } from '../../shared/agent-processes'
 import type {
   CaptureStatus,
   MessageRow,
@@ -247,7 +248,17 @@ export const api = {
   importArchive: (): Promise<{ relaunched: boolean; reason?: string }> =>
     window.memorysql.invoke('sync-archive:import') as Promise<{ relaunched: boolean; reason?: string }>,
   // mcp-server
-  mcpStatus: (): Promise<{ enabled: boolean; port: number; requestedPort?: number; running: boolean; toolCount: number; portNote?: string | null }> =>
+  /** listeningSince / earlyAgents:MCP 开始监听时回头看进程表的结果,见 shared/agent-processes.ts */
+  mcpStatus: (): Promise<{
+    enabled: boolean
+    port: number
+    requestedPort?: number
+    running: boolean
+    toolCount: number
+    portNote?: string | null
+    listeningSince?: number | null
+    earlyAgents?: EarlyAgent[]
+  }> =>
     window.memorysql.invoke('mcp-server:status') as Promise<{
       enabled: boolean
       port: number
@@ -255,6 +266,8 @@ export const api = {
       running: boolean
       toolCount: number
       portNote?: string | null
+      listeningSince?: number | null
+      earlyAgents?: EarlyAgent[]
     }>,
   /**
    * 立刻重启 MCP 监听。

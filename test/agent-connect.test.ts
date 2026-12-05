@@ -1,9 +1,27 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { AGENT_CONNECTORS, type AgentConnector } from '../src/main/core/agent-connect'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AGENT_CONNECTORS, hermesConfigInRoots, type AgentConnector } from '../src/main/core/agent-connect'
 import { AGENT_BY_ID } from '../src/shared/upstream-agents'
+
+/**
+ * 用临时目录冒充 hermes-home:hermes 连接器的 apply() 不看调用方给的路径,而是自己
+ * 探测(注册表 → 各盘符 → home)。不 mock 的话,在装了 Hermes 的机器上跑测试会**写
+ * 用户真实的 config.yaml**。
+ */
+const hermesHome = await vi.hoisted(async () => {
+  const fsp = await import('node:fs')
+  const osp = await import('node:os')
+  const ppp = await import('node:path')
+  return fsp.mkdtempSync(ppp.join(osp.tmpdir(), 'hermes-home-'))
+})
+vi.mock('../src/plugins/capture-hermes/resolve-home', () => ({
+  resolveHermesHome: () => hermesHome
+}))
+afterAll(() => {
+  fs.rmSync(hermesHome, { recursive: true, force: true })
+})
 
 /**
  * Regression guard for the OpenCode v2 MCP entry.
@@ -296,5 +314,122 @@ describe('dsh connector', () => {
     dshConnector().apply(configPath, URL, BRIDGE)
     const text = fs.readFileSync(configPath, 'utf-8')
     expect(text.match(/- id: memorysql/g)).toHaveLength(1)
+  })
+})
+
+/**
+ * Hermes Agent 连接器 —— MCP 配置是 config.yaml 顶层 `mcp_servers:`,YAML 文本手术。
+ *
+ * 2026-12-05 巡检修掉的两处(都不是上游漂移,是我们自己写错):
+ *  1. 探测根写死 `D:\Hermes Agent CN Desktop\data\hermes-home` + `~/hermes-home`,
+ *     用户机器装在 G 盘 → 捕获找得到库,连接向导却报「未检测到」;
+ *  2. 写了 `trust: "untrusted"`:Hermes ≥0.21.0 对 untrusted 服务器上没有
+ *     readOnlyHint 注解的工具**每次调用都走审批门**(上游 tools/mcp_tool.py
+ *     `_trust_gate_check`),MemorySQL 的工具全不带注解 → agent 每调一次
+ *     memory_get_context 都要用户点批准。
+ */
+describe('hermes connector', () => {
+  function hermes(): AgentConnector {
+    return connector('hermes')
+  }
+
+  beforeEach(() => {
+    // 探测链在根级 config.yaml 上命中,后面的 ~/hermes-home、~/.hermes 兜底不会被碰到
+    fs.writeFileSync(path.join(hermesHome, 'config.yaml'), 'model: default\n', 'utf-8')
+  })
+
+  it('写入 url + protocol: stateless,且不带 trust 键', () => {
+    const written = hermes().apply('', URL, BRIDGE)
+    expect(written).toBe(path.join(hermesHome, 'config.yaml'))
+    const text = fs.readFileSync(written, 'utf-8')
+    expect(text).toContain('mcp_servers:')
+    expect(text).toContain('  memorysql:')
+    expect(text).toContain(`    url: "${URL}"`)
+    expect(text).toContain('    protocol: "stateless"')
+    expect(text, 'trust: untrusted 会让每次工具调用都弹审批').not.toMatch(/trust:/)
+  })
+
+  it('重跑会抹掉旧版连接器写进去的 trust: "untrusted"', () => {
+    const configPath = path.join(hermesHome, 'config.yaml')
+    fs.writeFileSync(
+      configPath,
+      [
+        'model: default',
+        'mcp_servers:',
+        '  memorysql:',
+        `    url: "${URL}"`,
+        '    protocol: "stateless"',
+        '    trust: "untrusted"',
+        ''
+      ].join('\n'),
+      'utf-8'
+    )
+    hermes().apply('', URL, BRIDGE)
+    const text = fs.readFileSync(configPath, 'utf-8')
+    expect(text).not.toMatch(/trust:/)
+    expect(text.match(/  memorysql:/g)).toHaveLength(1)
+    // 条目之外的内容原样保留
+    expect(text).toContain('model: default')
+  })
+
+  it('snippet 不再教人写 trust', () => {
+    const s = hermes().snippet(URL, BRIDGE)
+    expect(s).not.toMatch(/trust: "untrusted"/)
+    expect(s).toContain('protocol: "stateless"')
+  })
+
+  it('写前备份为 *.bak-memorysql', () => {
+    hermes().apply('', URL, BRIDGE)
+    expect(fs.existsSync(path.join(hermesHome, 'config.yaml.bak-memorysql'))).toBe(true)
+  })
+})
+
+describe('hermesConfigInRoots(hermes-home 里挑 ACTIVE profile 的 config.yaml)', () => {
+  /** 内存文件系统:只实现 hermesConfigInRoots 用到的三个操作 */
+  function fakeIo(files: Record<string, number>) {
+    const exists = (p: string): boolean => p.replace(/\\/g, '/') in files
+    const profiles = (dir: string): Array<{ name: string; isDirectory(): boolean }> => {
+      const prefix = dir.replace(/\\/g, '/') + '/'
+      const names = new Set(
+        Object.keys(files)
+          .filter((f) => f.startsWith(prefix))
+          .map((f) => f.slice(prefix.length).split('/')[0])
+      )
+      return [...names].map((name) => ({ name, isDirectory: () => true }))
+    }
+    const mtime = (p: string): number => files[p.replace(/\\/g, '/')] ?? 0
+    return { exists, profiles, mtime }
+  }
+
+  it('优先 daily profile,其次根级 config.yaml', () => {
+    const io = fakeIo({
+      '/h/config.yaml': 1,
+      '/h/profiles/daily/config.yaml': 2,
+      '/h/profiles/other/config.yaml': 3
+    })
+    expect(hermesConfigInRoots(['/h'], io)).toBe(path.join('/h', 'profiles', 'daily', 'config.yaml'))
+    expect(hermesConfigInRoots(['/missing'], io)).toBeNull()
+  })
+
+  it('没有 daily 时取根级 config.yaml,即便别的 profile 改得更晚', () => {
+    const io = fakeIo({
+      '/h/config.yaml': 1,
+      '/h/profiles/other/config.yaml': 99
+    })
+    expect(hermesConfigInRoots(['/h'], io)).toBe(path.join('/h', 'config.yaml'))
+  })
+
+  it('根级也没有时取改动时间最近的 profile', () => {
+    const io = fakeIo({
+      '/h/profiles/a/config.yaml': 10,
+      '/h/profiles/b/config.yaml': 20,
+      '/h/profiles/c/config.yaml': 15
+    })
+    expect(hermesConfigInRoots(['/h'], io)).toBe(path.join('/h', 'profiles', 'b', 'config.yaml'))
+  })
+
+  it('第一个根(探测链命中的安装位置)优先于后面的兜底根', () => {
+    const io = fakeIo({ '/first/config.yaml': 1, '/fallback/config.yaml': 100 })
+    expect(hermesConfigInRoots(['/first', '/fallback'], io)).toBe(path.join('/first', 'config.yaml'))
   })
 })

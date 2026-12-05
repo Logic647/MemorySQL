@@ -4,6 +4,8 @@ import type { MemorySQLPlugin } from '../../main/core/plugin-host'
 import type { PluginContext } from '../../main/core/plugin-host'
 import { handleRpc, parseRpcMessage, type JsonRpcRequest } from '../../main/core/mcp-protocol'
 import { MEMORYSQL_INSTRUCTIONS } from '../../shared/mcp-instructions'
+import type { EarlyAgent } from '../../shared/agent-processes'
+import { findAgentsStartedBefore } from '../../main/core/agent-processes'
 
 /**
  * Serves every tool registered through ctx.mcp over MCP Streamable HTTP
@@ -16,6 +18,15 @@ let running = false
 let runtimeCtx: PluginContext | null = null
 let effectivePort = 0
 let portNote: string | null = null
+/** 本次开始监听的时刻;null = 没在监听 */
+let listeningSince: number | null = null
+/**
+ * 比这次监听起得早的 agent。MCP 客户端(ZCode 0.18 实测)是会话打开时连一次、
+ * 失败不重试 —— 起得比我们早的 agent,那之前打开的会话里就没有 memorysql 工具,
+ * 而失败的连接到不了这里,服务端毫无感知。所以监听一成立就回头看一眼进程表
+ * (口径与文案见 shared/agent-processes.ts),status 通道带给界面去提示。
+ */
+let earlyAgents: Promise<EarlyAgent[]> | null = null
 
 function currentPort(): number {
   return Number(runtimeCtx?.settings.get('port', 8642) ?? 8642)
@@ -133,6 +144,15 @@ function startServer(): void {
     server.listen(port, '127.0.0.1', () => {
       running = true
       effectivePort = port
+      listeningSince = Date.now()
+      earlyAgents = findAgentsStartedBefore(listeningSince)
+      void earlyAgents.then((list) => {
+        if (list.length > 0) {
+          ctx.log.warn(
+            `MCP 已监听,但 ${list.map((a) => a.agent).join('/')} 比它先启动:那之前打开的会话里没有 memorysql 工具,需要重连`
+          )
+        }
+      })
       // conflict bump is runtime-only — the user's configured port stays put
       ctx.log.info(`MCP server on http://127.0.0.1:${port}/mcp (${ctx.mcp.list().length} tools)`)
     })
@@ -147,6 +167,8 @@ function stopServer(): void {
     server = null
   }
   running = false
+  listeningSince = null
+  earlyAgents = null
 }
 
 const plugin: MemorySQLPlugin = {
@@ -159,13 +181,15 @@ const plugin: MemorySQLPlugin = {
   init(ctx) {
     runtimeCtx = ctx
 
-    ctx.ipc.handle('status', () => ({
+    ctx.ipc.handle('status', async () => ({
       enabled: ctx.settings.get('enabled', true),
       port: effectivePort || currentPort(),
       requestedPort: currentPort(),
       running,
       toolCount: ctx.mcp.list().length,
-      portNote
+      portNote,
+      listeningSince,
+      earlyAgents: running && earlyAgents ? await earlyAgents : []
     }))
 
     ctx.ipc.handle('restart', () => {

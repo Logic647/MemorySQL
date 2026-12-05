@@ -178,6 +178,55 @@ describe('memory_list_sessions', () => {
     const byPath = await call('memory_list_sessions', { project: 'code/MemorySQL', limit: 100 })
     expect(byPath).toContain('#10')
   })
+
+  /**
+   * 折叠的子代理会话:用户在界面上看得到它的编号,拿编号让 agent 查时 ——
+   * 清单里没有,但 memory_get_session 读得到。清单必须把「藏了多少」说出来,
+   * 否则 agent 对不上编号就回「没有这个会话」(2026-12-05 本机真事,辅助对话 #583)。
+   */
+  it('子代理会话默认不列,但清单注明还有几个、按编号可读;详情标出父会话', async () => {
+    db.prepare(
+      `INSERT INTO sessions (id, agent_type, external_id, project_id, started_at, title, content_hash, message_count, tool_call_count, updated_at, device_id, is_subagent, parent_session_id)
+       VALUES (13, 'zcode', 'z-sub', 1, strftime('%s','now'), 'Selection side chat', 'h-sub', 1, 0, strftime('%s','now'), 'local', 1, 10)`
+    ).run()
+    db.prepare(`INSERT INTO session_messages (session_id, seq, role, content) VALUES (13, 0, 'user', '辅助对话里说的')`).run()
+
+    const list = await call('memory_list_sessions', { project: 'MemorySQL' })
+    expect(list).not.toContain('#13 ')
+    expect(list).toContain('另有 1 个符合条件的子代理会话')
+    expect(list).toContain('memory_get_session({id})')
+    // 传了 includeSubagents 就都列出来,不必再注记
+    const withSub = await call('memory_list_sessions', { project: 'MemorySQL', includeSubagents: true })
+    expect(withSub).toContain('#13 ')
+    expect(withSub).not.toContain('另有')
+    // 「藏了多少」走同一套过滤:hermes 名下没有子代理
+    expect(await call('memory_list_sessions', { agent: 'hermes' })).not.toContain('另有')
+
+    // 读得到,并在抬头里说明它是谁的子会话、为什么清单里没有
+    const one = await call('memory_get_session', { id: 13 })
+    expect(one).toContain('Selection side chat')
+    expect(one).toContain('- 类型: 子代理会话(父会话 #10)')
+    expect(one).toContain('辅助对话里说的')
+    // 普通会话不带这一行
+    expect(await call('memory_get_session', { id: 10 })).not.toContain('子代理会话')
+  })
+
+  it('只有子代理会话符合条件时不说「没有会话」;真没有时文案不变', async () => {
+    expect(await call('memory_list_sessions', { agent: 'zcode' })).toBe('没有符合条件的会话。')
+    db.prepare(
+      `INSERT INTO sessions (id, agent_type, external_id, started_at, title, content_hash, message_count, tool_call_count, updated_at, device_id, is_subagent, parent_session_id)
+       VALUES (13, 'zcode', 'z-sub', strftime('%s','now'), '子任务', 'h-sub', 1, 0, strftime('%s','now'), 'local', 1, 10)`
+    ).run()
+    const onlySub = await call('memory_list_sessions', { agent: 'zcode' })
+    expect(onlySub).toContain('没有符合条件的普通会话')
+    expect(onlySub).toContain('另有 1 个')
+  })
+
+  it('未找到时说明编号从哪来:别的工具里的会话 id 不是这个编号', async () => {
+    const out = await call('memory_get_session', { id: 999999 })
+    expect(out).toContain('未找到会话 #999999')
+    expect(out).toContain('memory_list_sessions')
+  })
 })
 
 describe('memory_get_context', () => {

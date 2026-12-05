@@ -151,4 +151,34 @@ describe('块内容', () => {
     }
     expect(b).toContain('最多一次')
   })
+
+  /**
+   * 2026-12-05:agent 的会话里没有 memorysql 工具时(会话打开时 MemorySQL 没启动),
+   * 它拿客户端自带的会话工具按 MemorySQL 的编号去找,回用户「没有这个会话」。
+   * 这种会话里 instructions 和工具尾注都到不了 —— 规则块是唯一的忠告入口。
+   */
+  it('写明「没有 memorysql 工具 = 没连上」,并禁止拿自带会话工具按编号去查', () => {
+    const b = buildRulesBlock()
+    expect(b).toContain('工具列表里没有 `memory_get_context` 等 memorysql 工具')
+    expect(b).toContain('不要**拿客户端自带的会话工具')
+    expect(b).toContain('/mcp connect memorysql')
+  })
+
+  it('旧版块(没有「没连上」这条)重写后原位更新,不留第二块', () => {
+    const projectDir = path.join(tmp, 'proj')
+    fs.mkdirSync(projectDir)
+    const file = path.join(projectDir, 'CODEBUDDY.md')
+    const oldBody = buildRulesBlock()
+      .split('\n')
+      .filter((l) => !l.includes('工具列表里没有'))
+      .join('\n')
+    expect(oldBody).not.toContain('/mcp connect memorysql')
+    fs.writeFileSync(file, `# 我的项目\n\n${oldBody}\n`)
+    const r = writeRules('codebuddy', rulesOf('codebuddy'), { projectDir })
+    expect(r.ok).toBe(true)
+    const content = fs.readFileSync(file, 'utf-8')
+    expect(content.split(MARKER_BEGIN).length - 1).toBe(1)
+    expect(content).toContain('/mcp connect memorysql')
+    expect(content).toContain('# 我的项目')
+  })
 })

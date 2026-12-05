@@ -26,6 +26,7 @@ export const MEMORYSQL_INSTRUCTIONS = `MemorySQL 是用户本机的长期记忆�
 - 想知道「这个项目在做什么、还剩什么」→ memory_get_project_digest(最省 token)
 - 要接手别人做了一半的活 → memory_get_project_brief
 - 要找具体某句话的出处 → memory_search → memory_get_session
+- 子代理/辅助对话会话不在默认清单里,但拿到编号就能 memory_get_session({ id }) 读到 —— 清单里没有 ≠ 不存在
 - 如果 tools/list 里没有 memory_get_project_digest(用户关掉了「项目总结」插件),用
   memory_get_project_brief 代替 —— 它始终可用,且带规则汇编的最近进展。
 

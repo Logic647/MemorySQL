@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { AGENT_BY_ID } from '../../shared/upstream-agents'
+import { resolveHermesHome } from '../../plugins/capture-hermes/resolve-home'
 import { app } from 'electron'
 import { upsertDshPatch } from './dsh-patch'
 import { upsertGooseConfig } from './goose-patch'
@@ -140,38 +141,63 @@ export function mcpUrl(port: number): string {
   return `http://127.0.0.1:${port}/mcp`
 }
 
-/** Locate the ACTIVE Hermes profile config.yaml: the CN Desktop install
- * default first, then the profile whose config was touched most recently. */
-function hermesProfileConfig(): string | null {
-  const roots = [
-    'D:\\Hermes Agent CN Desktop\\data\\hermes-home',
-    path.join(os.homedir(), 'hermes-home')
-  ]
-  const direct: string[] = []
+/** hermes-home 根目录下「找 ACTIVE profile 的 config.yaml」需要的最小 IO(注入以便单测) */
+interface HermesIo {
+  exists: (p: string) => boolean
+  profiles: (dir: string) => Array<{ name: string; isDirectory(): boolean }>
+  mtime: (p: string) => number
+}
+
+const hermesFsIo: HermesIo = {
+  exists: fs.existsSync,
+  profiles: (dir) => fs.readdirSync(dir, { withFileTypes: true }),
+  mtime: (p) => fs.statSync(p).mtimeMs
+}
+
+/**
+ * 在若干 hermes-home 根下找 ACTIVE profile 的 config.yaml:
+ * 默认 daily profile → 根级 config.yaml → 改动时间最近的 profile。
+ */
+export function hermesConfigInRoots(roots: string[], io: HermesIo = hermesFsIo): string | null {
   for (const root of roots) {
-    direct.push(path.join(root, 'profiles', 'daily', 'config.yaml'), path.join(root, 'config.yaml'))
+    const direct = [path.join(root, 'profiles', 'daily', 'config.yaml'), path.join(root, 'config.yaml')]
+    const hit = direct.find((c) => io.exists(c))
+    if (hit) return hit
   }
-  for (const c of direct) {
-    if (fs.existsSync(c)) return c
-  }
+  let best: { p: string; m: number } | null = null
   for (const root of roots) {
-    const profilesDir = path.join(root, 'profiles')
-    let best: { p: string; m: number } | null = null
     try {
-      for (const e of fs.readdirSync(profilesDir, { withFileTypes: true })) {
+      for (const e of io.profiles(path.join(root, 'profiles'))) {
         if (!e.isDirectory()) continue
-        const p = path.join(profilesDir, e.name, 'config.yaml')
-        if (fs.existsSync(p)) {
-          const m = fs.statSync(p).mtimeMs
-          if (!best || m > best.m) best = { p, m }
-        }
+        const p = path.join(root, 'profiles', e.name, 'config.yaml')
+        if (!io.exists(p)) continue
+        const m = io.mtime(p)
+        if (!best || m > best.m) best = { p, m }
       }
     } catch {
       /* no profiles dir */
     }
-    if (best) return best.p
   }
-  return null
+  return best?.p ?? null
+}
+
+/**
+ * hermes-home 候选根。**探测链必须复用 resolveHermesHome()**(注册表 → 各盘符 → home):
+ * 2026-12-05 之前这里写死 `D:\Hermes Agent CN Desktop\data\hermes-home` + `~/hermes-home`,
+ * 而用户机器实际装在 G 盘 —— 捕获插件找得到库,连接向导却报「未检测到 Hermes」,
+ * 同一台机器上两个功能对「装没装」给出相反答案。非 CN Desktop 的安装再兜底两个常见位置。
+ */
+function hermesHomeRoots(): string[] {
+  const roots: string[] = []
+  const resolved = resolveHermesHome(undefined)
+  if (resolved) roots.push(resolved)
+  roots.push(path.join(os.homedir(), 'hermes-home'), path.join(os.homedir(), '.hermes'))
+  return [...new Set(roots)]
+}
+
+/** Locate the ACTIVE Hermes profile config.yaml */
+function hermesProfileConfig(): string | null {
+  return hermesConfigInRoots(hermesHomeRoots())
 }
 
 const HTTP_ENTRY = (url: string) => ({ type: 'http', url })
@@ -192,9 +218,15 @@ function upsertHermesYaml(configPath: string, mcpUrl: string): string {
   const block = [
     '  memorysql:',
     `    url: "${mcpUrl}"`,
-    '    protocol: "stateless"',
-    '    trust: "untrusted"'
+    // 先探 server/discover、被拒再回落 initialize:新旧版本 Hermes 都认这个值;
+    // MemorySQL 只应答 initialize,所以每次多一个毫秒级往返,换来它将来支持
+    // 2026-07-28 无状态修订时不必改用户配置
+    '    protocol: "stateless"'
   ].join('\n')
+  // ⚠ 不要写 `trust: "untrusted"`(2026-12-05 修正,旧版连接器写了):Hermes ≥0.21.0
+  // (mcp_tool.py 的 _trust_gate_check)对 untrusted 服务器上「没有 readOnlyHint=true
+  // 注解的工具」**每次调用都走审批门**;MemorySQL 的工具不带注解 → agent 每调一次
+  // memory_get_context 都得用户点批准,「主动调用」直接作废。不写 trust 键 = 默认 full。
   if (/^  memorysql:\s*$/m.test(content)) {
     // replace our previous sub-block (from its header to the next 2-space sibling)
     content = content.replace(/^  memorysql:\n(?:    .*\n?)+/m, block + '\n')
@@ -384,7 +416,7 @@ startup_timeout_sec = 30`,
       return upsertHermesYaml(cfg, url)
     },
     snippet: (url) =>
-      `# Hermes profile 的 config.yaml 追加:\nmcp_servers:\n  memorysql:\n    url: "${url}"\n    protocol: "stateless"\n    trust: "untrusted"\n\n# 修改后在 Hermes 里执行 /reload-mcp 热加载`
+      `# Hermes profile 的 config.yaml 追加:\nmcp_servers:\n  memorysql:\n    url: "${url}"\n    protocol: "stateless"\n\n# 修改后在 Hermes 里执行 /reload-mcp 热加载(不要加 trust: untrusted —— 会让每次工具调用都弹审批)`
   },
   {
     id: 'dsh',
