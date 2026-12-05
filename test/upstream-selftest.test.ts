@@ -47,11 +47,85 @@ describe('检查器自测:能抓到上游漂移', () => {
   it('opencode 新库(session_v2)应判绿 —— 多代布局并存', async () => {
     const db = makeDb('opencode-v2.db', {
       session_v2: ['id', 'directory', 'title', 'time_created', 'time_updated', 'project_id'],
-      session_message: ['id', 'session_id', 'seq', 'data']
+      // 列与 2.4.5 真实库一致:v2 的角色来自 type,顺序来自 seq
+      session_message: ['id', 'session_id', 'type', 'seq', 'time_created', 'time_updated', 'data']
     })
     const contract = { ...AGENT_BY_ID.get('opencode')!, localRoots: [db] }
     const r = await checkOne(contract)
     expect(r.verdict, `v2 布局应判绿,实际: ${r.detail}`).toBe('ok')
+  })
+
+  /**
+   * opencode ≥2.4(迁移 20261029002625_session_part,2026-12-05 巡检):assistant 的每个 part
+   * 单独一行 session_part,session_message.data.content 置空;从 ≤1.x 升级时旧三表原地保留。
+   * release notes 只字未提 —— 黑盒检查器必须自己认得出这种布局,并在详情里把水位摆出来。
+   */
+  describe('opencode ≥2.4 拆分布局与两代并存', () => {
+    const real = {
+      session_v2: ['id', 'project_id', 'directory', 'title', 'version', 'time_created', 'time_updated'],
+      session_message: ['id', 'session_id', 'type', 'seq', 'time_created', 'time_updated', 'data'],
+      session_part: ['message_id', 'session_id', 'ordinal', 'type', 'call_id', 'time_created', 'time_updated', 'data'],
+      migration: ['id', 'time_completed']
+    }
+    const seedMigrations = (p: string): void => {
+      const db = new Database(p)
+      for (const id of ['20260622202450_simplify_session_input', '20260804233008_loose_psylocke', '20261203211648_session_parent_time_updated']) {
+        db.prepare('INSERT INTO migration VALUES (?, ?)').run(id, 1)
+      }
+      db.close()
+    }
+
+    it('拆分布局判绿,详情点名 session_part 与迁移水位', async () => {
+      const db = makeDb('opencode-split.db', real)
+      seedMigrations(db)
+      const r = await checkOne({ ...AGENT_BY_ID.get('opencode')!, localRoots: [db] })
+      expect(r.verdict, r.detail).toBe('ok')
+      expect(r.detail).toContain('[session_v2,session_message]')
+      expect(r.detail, 'session_part 是可选表,在场时要在详情里看得见').toContain('+ session_part')
+      expect(r.detail, '迁移水位是看板上一眼看出「库停在旧 schema」的地方').toContain('迁移 3 条,末条 20261203211648_session_parent_time_updated')
+    })
+
+    it('session_part 在场但缺 ordinal → 判红(解析器靠它还原 part 顺序)', async () => {
+      const db = makeDb('opencode-split-drift.db', {
+        ...real,
+        session_part: ['message_id', 'session_id', 'type', 'data']
+      })
+      const r = await checkOne({ ...AGENT_BY_ID.get('opencode')!, localRoots: [db] })
+      expect(r.verdict).toBe('drift')
+      expect(r.missingColumns?.session_part).toContain('ordinal')
+    })
+
+    it('没有 session_part 的旧 v2 库不因可选表缺席而判红', async () => {
+      const db = makeDb('opencode-v2-inline.db', {
+        session_v2: real.session_v2,
+        session_message: real.session_message
+      })
+      const r = await checkOne({ ...AGENT_BY_ID.get('opencode')!, localRoots: [db] })
+      expect(r.verdict, r.detail).toBe('ok')
+      expect(r.detail).not.toContain('session_part')
+    })
+
+    it('两代布局同库并存:两组的列都要校验(只认第一组会漏掉 legacy 的列漂移)', async () => {
+      const legacy = {
+        session: ['id', 'directory', 'title', 'time_created', 'time_updated'],
+        message: ['id', 'session_id', 'data'],
+        part: ['id', 'message_id', 'data']
+      }
+      const healthy = makeDb('opencode-coexist.db', { ...real, ...legacy })
+      const ok = await checkOne({ ...AGENT_BY_ID.get('opencode')!, localRoots: [healthy] })
+      expect(ok.verdict, ok.detail).toBe('ok')
+      expect(ok.detail).toContain('+ [session,message,part]')
+
+      // v2 这一组完全健康,但 legacy 的 part 表少了 message_id
+      const broken = makeDb('opencode-coexist-drift.db', {
+        ...real,
+        ...legacy,
+        part: ['id', 'data']
+      })
+      const bad = await checkOne({ ...AGENT_BY_ID.get('opencode')!, localRoots: [broken] })
+      expect(bad.verdict).toBe('drift')
+      expect(bad.missingColumns?.part).toContain('message_id')
+    })
   })
 
   it('上游把表整个改名 → 必须判红并点名缺哪些表', async () => {

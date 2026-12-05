@@ -7,10 +7,14 @@ import { userDataDir } from '../../main/core/safe-path'
 import { findOpencodeStorage, parseOpencodeStorage } from './opencode-parser'
 
 /**
- * OpenCode keeps sessions in a SQLite store. Layouts, detected per open:
- * ≥2.0 → session_v2 + session_message (parts embedded in the message JSON);
- * ≤1.x → session/message/part (same layout as its fork ZCode). Older builds
- * used the JSON tree under storage/; all three are supported, db first.
+ * OpenCode keeps sessions in a SQLite store. Layouts, detected per open — and
+ * SEVERAL CAN COEXIST in one db (every one present is read):
+ *   ≥2.4  → session_v2 + session_message + session_part (each assistant part is
+ *          its own row; `session_message.data.content` is emptied);
+ *   2.0–2.3 → session_v2 + session_message (parts embedded in the message JSON);
+ *   ≤1.x  → session/message/part (same layout as its fork ZCode) — left in place
+ *          by the ≥2.4 upgrade, holding the pre-upgrade history.
+ * Older builds used the JSON tree under storage/; all are supported, db first.
  */
 function findOpencodeDb(): string | null {
   const candidates = [
@@ -42,6 +46,10 @@ export default createCapturePlugin({
   id: 'capture-opencode',
   name: 'Capture: OpenCode / Copilot CLI',
   agentType: 'opencode',
+  // 1 = 2026-12-05 起按表存在性读每一种布局(≥2.4 的 session_part 拆分表)。
+  // 旧解析器见到旧三表就判 legacy,已升级到 2.4 的用户那些会话只读到了用户消息 ——
+  // 升版本号让这些残缺会话在升级应用后被全量重读一次,而不是等它们「再变一次」
+  parserVersion: 1,
   defaultRoot: os.homedir(),
   sourceExists: (home) =>
     findOpencodeDb() !== null || findOpencodeStorage(home, userDataDir('local')) !== null,

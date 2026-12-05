@@ -36,6 +36,11 @@ export interface SqliteExpect {
   tablesAnyOf: string[][]
   /** 表 → 必须存在的列 */
   requiredColumns: Record<string, string[]>
+  /**
+   * 表**存在时**才校验的列 —— 可选的新表(如 opencode ≥2.4 的 `session_part`):
+   * 没有它不算漂移(旧版本本来就没有),有它但列不对就是漂移(解析器靠这些列还原消息)。
+   */
+  optionalColumns?: Record<string, string[]>
   /** 说明为何依赖这些(漂移时人看的上下文) */
   note?: string
 }
@@ -174,18 +179,31 @@ export const AGENTS: AgentContract[] = [
     source: {
       kind: 'sqlite',
       sqlite: {
-        // opencode ≥2.0 把权威库从 session/message/part 迁到 session_v2 + session_message
+        // opencode ≥2.0 把权威库从 session/message/part 迁到 session_v2 + session_message;
+        // 从 ≤1.x 升级时旧三表原地保留(2026-12-05 用 2.4.5 对 1.x 形态的库实跑迁移证实),
+        // 所以两代布局会在同一个库里并存,解析器两种都读、按会话 id 去重
         tablesAnyOf: [
           ['session_v2', 'session_message'], // v2 及以后
           ['session', 'message', 'part'] // legacy
         ],
         requiredColumns: {
           session_v2: ['id', 'directory', 'title', 'time_created', 'time_updated'],
-          session: ['id', 'directory', 'title', 'time_created', 'time_updated']
+          // v2 的角色来自 session_message.type;legacy 的正文在 part 行
+          session_message: ['id', 'session_id', 'type', 'seq', 'data'],
+          session: ['id', 'directory', 'title', 'time_created', 'time_updated'],
+          message: ['id', 'session_id', 'data'],
+          part: ['id', 'message_id', 'data']
         },
+        // opencode ≥2.4(迁移 20261029002625_session_part):默认写路径把 assistant 的
+        // 每个 part 单独写一行 session_part,session_message.data.content 置空 ——
+        // 只读 session_message 会丢掉全部助手回复与工具调用
+        optionalColumns: { session_part: ['message_id', 'ordinal', 'data'] },
         note:
           'v2 迁移是真实发生过的事故:旧解析器遇到新库抛 "no such table: session"。' +
-          '解析器已改为布局探测(legacy 优先 → session_v2 → 未知返回 []),见 _lib/agent-db-parser.ts'
+          '解析器按表存在性读每一种布局(legacy / v2 内联 / v2 拆分 session_part),' +
+          '对不上返回 [],见 _lib/agent-db-parser.ts。' +
+          '**release notes 从不提 schema 变更**:判断 opencode 系有没有漂移,要比对本机库 ' +
+          '`migration` 表的末条 id 与上游 packages/core/src/database/migration/ 目录(2026-12-05 教训)'
       }
     },
     mcp: {
@@ -363,22 +381,24 @@ export const AGENTS: AgentContract[] = [
     mcp: {
       file: 'hermes-home/config.yaml',
       jsonpath: 'mcp_servers.memorysql',
-      // 只认 url —— 2026-09-30 同时核对**英文上游**与**用户实际运行的中文分支**,
-      // 两者结论一致:
-      //   hermes_cli/mcp_config.py 判定传输的方式是 `if "url" in cfg` → HTTP;
-      //   `stateless` 在两个仓库全仓 0 次;`trust` 只用于 skills 的
-      //   trusted_project_dirs;`protocol` 只用于 bot_mode_protocol / ws ping /
-      //   delegation wire protocol(注意:代码里叫 transport 的那个变量只是
-      //   **显示用**的局部变量,不是配置键;桌面版 API 的 McpServer 类型里
-      //   确有 transport 字段,但那层由 Python 侧从 url/command 推导)。
+      // 只认 url。2026-12-05 复核(上游 canary v0.23.6 与 v2026.8.31=0.21.0 两头都读了源码):
+      //   tools/mcp/config.py 判定传输仍是 `if "url" not in config` → HTTP;
+      //   `protocol` 现在是**真配置键**(tools/mcp/transport.py _negotiate_session):
+      //     auto(默认)/stateless/modern/2026-07-28/legacy。`stateless` = 先探
+      //     server/discover、被拒回落 initialize —— 新旧版本都认,连接器保留它;
+      //   `trust` 也是**真配置键**(registration._normalize_server_trust,0.21.0 起):
+      //     full | untrusted,缺省 full。untrusted 服务器上没有 readOnlyHint 注解的工具
+      //     **每次调用走审批门**(mcp_tool.py _trust_gate_check)—— 连接器曾写
+      //     `trust: "untrusted"`,等于让 MemorySQL 的每次工具调用都要用户点批准,已删。
+      //   2026-09-30 的旧结论「stateless/trust 全仓 0 次」已不成立,勿再据此加键。
       // 以前写 requiredKeys:['url','protocol','trust'] 等于**对外声明了一个
       // 不存在的契约**,还会让写后回读校验去校验死键。
       requiredKeys: ['url'],
       valueHints: {},
       note:
         'YAML 格式,非 JSON;改完需执行 /reload-mcp。' +
-        '连接器仍会写 protocol/trust 两键仅为兼容老版本(上游忽略它们,' +
-        'mcp_security.validate_mcp_server_entry 不拒绝未知键,故无害);' +
+        '连接器另写 protocol: stateless(先探 server/discover 再回落 initialize,新旧版本通用);' +
+        '**不要写 trust**(缺省=full;写 untrusted 会让每次工具调用都弹审批,上游 ≥0.21.0);' +
         '认证走 auth: oauth 或 headers'
     },
     rules: { project: [], user: [], evidence: 'source', note: '不认 AGENTS.md/CLAUDE.md(bundled-runtime 全文无此字符串);规则=hermes-home/SOUL.md,路径随安装位置变动,由 hermes resolver 解析后拼接' },
@@ -588,7 +608,11 @@ export const AGENTS: AgentContract[] = [
           'assistant/message.content 块 text=正文/tool-call=工具调用;session/title→标题)。' +
           '事件行含 seq/time(released v2 codec 的 EVENT_REQUIRED = type/seq/time/data,v4 委托它解码),' +
           'time 是毫秒 epoch → 用作每条消息的 ts,并取最大值作 endedAt;' +
-          '历史代数与新代数**并存**于同一会话目录,运行时规则是选最高 vN,采集侧必须同口径(否则同一会话被多代数覆盖)。'
+          '历史代数与新代数**并存**于同一会话目录,运行时规则是选最高 vN,采集侧必须同口径(否则同一会话被多代数覆盖)。' +
+          '**2026-12-05 复核 alpha.3**:新增的 SQLite 会话持久化(session-persistence-sqlite)是' +
+          '**显式选择才启用**的可选后端(上游 README:「内置 profile 继续使用 JSONL」),默认捕获不受影响;' +
+          '但用户 patch 切过去后新事件只进 <root>/.segments/sessions.sqlite,JSONL 只剩导入前缀 → ' +
+          '捕获会静默停滞,目前无告警(已知限制)。MCP 的 cordis 条目格式未变。'
       }
     },
     mcp: {
@@ -928,9 +952,11 @@ export const AGENTS: AgentContract[] = [
           session_v2: ['id', 'directory', 'title', 'time_created', 'time_updated'],
           session: ['id', 'directory', 'title', 'time_created', 'time_updated']
         },
+        optionalColumns: { session_part: ['message_id', 'ordinal', 'data'] },
         note:
           'opencode 系 fork,库文件名未黑盒确认(deveco.db?)—— 适配器在数据根下逐 *.db ' +
-          '探测布局,对不上返回 []。证据级 family;装好后黑盒校准库名'
+          '探测布局,对不上返回 []。证据级 family;装好后黑盒校准库名。' +
+          '与 opencode 共用 agent-db-parser:上游 ≥2.4 的 session_part 拆分布局同样支持'
       }
     },
     mcp: {
@@ -968,10 +994,12 @@ export const AGENTS: AgentContract[] = [
           session_v2: ['id', 'directory', 'title', 'time_created', 'time_updated'],
           session: ['id', 'directory', 'title', 'time_created', 'time_updated']
         },
+        optionalColumns: { session_part: ['message_id', 'ordinal', 'data'] },
         note:
           'opencode legacy 三表布局(2026-11-10 真机副本校准):session 带 parent_id' +
           '(73/222 是子代理)与 time_archived,和 opencode 同语义;message.data ' +
-          '{role,agent,time.created,model},part.data {type:text|tool,...}'
+          '{role,agent,time.created,model},part.data {type:text|tool,...}。' +
+          '上游(opencode)≥2.4 把 assistant 的 parts 拆进 session_part —— MiMo 跟进 upstream 后同款布局,解析器已支持'
       }
     },
     mcp: {

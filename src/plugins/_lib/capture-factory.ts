@@ -34,6 +34,15 @@ export interface CaptureSpec {
    * late-created stores and twin roots are picked up. */
   watchPaths?: string[] | ((sourceRoot: string) => string[])
   /**
+   * 解析器版本号:解析逻辑有实质变更(修的正是「读得少/读错」)时 +1。
+   *
+   * 为什么需要它:增量扫描只重读 `time_updated > watermark` 的会话,而「旧解析器
+   * 只读到了一半」的会话内容没再变过,靠增量永远等不到重读 —— 用户升级应用后
+   * 那些会话仍是残缺的。升版号后本插件会强制全量重扫一次(成功后落盘),把
+   * 已入库的残缺会话补齐。只加不降;改了读法就要 +1。
+   */
+  parserVersion?: number
+  /**
    * incremental watcher config; omit for file-less adapters.
    * `rescan: true` re-runs collect() on any matching change (SQLite stores)
    * instead of parsing a single file.
@@ -105,7 +114,9 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
       const collectWithWatermark = (): { sessions: RawSession[]; next: number | null; full: boolean } => {
         const watermark = spec.collectSince ? Number(ctx.settings.get('scanWatermark', 0)) || 0 : 0
         const backfilled = ctx.settings.get<boolean>('fullScanDone', false)
-        if (spec.collectSince && watermark > 0 && backfilled) {
+        // 解析器升版 → 这一次必须全量:残缺会话的 time_updated 不会再变,增量等不到它
+        const parserStale = (spec.parserVersion ?? 0) > (Number(ctx.settings.get('parserVersion', 0)) || 0)
+        if (spec.collectSince && watermark > 0 && backfilled && !parserStale) {
           const r = spec.collectSince(sourceRoot, watermark)
           return { sessions: r.sessions, next: r.watermark, full: false }
         }
@@ -114,6 +125,12 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
         let maxEnded = 0
         for (const s of sessions) if ((s.endedAt ?? 0) > maxEnded) maxEnded = s.endedAt ?? 0
         return { sessions, next: maxEnded > 0 ? maxEnded * 1000 : null, full: true }
+      }
+
+      /** 入库成功后记录「这次全量读完了」与解析器版本 —— 失败则不记,下次重来 */
+      const markParserVersion = (): void => {
+        if (spec.parserVersion !== undefined) ctx.settings.set('parserVersion', spec.parserVersion)
+        if (!ctx.settings.get<boolean>('fullScanDone', false)) ctx.settings.set('fullScanDone', true)
       }
 
       /** 入库成功后才推进水位(失败则下次重读);秒级时间戳*1000 只会低估、不会漏读 */
@@ -129,9 +146,7 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
           const res = await ctx.services.use<IngestService>('ingest').ingestSessions(sessions)
           commitWatermark(next)
           // 完整读过一遍才允许进入纯增量模式(见 collectWithWatermark 注释)
-          if (full && !ctx.settings.get<boolean>('fullScanDone', false)) {
-            ctx.settings.set('fullScanDone', true)
-          }
+          if (full) markParserVersion()
           lastStatus = {
             ...lastStatus,
             available: true,
@@ -195,10 +210,13 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
             try {
               let sessions: RawSession[]
               let next: number | null = null
+              let full = false
               if (rescan) {
                 const r = collectWithWatermark()
                 sessions = r.sessions
                 next = r.next
+                // 解析器刚升版时这里也会走全量,别让每一次文件变化都全量重读
+                full = r.full
               } else if (watchSpec.parseFile) {
                 sessions = watchSpec.parseFile(changed).filter(Boolean)
               } else {
@@ -207,6 +225,7 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
               if (sessions.length === 0) return
               const res = await ctx.services.use<IngestService>('ingest').ingestSessions(sessions)
               commitWatermark(next)
+              if (full) markParserVersion()
               if (res.imported + res.updated > 0) {
                 ctx.log.info(`incremental import from ${path.basename(changed)}`)
               }

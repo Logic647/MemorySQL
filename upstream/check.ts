@@ -195,9 +195,11 @@ function checkSqlite(c: AgentContract, dbPath: string): CheckResult {
     const present = tableNames(db)
     b.tables = present
 
-    // tablesAnyOf:任一组合命中即视为布局识别成功(支持多代布局并存)
-    const matched = exp.tablesAnyOf.find((g) => g.every((t) => present.includes(t)))
-    if (!matched) {
+    // tablesAnyOf:任一组合命中即视为布局识别成功;**在场的每一种布局都算命中** ——
+    // opencode 从 ≤1.x 升到 ≥2.4 后 legacy 三表原地保留、新表另起,两代布局同库并存
+    // (2026-12-05 实测),只认第一组会漏检另一组的列漂移
+    const matchedGroups = exp.tablesAnyOf.filter((g) => g.every((t) => present.includes(t)))
+    if (matchedGroups.length === 0) {
       return {
         ...b,
         verdict: 'drift',
@@ -206,10 +208,17 @@ function checkSqlite(c: AgentContract, dbPath: string): CheckResult {
       }
     }
 
-    // 列校验:只校验命中布局中声明了列的表
+    // 列校验:所有在场布局里声明了列的表
+    const matched = new Set(matchedGroups.flat())
     const missingColumns: Record<string, string[]> = {}
     for (const [table, required] of Object.entries(exp.requiredColumns)) {
-      if (!matched.includes(table)) continue
+      if (!matched.has(table)) continue
+      const miss = required.filter((col) => !columnsOf(db, table).includes(col))
+      if (miss.length) missingColumns[table] = miss
+    }
+    // 可选表:在场才校验(如 opencode ≥2.4 的 session_part —— 解析器靠它的列还原助手消息)
+    for (const [table, required] of Object.entries(exp.optionalColumns ?? {})) {
+      if (!present.includes(table)) continue
       const miss = required.filter((col) => !columnsOf(db, table).includes(col))
       if (miss.length) missingColumns[table] = miss
     }
@@ -224,9 +233,35 @@ function checkSqlite(c: AgentContract, dbPath: string): CheckResult {
       }
     }
 
-    return { ...b, verdict: 'ok', detail: `布局 [${matched.join(',')}] 与列均匹配(共 ${present.length} 张表)` }
+    const layoutText = matchedGroups.map((g) => `[${g.join(',')}]`).join(' + ')
+    const optionalPresent = Object.keys(exp.optionalColumns ?? {}).filter((t) => present.includes(t))
+    return {
+      ...b,
+      verdict: 'ok',
+      detail:
+        `布局 ${layoutText} 与列均匹配(共 ${present.length} 张表)` +
+        (optionalPresent.length ? ` + ${optionalPresent.join(',')}` : '') +
+        migrationWatermark(db, present)
+    }
   } finally {
     db.close()
+  }
+}
+
+/**
+ * 库里有 `migration` 表就带出「迁移到哪一条了」。
+ * opencode 系的 schema 变更从不写进 release notes(2026-12-05:≥2.4 把助手消息拆进
+ * session_part,changelog 只字未提),这条水位是看板上一眼能看出「库还停在旧 schema」的地方。
+ */
+function migrationWatermark(db: Database.Database, present: string[]): string {
+  if (!present.includes('migration') || !columnsOf(db, 'migration').includes('id')) return ''
+  try {
+    const row = db.prepare('SELECT count(*) AS c, max(id) AS m FROM migration').get() as
+      | { c: number; m: string | null }
+      | undefined
+    return row?.m ? ` · 迁移 ${row.c} 条,末条 ${row.m}` : ''
+  } catch {
+    return ''
   }
 }
 

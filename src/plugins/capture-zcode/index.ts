@@ -13,6 +13,13 @@ const JSONL_RE = /\.jsonl$/i
 // the model-io rollout logs are derived API-call traces without reliable cwd
 const dbPath = path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite')
 
+/**
+ * 解析器版本:共用 agent-db-parser,读法有实质变更(修的正是「读得少/读错」)时 +1。
+ * 升版后第一次扫描忽略水位做全量,把已入库的残缺会话补齐 —— 只加不降。
+ * 1 = 2026-12-05 起按表存在性读每一种布局(≥2.4 的 session_part 拆分表)。
+ */
+const PARSER_VERSION = 1
+
 let lastStatus: CaptureStatus = {
   pluginId: 'capture-zcode',
   agentType: 'zcode',
@@ -58,11 +65,14 @@ const plugin: MemorySQLPlugin = {
           // 增量:只读 time_updated 超过水位的会话。全量解析 73 个会话/3 万条消息
           // 实测 788ms,而绝大多数启动期间一个会话都没变。
           const watermark = Number(ctx.settings.get('scanWatermark', 0)) || 0
+          // 解析器升版(与 capture-opencode 同一个 agent-db-parser):已入库的残缺会话
+          // time_updated 不会再前进,增量等不到它 —— 忽略水位全量读一次
+          const parserStale = (Number(ctx.settings.get('parserVersion', 0)) || 0) < PARSER_VERSION
           sessions = parseAgentSqliteSessions(
             dbPath,
             'zcode',
             undefined,
-            watermark > 0 ? { since: watermark } : undefined
+            watermark > 0 && !parserStale ? { since: watermark } : undefined
           )
           let maxEnded = 0
           for (const s of sessions) if ((s.endedAt ?? 0) > maxEnded) maxEnded = s.endedAt ?? 0
@@ -82,6 +92,7 @@ const plugin: MemorySQLPlugin = {
         const res = await ingest().ingestSessions(sessions)
         // 入库成功才推进水位(失败则下次重读这批)
         if (nextWatermark !== null) ctx.settings.set('scanWatermark', nextWatermark)
+        ctx.settings.set('parserVersion', PARSER_VERSION)
         // 有 rollout 解析失败时不算完全健康,但只有「全军覆没」才升级为连续失败
         const allFailed = parseFailures.length > 0 && sessions.length === 0
         const n = lastStatus.consecutiveFailures + (allFailed ? 1 : 0)

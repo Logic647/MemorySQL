@@ -81,6 +81,21 @@ describe('台账自洽性(防台账腐化)', () => {
     }
   })
 
+  /**
+   * optionalColumns(2026-12-05):「表在场才校验」的可选新表 —— opencode ≥2.4 的 session_part。
+   * 它只能指向 tablesAnyOf 之外的表:必选表的列属于 requiredColumns,写到这里等于永不校验。
+   */
+  it('sqlite 的 optionalColumns 只能声明 tablesAnyOf 之外的表', () => {
+    for (const a of AGENTS) {
+      if (a.source.kind !== 'sqlite' || !a.source.sqlite.optionalColumns) continue
+      const grouped = a.source.sqlite.tablesAnyOf.flat()
+      for (const t of Object.keys(a.source.sqlite.optionalColumns)) {
+        expect(grouped, `${a.id} 的 optionalColumns 引用了必选表 ${t},应改用 requiredColumns`).not.toContain(t)
+        expect(a.source.sqlite.optionalColumns[t].length, `${a.id} 的 optionalColumns.${t} 为空`).toBeGreaterThan(0)
+      }
+    }
+  })
+
   it('jsonl 源必须声明 parser 名', () => {
     const known = ['claude', 'codex', 'qwen', 'kimi', 'workbuddy', 'qoder', 'dsh', 'droid', 'pi', 'grok', 'minimax', 'copilot']
     for (const a of AGENTS) {

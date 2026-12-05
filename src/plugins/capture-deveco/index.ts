@@ -50,6 +50,8 @@ export default createCapturePlugin({
   id: 'capture-deveco',
   name: 'Capture: DevEco Code',
   agentType: 'deveco',
+  // 同 capture-opencode:共用 agent-db-parser,布局探测改了就要让已入库的残缺会话重读一次
+  parserVersion: 1,
   defaultRoot: devecoRoots()[0],
   collect: (root) => collectDeveco(root),
   collectSince: (root, sinceMs) => {

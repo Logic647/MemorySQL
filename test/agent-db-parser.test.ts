@@ -185,3 +185,239 @@ describe('parseAgentSqliteSessions (opencode-lineage stores)', () => {
     fs.rmSync(file, { force: true })
   })
 })
+
+/**
+ * opencode ≥2.4(迁移 20261029002625_session_part,2026-12-05 巡检发现):
+ * 默认写路径把 assistant 的每个 part 单独写一行 `session_part`,`session_message.data.content`
+ * 置成 `[]`;从 ≤1.x 升级时旧 `session`/`message`/`part` 表原地保留 —— 两种布局并存。
+ * release notes 一个字没提(只写了 MCP 断线容错),看板的 LLM 复核因此判了「表结构未受影响」。
+ */
+describe('opencode ≥2.4 split layout (session_part)', () => {
+  /** session_v2 + session_message(content=[]) + session_part;parts 故意乱序插入 */
+  function buildSplitFixture(prefix = 'ses_new'): string {
+    const file = path.join(os.tmpdir(), `agent-db-split-${Math.random().toString(36).slice(2)}.db`)
+    const db = new Database(file)
+    db.exec(`
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL, title TEXT,
+        version TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL,
+        time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL,
+        call_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+        PRIMARY KEY (message_id, ordinal));
+    `)
+    db.prepare('INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)').run(
+      prefix, 'proj1', 'F:/桌面/temp', '拆分布局', '2.4.5', 1796000000000, 1796000100000
+    )
+    const msg = db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)')
+    msg.run(
+      `${prefix}_u1`, prefix, 'user', 1, 1796000001000, 1796000001000,
+      JSON.stringify({ time: { created: 1796000001000 }, text: '列出目录' })
+    )
+    // assistant 信封:content 已被搬走(上游 prepareAssistantParts 置 [])
+    msg.run(
+      `${prefix}_a1`, prefix, 'assistant', 2, 1796000002000, 1796000005000,
+      JSON.stringify({ time: { created: 1796000002000, completed: 1796000005000 }, agent: 'build', content: [] })
+    )
+    const part = db.prepare('INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?)')
+    // ordinal 1 先插、0 后插:必须按 ordinal 而不是 rowid 还原顺序
+    part.run(`${prefix}_a1`, prefix, 1, 'text', null, 1796000005000, 1796000005000,
+      JSON.stringify({ type: 'text', text: '一共两个文件。' }))
+    part.run(`${prefix}_a1`, prefix, 0, 'tool', 'call_1', 1796000002000, 1796000004000,
+      JSON.stringify({ type: 'tool', id: 'call_1', name: 'bash', state: { status: 'completed', input: { command: 'ls' } } }))
+    db.close()
+    return file
+  }
+
+  it('assistant 的正文与工具调用从 session_part 还原(只读 session_message 会得到空回复)', () => {
+    const file = buildSplitFixture()
+    const sessions = parseAgentSqliteSessions(file, 'opencode')
+    expect(sessions).toHaveLength(1)
+    const s = sessions[0]
+    expect(s.externalId).toBe('ses_new')
+    expect(s.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool'])
+    expect(s.messages[0].content).toBe('列出目录')
+    expect(s.messages[1].content).toBe('一共两个文件。')
+    expect(s.messages[2].toolName).toBe('bash')
+    expect(s.messages[2].content).toContain('"command":"ls"')
+    fs.rmSync(file, { force: true })
+  })
+
+  it('旧 build 把内联 content 写在已拆分的行上:parts 在前、内联在后(同上游 hydrateParts)', () => {
+    const file = buildSplitFixture('ses_mixed')
+    const db = new Database(file)
+    // 给已拆分的 assistant 行补一段内联文本
+    db.prepare('UPDATE session_message SET data = ? WHERE id = ?').run(
+      JSON.stringify({ time: { created: 1796000002000 }, content: [{ type: 'text', text: '内联补写' }] }),
+      'ses_mixed_a1'
+    )
+    db.close()
+    const s = parseAgentSqliteSessions(file, 'opencode')[0]
+    expect(s.messages[1].content).toBe('一共两个文件。\n内联补写')
+    fs.rmSync(file, { force: true })
+  })
+
+  it('从 ≤1.x 升级:旧 session 表原地保留 + 新 session_v2 —— 两个布局都要读到', () => {
+    const file = buildSplitFixture('ses_new')
+    const db = new Database(file)
+    // 旧布局的历史(升级后不再更新,但仍可读)
+    db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+    `)
+    db.prepare('INSERT INTO session VALUES (?,?,?,?,?)').run('ses_old', 'F:/legacy', '旧会话', 1790000000000, 1790000000000)
+    db.prepare('INSERT INTO message VALUES (?,?,?)').run('m_old', 'ses_old', JSON.stringify({ role: 'user', time: { created: 1790000000000 } }))
+    db.prepare('INSERT INTO part VALUES (?,?,?,?)').run('p_old', 'm_old', 'ses_old', JSON.stringify({ type: 'text', text: '升级前的提问' }))
+    db.close()
+
+    const all = parseAgentSqliteSessions(file, 'opencode')
+    // 旧行为:detectLayout 见到 `session` 就判 legacy → 新会话一条都进不来
+    expect(all.map((s) => s.externalId).sort()).toEqual(['ses_new', 'ses_old'])
+    expect(all.find((s) => s.externalId === 'ses_old')?.messages[0].content).toBe('升级前的提问')
+    expect(all.find((s) => s.externalId === 'ses_new')?.messages[1].content).toBe('一共两个文件。')
+
+    // 水位过滤:旧历史不重读,只返回水位之后动过的新会话
+    const recent = parseAgentSqliteSessions(file, 'opencode', undefined, { since: 1795000000000 })
+    expect(recent.map((s) => s.externalId)).toEqual(['ses_new'])
+
+    // 按 id 取单会话:两张表都能命中
+    expect(parseAgentSqliteSessions(file, 'opencode', 'ses_old')).toHaveLength(1)
+    expect(parseAgentSqliteSessions(file, 'opencode', 'ses_new')).toHaveLength(1)
+    fs.rmSync(file, { force: true })
+  })
+
+  it('同一 id 两张表都有时留消息多的那份(空壳不盖掉有内容的)', () => {
+    const file = buildSplitFixture('ses_dup')
+    const db = new Database(file)
+    db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+    `)
+    // 旧表里同 id 的会话没有任何可解析消息
+    db.prepare('INSERT INTO session VALUES (?,?,?,?,?)').run('ses_dup', 'F:/legacy', '旧壳', 1790000000000, 1790000000000)
+    db.close()
+    const all = parseAgentSqliteSessions(file, 'opencode')
+    expect(all).toHaveLength(1)
+    expect(all[0].messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool'])
+    fs.rmSync(file, { force: true })
+  })
+
+  it('没有 session_part 表的旧 v2 库不受影响(parts 仍在 data.content)', () => {
+    const file = buildV2Fixture()
+    expect(parseAgentSqliteSessions(file, 'opencode')[0].messages).toHaveLength(3)
+    fs.rmSync(file, { force: true })
+  })
+})
+
+/**
+ * 真实样本:2026-12-05 在隔离环境(临时 HOME/XDG + 本地 mock 模型端点)用 opencode 2.4.5
+ * 跑了一轮 user → shell 工具 → 文本回复。下面的 DDL 与行内容取自它写出的库
+ * (DDL 仅去掉了标识符上的反引号)。旧解析器在同一个库上只剩 `[user]` 一条。
+ */
+describe('真实样本:opencode 2.4.5 写出的拆分布局', () => {
+  const REAL_245_DDL = `
+    CREATE TABLE session_v2 (
+      id text PRIMARY KEY, project_id text NOT NULL, workspace_id text, parent_id text,
+      fork_session_id text, fork_boundary text, slug text NOT NULL, directory text NOT NULL,
+      path text, title text, version text NOT NULL, share_url text, summary_additions integer,
+      summary_deletions integer, summary_files integer, summary_diffs text, metadata text,
+      cost real DEFAULT 0 NOT NULL, tokens_input integer DEFAULT 0 NOT NULL,
+      tokens_output integer DEFAULT 0 NOT NULL, tokens_reasoning integer DEFAULT 0 NOT NULL,
+      tokens_cache_read integer DEFAULT 0 NOT NULL, tokens_cache_write integer DEFAULT 0 NOT NULL,
+      revert text, permission text, agent text, model text, time_created integer NOT NULL,
+      time_updated integer NOT NULL, time_busy integer, time_idle integer, time_viewed integer,
+      idle_outcome text, time_compacting integer, time_archived integer, time_suspended integer,
+      resume_attempts integer DEFAULT 0 NOT NULL
+    );
+    CREATE TABLE session_message (
+      id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL,
+      time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL
+    );
+    CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message (session_id, seq);
+    CREATE TABLE session_part (
+      message_id text NOT NULL, session_id text NOT NULL, ordinal integer NOT NULL, type text NOT NULL,
+      call_id text, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL,
+      CONSTRAINT session_part_pk PRIMARY KEY (message_id, ordinal)
+    );
+    CREATE TABLE migration (id text PRIMARY KEY, time_completed integer);
+  `
+
+  function buildReal245(): string {
+    const file = path.join(os.tmpdir(), `agent-db-real245-${Math.random().toString(36).slice(2)}.db`)
+    const db = new Database(file)
+    db.exec(REAL_245_DDL)
+    db.prepare('INSERT INTO session_v2 (id,project_id,slug,directory,title,version,time_created,time_updated) VALUES (?,?,?,?,?,?,?,?)').run(
+      'ses_dbb29eb5affebVfkBcj1ZNAZRF', 'proj', 'crisp-river', 'H:/桌面/MemorySQL/out/tmp/opencode-2.4.5/work',
+      'memorysql probe', '2.4.5', 1796451210407, 1796451211623
+    )
+    const msg = db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)')
+    msg.run('msg_244d614ae001dp1WdyHu25VodC', 'ses_dbb29eb5affebVfkBcj1ZNAZRF', 'user', 5, 1796451210741, 1796451210742,
+      '{"time":{"created":1796451210741},"text":"Reply with exactly: ok","files":[]}')
+    msg.run('msg_244d615fb001nMt5jX7aqaA992', 'ses_dbb29eb5affebVfkBcj1ZNAZRF', 'assistant', 6, 1796451210749, 1796451211552,
+      '{"time":{"created":1796451210749,"firstToken":1796451210894,"streamed":1796451210901,"completed":1796451211551},' +
+      '"agent":"build","model":{"id":"mock-model","providerID":"mockllm","variant":"default"},"content":[],' +
+      '"snapshot":{"start":"4a130bc53710b5573093d1a6f06382bf1a914990","end":"4a130bc53710b5573093d1a6f06382bf1a914990","files":[]},' +
+      '"finish":"tool-calls","rawFinish":"tool_calls","cost":0,"tokens":{"input":20,"output":8,"reasoning":0,"cache":{"read":0,"write":0}}}')
+    msg.run('msg_244d61926001Rp2ypCRT9rRw8v', 'ses_dbb29eb5affebVfkBcj1ZNAZRF', 'assistant', 14, 1796451211562, 1796451211624,
+      '{"time":{"created":1796451211562,"firstToken":1796451211592,"streamed":1796451211595,"completed":1796451211623},' +
+      '"agent":"build","model":{"id":"mock-model","providerID":"mockllm","variant":"default"},"content":[],' +
+      '"snapshot":{"start":"4a130bc53710b5573093d1a6f06382bf1a914990","end":"4a130bc53710b5573093d1a6f06382bf1a914990","files":[]},' +
+      '"finish":"stop","rawFinish":"stop","cost":0,"tokens":{"input":20,"output":8,"reasoning":0,"cache":{"read":0,"write":0}}}')
+    msg.run('msg_244d6196b0012U7ceFrim6ZIIF', 'ses_dbb29eb5affebVfkBcj1ZNAZRF', 'idle', 20, 1796451211627, 1796451211627,
+      '{"time":{"created":1796451211627},"outcome":"succeeded"}')
+    const part = db.prepare('INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?)')
+    part.run('msg_244d615fb001nMt5jX7aqaA992', 'ses_dbb29eb5affebVfkBcj1ZNAZRF', 0, 'tool', 'call_mock_1', 1796451210895, 1796451211524,
+      '{"type":"tool","id":"call_mock_1","name":"shell","executed":false,"state":{"status":"completed",' +
+      '"input":{"command":"echo memorysql-probe"},"content":[{"type":"text","text":"memorysql-probe\\r\\n"}],' +
+      '"metadata":{"status":"completed","truncated":false,"exit":0}},"time":{"created":1796451210895,"ran":1796451210899,"completed":1796451211524}}')
+    part.run('msg_244d61926001Rp2ypCRT9rRw8v', 'ses_dbb29eb5affebVfkBcj1ZNAZRF', 0, 'text', null, 1796451211593, 1796451211594,
+      '{"type":"text","text":"ok"}')
+    db.close()
+    return file
+  }
+
+  it('助手回复与工具调用从 session_part 还原(两条 assistant 信封的 content 都是 [])', () => {
+    const file = buildReal245()
+    const sessions = parseAgentSqliteSessions(file, 'opencode')
+    expect(sessions).toHaveLength(1)
+    const s = sessions[0]
+    expect(s.externalId).toBe('ses_dbb29eb5affebVfkBcj1ZNAZRF')
+    expect(s.title).toBe('memorysql probe')
+    expect(s.cwd).toBe('H:/桌面/MemorySQL/out/tmp/opencode-2.4.5/work')
+    // 第一条 assistant 只有工具调用,第二条只有文本;idle 行不是对话轮次
+    expect(s.messages.map((m) => m.role)).toEqual(['user', 'tool', 'assistant'])
+    expect(s.messages[0].content).toBe('Reply with exactly: ok')
+    expect(s.messages[1].toolName).toBe('shell')
+    expect(JSON.parse(s.messages[1].content ?? '')).toEqual({ command: 'echo memorysql-probe' })
+    expect(s.messages[2].content).toBe('ok')
+    fs.rmSync(file, { force: true })
+  })
+
+  /**
+   * 设 MEMORYSQL_OPENCODE_DB=<某个真实的 opencode 系库> 才跑:真机升级后用来确认
+   * 「助手消息没有变空、会话 id 没有重复」。不设就跳过,CI 不依赖任何人的真实数据。
+   */
+  const realDb = process.env.MEMORYSQL_OPENCODE_DB
+  it.skipIf(!realDb)('真实 opencode 系库:逐会话可解析、id 不重复', () => {
+    const sessions = parseAgentSqliteSessions(realDb!, 'opencode')
+    const ids = sessions.map((s) => s.externalId)
+    expect(new Set(ids).size, '同一会话 id 不应出现两次').toBe(ids.length)
+    let withAssistant = 0
+    for (const s of sessions) {
+      expect(s.messages.length, `${s.externalId} 一条消息都没解析出来`).toBeGreaterThan(0)
+      for (const m of s.messages) {
+        expect(String(m.content ?? '').trim(), `${s.externalId} 的 ${m.role} 消息内容为空`).not.toBe('')
+      }
+      if (s.messages.some((m) => m.role === 'assistant')) withAssistant++
+    }
+    console.log(
+      `[MEMORYSQL_OPENCODE_DB] ${sessions.length} 个会话,其中 ${withAssistant} 个含助手消息;` +
+        `末 5 个:${sessions
+          .slice(-5)
+          .map((s) => `${s.externalId}=${s.messages.map((m) => m.role[0]).join('')}`)
+          .join(' ')}`
+    )
+  })
+})

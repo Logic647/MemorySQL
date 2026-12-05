@@ -55,15 +55,39 @@
               "time_created",
               "time_updated"
             ],
+            "session_message": [
+              "id",
+              "session_id",
+              "type",
+              "seq",
+              "data"
+            ],
             "session": [
               "id",
               "directory",
               "title",
               "time_created",
               "time_updated"
+            ],
+            "message": [
+              "id",
+              "session_id",
+              "data"
+            ],
+            "part": [
+              "id",
+              "message_id",
+              "data"
             ]
           },
-          "note": "v2 迁移是真实发生过的事故:旧解析器遇到新库抛 \"no such table: session\"。解析器已改为布局探测(legacy 优先 → session_v2 → 未知返回 []),见 _lib/agent-db-parser.ts"
+          "optionalColumns": {
+            "session_part": [
+              "message_id",
+              "ordinal",
+              "data"
+            ]
+          },
+          "note": "v2 迁移是真实发生过的事故:旧解析器遇到新库抛 \"no such table: session\"。解析器按表存在性读每一种布局(legacy / v2 内联 / v2 拆分 session_part),对不上返回 [],见 _lib/agent-db-parser.ts。**release notes 从不提 schema 变更**:判断 opencode 系有没有漂移,要比对本机库 `migration` 表的末条 id 与上游 packages/core/src/database/migration/ 目录(2026-12-05 教训)"
         }
       },
       "mcp": {
@@ -398,7 +422,7 @@
           "url"
         ],
         "valueHints": {},
-        "note": "YAML 格式,非 JSON;改完需执行 /reload-mcp。连接器仍会写 protocol/trust 两键仅为兼容老版本(上游忽略它们,mcp_security.validate_mcp_server_entry 不拒绝未知键,故无害);认证走 auth: oauth 或 headers"
+        "note": "YAML 格式,非 JSON;改完需执行 /reload-mcp。连接器另写 protocol: stateless(先探 server/discover 再回落 initialize,新旧版本通用);**不要写 trust**(缺省=full;写 untrusted 会让每次工具调用都弹审批,上游 ≥0.21.0);认证走 auth: oauth 或 headers"
       },
       "rules": {
         "project": [],
@@ -824,7 +848,7 @@
             ".jsonl",
             ".jsonl.zstd"
           ],
-          "note": "2026-10-26 按上游源码逐条核实(deepseek-ai/deepseek-harness @ master):会话根 = dshHomePath(\"sessions\")(dsh-home-paths → ~/.dsh,sessions),每会话一个 append-only JSONL 日志,默认 zstd(拼接的独立 checksum 帧,Node zstdDecompressSync 一次解);文件命名 session.jsonl(v0)/session.vN.jsonl,压缩加 .zstd;当前 SESSION_FORMAT_VERSION=4。首行=session 头(id/createdAt ms/cwd/delegationDepth),事件行=type+data(user/message 靠 data.source.kind===\"user\" 区分真人提示与注入上下文;assistant/message.content 块 text=正文/tool-call=工具调用;session/title→标题)。事件行含 seq/time(released v2 codec 的 EVENT_REQUIRED = type/seq/time/data,v4 委托它解码),time 是毫秒 epoch → 用作每条消息的 ts,并取最大值作 endedAt;历史代数与新代数**并存**于同一会话目录,运行时规则是选最高 vN,采集侧必须同口径(否则同一会话被多代数覆盖)。"
+          "note": "2026-10-26 按上游源码逐条核实(deepseek-ai/deepseek-harness @ master):会话根 = dshHomePath(\"sessions\")(dsh-home-paths → ~/.dsh,sessions),每会话一个 append-only JSONL 日志,默认 zstd(拼接的独立 checksum 帧,Node zstdDecompressSync 一次解);文件命名 session.jsonl(v0)/session.vN.jsonl,压缩加 .zstd;当前 SESSION_FORMAT_VERSION=4。首行=session 头(id/createdAt ms/cwd/delegationDepth),事件行=type+data(user/message 靠 data.source.kind===\"user\" 区分真人提示与注入上下文;assistant/message.content 块 text=正文/tool-call=工具调用;session/title→标题)。事件行含 seq/time(released v2 codec 的 EVENT_REQUIRED = type/seq/time/data,v4 委托它解码),time 是毫秒 epoch → 用作每条消息的 ts,并取最大值作 endedAt;历史代数与新代数**并存**于同一会话目录,运行时规则是选最高 vN,采集侧必须同口径(否则同一会话被多代数覆盖)。**2026-12-05 复核 alpha.3**:新增的 SQLite 会话持久化(session-persistence-sqlite)是**显式选择才启用**的可选后端(上游 README:「内置 profile 继续使用 JSONL」),默认捕获不受影响;但用户 patch 切过去后新事件只进 <root>/.segments/sessions.sqlite,JSONL 只剩导入前缀 → 捕获会静默停滞,目前无告警(已知限制)。MCP 的 cordis 条目格式未变。"
         }
       },
       "mcp": {
@@ -1445,7 +1469,14 @@
               "time_updated"
             ]
           },
-          "note": "opencode 系 fork,库文件名未黑盒确认(deveco.db?)—— 适配器在数据根下逐 *.db 探测布局,对不上返回 []。证据级 family;装好后黑盒校准库名"
+          "optionalColumns": {
+            "session_part": [
+              "message_id",
+              "ordinal",
+              "data"
+            ]
+          },
+          "note": "opencode 系 fork,库文件名未黑盒确认(deveco.db?)—— 适配器在数据根下逐 *.db 探测布局,对不上返回 []。证据级 family;装好后黑盒校准库名。与 opencode 共用 agent-db-parser:上游 ≥2.4 的 session_part 拆分布局同样支持"
         }
       },
       "mcp": {
@@ -1531,7 +1562,14 @@
               "time_updated"
             ]
           },
-          "note": "opencode legacy 三表布局(2026-11-10 真机副本校准):session 带 parent_id(73/222 是子代理)与 time_archived,和 opencode 同语义;message.data {role,agent,time.created,model},part.data {type:text|tool,...}"
+          "optionalColumns": {
+            "session_part": [
+              "message_id",
+              "ordinal",
+              "data"
+            ]
+          },
+          "note": "opencode legacy 三表布局(2026-11-10 真机副本校准):session 带 parent_id(73/222 是子代理)与 time_archived,和 opencode 同语义;message.data {role,agent,time.created,model},part.data {type:text|tool,...}。上游(opencode)≥2.4 把 assistant 的 parts 拆进 session_part —— MiMo 跟进 upstream 后同款布局,解析器已支持"
         }
       },
       "mcp": {
