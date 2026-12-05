@@ -27,6 +27,11 @@
 3. tag run `47504551274` 首跑:mac x64 挂 `dmgbuild ... hdiutil: couldn't eject "disk2" - Resource busy`(偶发),Linux 被 fail-fast 连带取消;
    `gh run rerun --failed` 只重跑这两个 job → 四个平台全绿。**mac dmg 失败先看是不是这条,别急着查签名/产物**。
 
+### 发布后(当日)
+
+- **本机升级验收**:用户装到 0.7.11(18:50 重启),`/health` 返回 `version 0.7.11 / tools 8`;`capture-zcode/opencode/mimocode:parserVersion=1` 已落盘 —— **解析器升版回填在真机上真跑过**,不只是在单测里。
+- **winget**:PR [#497724](https://github.com/microsoft/winget-pkgs/pull/497724) 18:55 合并(10 项校验 + license/cla 全 SUCCESS;合并前后的两条政策机器人评论是「需要 moderator 批准」「Validation has completed」,**不是问题反馈**)。`winget show` 仍显示 0.7.10 —— Publish Pipeline 要再跑一阵,次日复查。
+
 ### 顺带认知
 
 - 发版节奏:**先推 main、等 `ci` + 四个 `package` 全绿再打 tag**,比「推完立刻打 tag」多花约 10 分钟,但避免了挪 tag。
