@@ -104,6 +104,8 @@ export default function SettingsView() {
   const [mcpOn, setMcpOn] = useState(true)
   /** 有 agent 比 MemorySQL 先启动 → 那之前打开的会话里没有 memorysql 工具(见 shared/agent-processes.ts) */
   const [mcpHint, setMcpHint] = useState<string | null>(null)
+  /** sync-folder:status 读取失败(通道不可用)时,别把「按钮灰」误报成「没确认明文」 */
+  const [syncError, setSyncError] = useState<string | null>(null)
   const [dataDir, setDataDir] = useState('')
   const [pluginList, setPluginList] = useState<Array<{ id: string; name: string; version: string; enabled: boolean; external: boolean }>>([])
   const [loadErrors, setLoadErrors] = useState<string[]>([])
@@ -124,9 +126,16 @@ export default function SettingsView() {
 
   const load = useCallback(async () => {
     setCfg(await api.llmGetConfig())
-    const s = await api.syncStatus()
-    setFolder(s.folder)
-    setSyncInfo(s)
+    try {
+      const s = await api.syncStatus()
+      setFolder(s.folder)
+      setSyncInfo(s)
+      setSyncError(null)
+    } catch (e) {
+      // 通道不可用(插件未加载/宿主异常)时 syncInfo 为 null,「立即同步」会一直是灰的。
+      // 单独兜住:别让这一句把后面的 hostPlugins/mcpStatus 一起跳过,也别把原因误报成「没确认明文」
+      setSyncError(String(e))
+    }
     try {
       const hp = await api.hostPlugins()
       setPluginList(hp.plugins)
@@ -650,30 +659,29 @@ export default function SettingsView() {
                   onClick={() =>
                     void api
                       .syncConfigure(folder)
-                      .then(() => push('sync', '同步文件夹已保存'))
+                      .then((r) => {
+                        // 同步把保存后的路径回填到状态里,否则「上次同步/设备 ID」那段
+                        // 还显示旧值,用户以为没保存成功
+                        setSyncInfo((prev) => (prev ? { ...prev, folder: r.folder } : prev))
+                        push(
+                          'sync',
+                          syncInfo?.plaintextAck
+                            ? '同步文件夹已保存'
+                            : '同步文件夹已保存 —— 还需勾选下方「我已知晓云同步明文」,「立即同步」才会可用'
+                        )
+                      })
                       .catch((e) => push('sync', `保存失败: ${String(e)}`))
                   }
                 >
                   保存文件夹
                 </button>
-                <button
-                  className="btn btn-small"
-                  disabled={!syncInfo?.plaintextAck}
-                  onClick={() =>
-                    void api.syncNow().then(
-                      (r) =>
-                        push(
-                          'sync',
-                          `同步完成:拉取 ${r.filesPulled} 个文件,新增会话 ${r.sessionsAdded},更新 ${r.sessionsUpdated},新增记忆 ${r.memoriesAdded}`
-                        ),
-                      (e) => push('sync', `同步失败: ${String(e)}`)
-                    )
-                  }
-                >
-                  立即同步
-                </button>
               </div>
               <NoticeLine slot="sync" />
+              {/*
+                明文确认放在按钮**上方**:它是「立即同步」灰掉的唯一原因,而原来的顺序
+                (按钮在上、确认在下)让人以为保存文件夹后按钮就该亮 —— 2026-12-06 用户
+                实际卡在这里。铁律 2:云同步明文写入第三方网盘目录,必须先显式确认一次。
+              */}
               <label
                 className="hint"
                 style={{ display: 'flex', gap: 6, alignItems: 'flex-start', cursor: 'pointer' }}
@@ -694,6 +702,41 @@ export default function SettingsView() {
                 我已知晓:云同步不做脱敏,会话与记忆明文写入网盘目录(两机数据一致所需)
               </label>
               <NoticeLine slot="sync-ack" />
+              <div className="field-row">
+                <button
+                  className="btn btn-small"
+                  disabled={!syncInfo?.plaintextAck || !folder.trim()}
+                  title={
+                    syncError
+                      ? `读取同步状态失败:${syncError}`
+                      : !syncInfo?.plaintextAck
+                        ? '需先勾选上方「我已知晓云同步明文」'
+                        : !folder.trim()
+                          ? '需先填写并保存同步文件夹'
+                          : '按自然键并集 + LWW 合并两台机器的数据'
+                  }
+                  onClick={() =>
+                    void api.syncNow().then(
+                      (r) =>
+                        push(
+                          'sync',
+                          `同步完成:拉取 ${r.filesPulled} 个文件,新增会话 ${r.sessionsAdded},更新 ${r.sessionsUpdated},新增记忆 ${r.memoriesAdded}`
+                        ),
+                      (e) => push('sync', `同步失败: ${String(e)}`)
+                    )
+                  }
+                >
+                  立即同步
+                </button>
+                {syncError ? (
+                  <span className="mono-tag">读取同步状态失败:{syncError}</span>
+                ) : (
+                  <>
+                    {!syncInfo?.plaintextAck && <span className="mono-tag">需先勾选上方的明文确认</span>}
+                    {syncInfo?.plaintextAck && !folder.trim() && <span className="mono-tag">先填写同步文件夹</span>}
+                  </>
+                )}
+              </div>
               {syncInfo && (
                 <p className="hint">
                   设备 ID: {syncInfo.deviceId} · 上次同步: {syncInfo.lastSyncAt ? new Date(syncInfo.lastSyncAt).toLocaleString('zh-CN') : '从未'}

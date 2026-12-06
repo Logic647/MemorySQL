@@ -1,0 +1,130 @@
+import fs from 'node:fs'
+import path from 'node:path'
+
+/**
+ * 重启后把「导入归档」暂存的库/设置/vault 换进数据目录。
+ *
+ * 从 main/index.ts 里抽出来(原来是个内联函数):这段逻辑涉及**覆盖用户数据**,
+ * 必须能被单测覆盖 —— 2026-12-06 实际踩到两个坑:
+ *  ① 归档里的 settings.json 把 `*Key` 打码成 `[REDACTED]`,整份替换后本机 key
+ *     变成字面量 `[REDACTED]`(LLM 调用直接失效),注释却写着「导入会保留原有 key」;
+ *  ② vault 目录是 `rm -rf` 后再换入,**本机生成的 devlog/dispatch 文件没有任何备份**。
+ *
+ * 现在的语义:
+ *  - 库:整体替换(旧库改名 `memory.db.pre-import-<ts>` 留档);
+ *  - vault:整体替换,但旧目录改名 `vault.pre-import-<ts>` 留档;
+ *  - settings:以归档为准,但**归档里打码的值(`[REDACTED]` / 空串)保留本机现有值**,
+ *    旧设置同样改名留档。
+ */
+
+/** 导出端给密钥打的码(sync-archive/index.ts 的 scrub) */
+export const REDACTED = '[REDACTED]'
+
+/**
+ * 设置合并:递归遍历归档设置;值是打码标记(或空串)而本机同一路径有非空值时,保留本机值。
+ * 其余键一律以归档为准(它就是"迁移到新机器"要带过去的东西)。
+ */
+export function mergeSettingsKeepSecrets(
+  local: Record<string, unknown> | null,
+  incoming: Record<string, unknown>
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(incoming)) {
+    const mine = local?.[k]
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = mergeSettingsKeepSecrets(
+        mine && typeof mine === 'object' && !Array.isArray(mine) ? (mine as Record<string, unknown>) : null,
+        v as Record<string, unknown>
+      )
+      continue
+    }
+    const masked = typeof v === 'string' && (v === REDACTED || v.trim() === '')
+    if (masked && typeof mine === 'string' && mine.trim() !== '') {
+      out[k] = mine
+      continue
+    }
+    out[k] = v
+  }
+  return out
+}
+
+function readJson(file: string): Record<string, unknown> | null {
+  try {
+    const raw = fs.readFileSync(file, 'utf-8')
+    return JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw) as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+export interface PendingImportResult {
+  /** 这次启动是否真的执行了替换 */
+  applied: boolean
+  /** 旧库/旧 vault/旧设置的留档路径 */
+  dbBackup?: string
+  vaultBackup?: string
+  settingsBackup?: string
+  error?: string
+}
+
+/**
+ * 幂等:没有 `.import-pending.json` 时什么都不做;执行完删标记与 staging。
+ * 全过程不抛异常(导入失败不该让应用起不来),错误通过返回值带出并写日志。
+ */
+export function applyPendingImport(opts: {
+  dataDir: string
+  dbPath: string
+  vaultDir: string
+  now?: number
+}): PendingImportResult {
+  const { dataDir, dbPath, vaultDir } = opts
+  const stamp = `pre-import-${opts.now ?? Date.now()}`
+  const markerPath = path.join(dataDir, '.import-pending.json')
+  if (!fs.existsSync(markerPath)) return { applied: false }
+  try {
+    const { stagingDir } = JSON.parse(fs.readFileSync(markerPath, 'utf-8')) as { stagingDir: string }
+    const stagedDb = path.join(stagingDir, 'memory.db')
+    const result: PendingImportResult = { applied: false }
+    if (fs.existsSync(stagedDb)) {
+      // WAL/SHM 必须跟着旧库一起走,否则新库会读到旧库的尾部日志
+      for (const suffix of ['-wal', '-shm']) {
+        if (fs.existsSync(dbPath + suffix)) fs.rmSync(dbPath + suffix)
+      }
+      if (fs.existsSync(dbPath)) {
+        result.dbBackup = `${dbPath}.${stamp}`
+        fs.renameSync(dbPath, result.dbBackup)
+      }
+      fs.renameSync(stagedDb, dbPath)
+
+      const stagedVault = path.join(stagingDir, 'vault')
+      if (fs.existsSync(stagedVault)) {
+        if (fs.existsSync(vaultDir)) {
+          // 过去是 rm -rf:本机生成的 devlog/dispatch 直接没了。改成留档
+          result.vaultBackup = `${vaultDir}.${stamp}`
+          fs.renameSync(vaultDir, result.vaultBackup)
+        }
+        fs.renameSync(stagedVault, vaultDir)
+      }
+
+      const stagedSettings = path.join(stagingDir, 'settings.json')
+      if (fs.existsSync(stagedSettings)) {
+        const settingsPath = path.join(dataDir, 'settings.json')
+        const local = readJson(settingsPath)
+        const incoming = readJson(stagedSettings) ?? {}
+        if (local) {
+          result.settingsBackup = `${settingsPath}.${stamp}`
+          fs.renameSync(settingsPath, result.settingsBackup)
+        }
+        // 打码的密钥保留本机值:导出端为了不上传凭据会写 [REDACTED],整份替换会把它当真的 key
+        const merged = mergeSettingsKeepSecrets(local, incoming)
+        fs.writeFileSync(settingsPath, `${JSON.stringify(merged, null, 2)}\n`, 'utf-8')
+      }
+      result.applied = true
+    }
+    fs.rmSync(markerPath, { force: true })
+    fs.rmSync(stagingDir, { recursive: true, force: true })
+    return result
+  } catch (err) {
+    return { applied: false, error: String(err) }
+  }
+}

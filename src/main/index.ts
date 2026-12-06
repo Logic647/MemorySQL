@@ -4,6 +4,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { resolveAppEnv, defaultDataDir } from './core/env'
 import { withinRoot } from './core/safe-path'
+import { applyPendingImport } from './core/pending-import'
 import {
   DISPATCH,
   EXPORT_ARCHIVE_DEST,
@@ -141,44 +142,6 @@ const BUILTIN_PLUGINS = [
 
 // 命令行参数解析集中在 core/cli-args(路径类参数在那里做存在性校验)
 
-/**
- * A previous run staged an archive import: swap the staged db/vault into
- * place before anything opens them. Renames are same-volume and atomic-ish;
- * the current db is rotated aside, never deleted.
- */
-function processPendingImport(dataDir: string, dbPath: string, vaultDir: string): void {
-  const markerPath = path.join(dataDir, '.import-pending.json')
-  if (!fs.existsSync(markerPath)) return
-  try {
-    const { stagingDir } = JSON.parse(fs.readFileSync(markerPath, 'utf-8')) as { stagingDir: string }
-    const stagedDb = path.join(stagingDir, 'memory.db')
-    if (fs.existsSync(stagedDb)) {
-      for (const suffix of ['-wal', '-shm']) {
-        if (fs.existsSync(dbPath + suffix)) fs.rmSync(dbPath + suffix)
-      }
-      if (fs.existsSync(dbPath)) fs.renameSync(dbPath, `${dbPath}.pre-import-${Date.now()}`)
-      fs.renameSync(stagedDb, dbPath)
-      const stagedVault = path.join(stagingDir, 'vault')
-      if (fs.existsSync(stagedVault)) {
-        fs.rmSync(vaultDir, { recursive: true, force: true })
-        fs.renameSync(stagedVault, vaultDir)
-      }
-      // archives may carry settings.json (agent paths etc.) — rotate aside
-      const stagedSettings = path.join(stagingDir, 'settings.json')
-      const settingsPath = path.join(dataDir, 'settings.json')
-      if (fs.existsSync(stagedSettings)) {
-        if (fs.existsSync(settingsPath)) fs.renameSync(settingsPath, `${settingsPath}.pre-import-${Date.now()}`)
-        fs.renameSync(stagedSettings, settingsPath)
-      }
-    }
-    fs.rmSync(markerPath, { force: true })
-    fs.rmSync(stagingDir, { recursive: true, force: true })
-    console.info('[import] staged archive swapped in')
-  } catch (err) {
-    console.error('[import] pending import failed:', err)
-  }
-}
-
 // kept for graceful shutdown on window close
 let running: { host: PluginHost; db: Db } | null = null
 
@@ -190,7 +153,9 @@ async function bootstrap(opts: { deferStart?: boolean } = {}): Promise<{
   env: ReturnType<typeof resolveAppEnv>
 }> {
   const env = resolveAppEnv()
-  processPendingImport(env.dataDir, env.dbPath, env.vaultDir)
+  const imported = applyPendingImport({ dataDir: env.dataDir, dbPath: env.dbPath, vaultDir: env.vaultDir })
+  if (imported.applied) console.info(`[import] staged archive swapped in (db backup: ${imported.dbBackup ?? "none"})`)
+  if (imported.error) console.error('[import] pending import failed:', imported.error)
   const settings = new SettingsStore(env)
   activeSettings = settings
   // 主题必须在建窗口之前定好:窗口底色/标题栏用的是解析后的值,

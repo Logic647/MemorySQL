@@ -4,6 +4,43 @@
 
 ---
 
+## 2026-12-06 · 导入备份「覆盖 or 合并」查清并修两处坑;「立即同步」灰按钮的成因查清 + 文案修正
+
+**结论**:导入 `.msqlv` 是**整库覆盖**,不是增量合并(换机/救灾用);要合并用「同步文件夹」。
+查这块时发现两个会伤用户数据/凭据的真问题,已修;「立即同步」灰按钮不是 bug,是**明文确认没勾**,
+但界面把确认放在按钮下面而且不解释,已改。
+
+### 导入 = 整库替换(原语义,已确认)
+
+`sync-archive:import` 解包校验后只写 `.import-pending.json` 并重启;`applyPendingImport` 在启动时做替换:
+删 `-wal/-shm` → 本机库改名 `memory.db.pre-import-<ts>` → 归档库移入;vault 与 settings 同样替换。
+所以本机独有的会话/记忆/总结在库里**消失**(只留在旧库留档里);导入后启动扫描会把**仍存在磁盘上**的
+agent 会话重新捕获(新编号),看起来像"合并回来了",但编号变了、手工改过的标题与 MemorySQL 独有记忆不会回来。
+
+### 修掉的两个坑(从 `main/index.ts` 抽成 `main/core/pending-import.ts`,11 条单测)
+
+1. **归档里被打码的 key 会覆盖成真值**:导出端把 `*Key` 写成 `[REDACTED]`(`sync-archive` 的 scrub),
+   导入整份替换 settings 后,LLM key 变成字面量 `[REDACTED]`,调用必失败 —— 而原注释写着"导入会保留原有 key",
+   `summarizer-llm` 只把 `•` 开头当掩码,不认 `[REDACTED]`。现在 `mergeSettingsKeepSecrets` 递归合并:
+   归档值为 `[REDACTED]`/空串而本机有非空值时**保留本机值**,其余键以归档为准;旧设置仍改名留档。
+2. **vault 目录原本 `rm -rf`**:本机生成的 `devlog/`、`dispatch/` 在导入时**直接丢失且无备份**。
+   现在旧目录先改名 `vault.pre-import-<ts>` 再换入。
+
+### 「立即同步」为什么是灰的(成因 + 文案)
+
+按钮的 `disabled` 只看 `sync-folder:plaintextAck`(铁律 2:云同步明文写网盘必须先确认一次),
+与"有没有保存文件夹"无关。原界面把确认复选框放在按钮**下面**,也没解释 —— 用户保存文件夹后看到灰按钮,
+自然以为功能坏了。实测(隔离实例 + CDP):`ack=false` → 灰、`ack=true` → 可点;
+本机 settings 里 `plaintextAck=true`(用户后来勾上了)。改动:
+- 确认复选框移到按钮上方;按钮 `disabled` 同时要求**文件夹非空**(原来空文件夹也能点,点了才报错);
+- 灰态旁直接写原因(`需先勾选上方的明文确认` / `先填写同步文件夹`),并给 `title`;
+- 保存文件夹后把返回值回填 `syncInfo.folder`(原来状态里还是旧值),提示语按 ack 分支给出下一步;
+- `sync-folder:status` 读取失败单独兜住(`syncError`):不再把通道故障误报成"没确认明文",也不让它连带跳过
+  后面的 hostPlugins/mcpStatus 加载。
+
+验证:vitest **813/820(7 skip)**、typecheck 0、build 通过;隔离实例 CDP 实测两种状态与提示。
+**未发版** —— 随下一个补丁版(0.7.12)一起发。
+
 ## 2026-12-05 · v0.7.11 已发版:OpenCode ≥2.4 适配(含历史会话回填)+ NAS 探针修复 + 「agent 连不上」可见化
 
 **已发布**:https://github.com/Logic647/MemorySQL/releases/tag/v0.7.11 ,**20 资产**,`latest.yml / latest-linux.yml / latest-mac.yml` 公网均 200
