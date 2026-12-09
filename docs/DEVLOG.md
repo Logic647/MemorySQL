@@ -4,6 +4,23 @@
 
 ---
 
+## 2026-12-09 · NAS 探针会话连不上的四层根因,逐层修掉(含一个把临时端口打满的自连风暴)
+
+**现象:** 探针报告里 NAS 侧会话一直失败,clien 报 `Cannot connect to API: Unable to connect`;探针兜底文案猜「可能登录过期」。**不是登录问题**,是四层叠加:
+
+1. **magpie gateway 根本没在跑**(`127.0.0.1:3425` 无监听)。NAS 上 11 家 CLI 的模型都指向它。手工按 `web --gateway --no-open --addr 127.0.0.1:3425` 拉起后暴露第二层——
+2. **自己连自己,把临时端口打满**:页面与 gateway 抢同一端口时,magpie 的插件宿主对自己狂连,`ss` 显示 **28,232 个 TIME_WAIT 全指向 127.0.0.1:3425**,而本机 `ip_local_port_range` 是 32768–60999(恰 28,232 个)→ 新出站连接一律 `cannot assign requested address`。**修法:页面用 3426、gateway 保持 3425**,自连降到 1 条常驻;并临时 `sysctl net.ipv4.tcp_tw_reuse=1` 让新连接可复用(根因已修,未做持久化)。
+3. **模型名单变了**:订阅里已无 `zcode/GLM-5.3-Flash-Trial`(现存 GLM-5.4/5.3-Flash/5.2/5-Turbo),而 11 家全指着这个死 id。
+4. **ZCode 余额不足**:换成 `zcode/GLM-5.3-Flash` 后报 `Insufficient Start Plan balance. Switch models or subscribe to a Coding Plan` —— 整个 ZCode provider 都不可用。
+
+**处置:** 把 NAS 看守的 11 家统一切到 **`kilo/kilo-auto/free`**(magpie 自带 Kilo Gateway,免 key 免费)。逐家 `magpie <agent> kilo/kilo-auto/free` 已生效;实测 `cline` 跑出完整会话(thinking + submit_and_exit + submission recorded)、`qoder -p` 返回 `ok`。**gemini 例外**:它走 Gemini 自己的 API(`auth magpie` 只接管 MCP/模型前缀,模型调用仍要 `GEMINI_API_KEY`),会话仍失败——这是它自身的认证,与网关无关。
+
+**常驻化:** 新增 `scripts/magpie-gateway.service`(`User=logic`、`web --gateway --no-open --addr 127.0.0.1:3426`、`Restart=always`),二进制经 `~/.local/bin/magpie` 软链(原路径含中文「下载」);`systemctl enable --now` 后 3425/3426 均在监听、自连 1 条。**否则 NAS 一重启会话又全失败**,而探针只会继续提示「登录过期」——**报告里的「会话失败=多半登录过期」不要照单全收,先看 stderr 原文**。
+
+**口径:** NAS 上这些 agent 只用于黑盒探针跑最小会话,模型走 Kilo 免费额度不占用户订阅;若用户续了 ZCode/想用自家模型,`magpie <agent> <model>` 随时切回。
+
+---
+
 ## 2026-12-09 · 看板「白盒与黑盒基于不同适配契约」的根因:服务器仓库被未提交改动永久卡住 pull
 
 **现象:** 看板报 `ledgerAgreement = mismatch`(`server=1ab2adc6`、`probe=c3c674c5`),即白盒与黑盒不是用同一版台账评判,「漂移」结论不可比。
