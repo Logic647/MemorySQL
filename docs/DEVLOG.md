@@ -4,6 +4,46 @@
 
 ---
 
+## 2026-12-09 · OpenCode Desktop 1.19.6 → 2.4.6 真机升级验收:迁移正常,拆分写入路径实测通过
+
+**背景**:v0.7.11 带了 OpenCode ≥2.4 适配,但本机一直停在 1.19.6(黑盒数据也停在 11-23)。今天 winget 升到 **2.4.6** 并做真机验收。
+
+### 迁移结果(启动 2.4.6 后)
+
+本机 `~/.local/share/opencode/opencode.db`(591MB)迁移到 **36 张表**:`session_part` 已建、`session_v2` 22 行、
+旧 `session` 表 **22 行原地保留**(升级前历史),`session_message` 2845 行、`session_part` **0 行** ——
+**老会话不会被拆成 part**,只有升级后新写的会话才走拆分路径。迁移末条 `20261206082423_codemode_repl_metadata`,与上游目录一致。
+
+### 真跑一轮:新会话确实写 `session_part`,解析器读得全
+
+不能只靠「老库能读」下结论(老数据两条布局都能读到),必须让 2.4.6 **真写一条新会话**。
+API key 已过期(`opencode` / `opencode-go` 都报 "This API key has expired"),于是用本地 mock 模型:
+桌面版自带 `resources/opencode-cli.exe`(v2.4.6)+ 12-05 那个 OpenAI 兼容 mock(`out/tmp/mock-llm/server.mjs`)。
+
+```bash
+OPENCODE_DB=<隔离库副本> \
+OPENCODE_CONFIG_CONTENT='{"provider":{"mockllm":{...baseURL:http://127.0.0.1:18999/v1...}},"model":"mockllm/mock-model"}' \
+  opencode-cli.exe run --standalone -m mockllm/mock-model "请调用工具并回复 ok"
+```
+
+一轮 `echo memorysql-probe` 工具调用 + 文本回复后:新会话 `session_part` **2 行**、`session_message` +4;
+我们的解析器对这份库读出 **23 个会话、23 个含助手消息**,新会话角色序列 `user → tool → assistant`。
+**结论:2.4 的拆分写入 + 我们的读法都对上了**。
+
+### 三个可复用的操作知识
+
+- **别复制运行中库的 `-wal`**:直接 `cp` 出来的 db+wal 组合打不开(better-sqlite3 `SQLITE_CANTOPEN`、bun 侧 `unable to open database file`);
+  只复制主库(或 `VACUUM INTO`)即可,旧数据都在主文件里。
+- **桌面版 CLI 默认连后台服务**:隔离/脚本场景要 `--standalone`;模型走 `OPENCODE_CONFIG_CONTENT` 内联、
+  库走 `OPENCODE_DB`,不用改任何全局配置。`--log-level` 只认小写(`debug`/`trace`,大写会直接报参数错误)。
+- 失败重试会在真实库里留下**空会话**(标题是测试名),用 `opencode-cli session delete <id>` 删掉即可(本次已清)。
+
+### 收尾
+
+- 两条失败产生的空会话已删除,真实库回到 22 个会话;临时库副本(约 1.4GB)已清。
+- 本机 OpenCode 已是 2.4.6:下一次本机黑盒探针会用新库,**opencode 的黑盒数据将从 11-23 转 fresh**;
+  `hermes` / `dsh` 仍停留在旧版(本机未升级),黑盒缺口按巡检条记录的方式处理。
+
 ## 2026-12-09 · 看板巡检:10 个风险逐个验证 —— **不需要适配**;修正 cline 的白盒源(扩展 ≠ CLI)
 
 **结论先行:本轮无适配可做,不发版。** 看板给出 4 high + 6 medium,逐个查完:8 个证伪/无影响,2 个是黑盒数据陈旧(不是格式变化)。
