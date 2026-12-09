@@ -4,6 +4,36 @@
 
 ---
 
+## 2026-12-09 · 看板巡检:10 个风险逐个验证 —— **不需要适配**;修正 cline 的白盒源(扩展 ≠ CLI)
+
+**结论先行:本轮无适配可做,不发版。** 看板给出 4 high + 6 medium,逐个查完:8 个证伪/无影响,2 个是黑盒数据陈旧(不是格式变化)。
+本机 `npm run upstream:check`:**🟢 7 正常 · 🔴 0 漂移 · 🟣 0 检查器故障**;看板 `ledgerAgreement = match`(server/probe 都是 c3c674c5),dev/NAS 两个探针源都在 5~6 小时内。
+
+### 逐家验证(高/中风险)
+
+| agent | 风险来源 | 结论 | 依据 |
+|---|---|---|---|
+| qwencode v0.29.7 | high,10 风险词 | **证伪** | NAS 黑盒 12-09 已用 0.29.7 解析出会话(ok);changelog 全是扫描性能/会话标题/扩展槽 |
+| dsh v0.2.3-alpha.4 | high,「迁移」 | **无适配** | 会话格式仍 **v4**(仓库 `packages/session/` 只有 v0→v1…v3→v4;该 tag 无 `docs/persistence-changes/releases/dsh-v0.2.3*` 文档);变更拆的是 `dsh-session` 插件接口、会话日志上报格式 |
+| pi v1.8.0 | high,breaking | **证伪(12-05 已证过)** | NAS 黑盒 1.8.0 解析成功;breaking 是 `getShellConfig` 的 Windows bash 环境变量与扩展 API;会话目录默认值未变 |
+| omp v19.4.9 | high,breaking | **无适配(黑盒待补)** | breaking 只有「移除 `encourageEdits` 设置」(agent 行为);NAS 黑盒停在 19.1.0(12-05)→ 下一轮安装器 7 天强制重装后自动覆盖 |
+| opencode v2.4.6 | medium,schema/format | **无适配** | **比迁移目录**(v2.4.6 共 74 条,末条 `20261206082423`):`20261203211648_session_parent_time_updated` **只删/建索引**,`20261206024613/082423` 是新增 `codemode_repl*` 表(ALTER 只动那张新表)—— `session_v2/session_message/session_part` 无列变更 |
+| claudecode v2.1.340 | medium,breaking | **无适配** | breaking 是 Windows bash 反斜杠与自托管 runner 的 `managed-settings.json`;本机 2.1.334 transcript 12-08 解析成功 |
+| hermes v1.0.0 | medium,10 风险词 | **无适配** | v1.0.0 的 `persistence/sqlite/_schema_ddl.py` 仍建 `sessions` / `messages` 且我们依赖的列(id/session_id/role/content/tool_calls/tool_name/timestamp)都在,新增列是增量;「storage interface」是内部抽象,backend 仍是 SQLite |
+| cline v4.1.28 | medium,deprecat | **白盒源错误 → 已修** | 我们适配的是 **Cline CLI**(`~/.cline/data/sessions`,npm 包 `cline`,latest **3.0.76** = NAS 黑盒解析成功的版本);`cline/cline` 的 GitHub releases 是 **VS Code 扩展**(4.x)。台账 `upstream` 从 github 改为 npm(`ledger.json` 已重导出) |
+| omo v5.1.101 | medium | **证伪** | NAS 黑盒 12-09 用 5.1.101 解析成功;changelog 是登录锁/CI |
+| mimocode v0.1.18 | medium | **无适配** | 本机库 11-28 解析正常;changelog 是技能动态发现/媒体工具拆分 |
+
+### 黑盒陈旧清单(不是格式变化,是版本没跟上)
+
+`opencode` 11-23(本机仍 1.19.6,还没升 2.4.x)、`dsh` 11-23、`hermes` 11-23(本机 0.9.1)、`codex` 11-23(无风险信号)、`omp` 12-05(19.1.0 vs 上游 19.4.9)、`claudecode` 12-08 11:56(早于上游 22:05 发布,风险点与本机无关)。
+**补法**:①本机把 OpenCode Desktop 升到 2.4.x 后跑 `MEMORYSQL_OPENCODE_DB=…` 选测(唯一有实际验证缺口的高影响项);②NAS 下一轮自动升 omp/cline 等;③hermes/dsh 等本机升级后再看。
+
+### 两条可复用的判据
+
+- **opencode 系永远比迁移目录**,别读 release notes(本次再次兑现:notes 里只有 "schema/format" 泛词,迁移才是真相)。
+- **看板的白盒源必须对准我们适配的那个产品**:同一家厂商的 IDE 扩展与 CLI 版本号不同(如 cline 4.x vs 3.x),源错了会把无关改动算成风险。
+
 ## 2026-12-09 · NAS 探针会话连不上的四层根因,逐层修掉(含一个把临时端口打满的自连风暴)
 
 **现象:** 探针报告里 NAS 侧会话一直失败,clien 报 `Cannot connect to API: Unable to connect`;探针兜底文案猜「可能登录过期」。**不是登录问题**,是四层叠加:

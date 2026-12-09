@@ -1098,8 +1098,10 @@
       "name": "Cline CLI",
       "agentType": "cline",
       "upstream": {
-        "kind": "github",
-        "repo": "cline/cline"
+        "kind": "npm",
+        "repo": "cline/cline",
+        "npmPackage": "cline",
+        "note": "我们适配的是 Cline CLI(~/.cline/data/sessions,npm 包 cline);cline/cline 的 GitHub releases 是 VS Code 扩展的版本(4.x),两者不同号。2026-12-09 看板把扩展 v4.1.28 当成 CLI 上游变化(误报),改看 npm(3.0.76,NAS 黑盒已解析成功)"
       },
       "monitor": "tracked",
       "localRoots": [
