@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-09 · 看板「白盒与黑盒基于不同适配契约」的根因:服务器仓库被未提交改动永久卡住 pull
+
+**现象:** 看板报 `ledgerAgreement = mismatch`(`server=1ab2adc6`、`probe=c3c674c5`),即白盒与黑盒不是用同一版台账评判,「漂移」结论不可比。
+
+**根因(不是网络):** 服务器 `/root/MemorySQL` 里 `tools/website/server.mjs`、`website/index.html`、`website/releases.json` 有**未提交的本地改动**(12-02 官网部署时直接改的文件),于是每次 `git pull --ff-only` 都在「Please commit your changes or stash them before you merge」处 abort —— **服务器从 `bf43672`(11-09)起就没再成功更新过**,台账停在 12-05 之前那版。12-05 发 v0.7.11 时改过台账(opencode ≥2.4 的 `optionalColumns` 等),本地探针用新台账、服务器用旧台账,指纹从此分叉。
+
+**处置(全部实测通过):**
+1. 服务器三个文件逐个比对:`server.mjs` / `index.html` 的 worktree blob **与 `origin/main` 完全一致**(改动其实早已进库)→ 直接丢弃;`releases.json` 是生成文件,main 版含 0.7.11(更新)→ 取 main 版。`git checkout -- <三文件>` → `git -c http.version=HTTP/1.1 pull --ff-only` 成功到 `4681927`,台账变为 `c3c674c5`;
+2. `pm2 restart msql-upstream-watch`(**刻意不带 `--update-env`** —— 没改环境,带它反而会用当前 shell 的空 env 覆盖掉 token 快照),重启后自动跑一轮 → `ledgerAgreement.state = match`;
+3. NAS 源还停在旧哈希(12-05 后没上报):ARP `Unreachable` + 全零 MAC = 被挂起 → **发 WoL**(MAC `9c:5c:8e:d1:e4:8d` → `192.168.31.255:9`,绑源 `192.168.31.36`),约数分钟起;`git pull` 第 4 次重试通过到 `4681927`,跑一轮探针上报 24 条,`nas.ledgerHash = c3c674c5`。
+
+**最终状态:** `ledgerAgreement {state: match, server: c3c674c5, probe: c3c674c5}`;dev/nas 双源各 24 条、**0 漂移**、心跳 dev ok / nas ok;白盒 24 家。
+
+**教训(比这次修复更重要):**
+- **服务器上的仓库必须保持「可 ff-only 拉取」的干净状态**。官网这类「就地改文件即上线」的部署方式会**永久堵死 pull**,而且症状是**看板继续用旧台账照常工作**——不会报错,只会让白盒与黑盒的契约悄悄分叉。部署官网要么提交回仓库,要么把可变的产物(`releases.json`、下载缓存)放到仓库外。
+- **`mismatch` 的正确读法**:先比三方指纹(服务器 `summary.brief.ledger.server`、各探针 `probeSources.*.ledgerHash`、本机 `ledgerFingerprint`),**谁旧就更新谁**,而不是只重跑探针。修完必须确认 `state === 'match'`,只看「告警消失」不够。
+
+---
+
 ## 2026-12-06 · 导入备份「覆盖 or 合并」查清并修两处坑;「立即同步」灰按钮的成因查清 + 文案修正
 
 **结论**:导入 `.msqlv` 是**整库覆盖**,不是增量合并(换机/救灾用);要合并用「同步文件夹」。
