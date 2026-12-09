@@ -74,6 +74,15 @@ OPENCODE_CONFIG_CONTENT='{"provider":{"mockllm":{...baseURL:http://127.0.0.1:189
 - **opencode 系永远比迁移目录**,别读 release notes(本次再次兑现:notes 里只有 "schema/format" 泛词,迁移才是真相)。
 - **看板的白盒源必须对准我们适配的那个产品**:同一家厂商的 IDE 扩展与 CLI 版本号不同(如 cline 4.x vs 3.x),源错了会把无关改动算成风险。
 
+### 同日收尾(发版与云端)
+
+- **winget**:`winget show Logic647.MemorySQL` 已返回 **0.7.11**(Publish Pipeline 跑完,不用再等次日)。
+- **云端看板**:服务器 `/root/MemorySQL` 是干净的(12-09 修好后没再被就地改动),`git -c http.version=HTTP/1.1 pull --ff-only` 首次 GnuTLS 报错、重试一次即到 `65c9c98`;
+  `pm2 restart msql-upstream-watch`(**不带 `--update-env`**)后触发刷新 —— **cline 从 v4.1.28/medium 变成 3.0.76/none**(npm 源生效),台账指纹 `c3c674c5 → 4099a8bb`;
+  本机探针重跑上报(`PROBE_ENDPOINT/PROBE_TOKEN` 从 `scripts/upstream-probe.env` 读,直接 `node scripts/upstream-probe.mjs` 不会自动加载)后 **`state=match`**(server=probe=4099a8bb)。NAS 克隆仍是旧台账(c3c674c5),下一轮 10:37 自动 `git pull` 后对齐。
+- **刷新后新出现的上游版本,顺手核对**:opencode **v2.5.0** 的迁移目录与 2.4.6 **逐条一致**(74 条,末条 `20261206082423`)→ 无需适配;codex v0.175.0 的 high 来自 CLI 参数(`-c/--config` 弃用、`cloud/apply` 子命令移除),与 rollout jsonl 存储无关;hermes canary 命中的是文档表格/改名字样 → 白盒误报。
+
+
 ## 2026-12-09 · NAS 探针会话连不上的四层根因,逐层修掉(含一个把临时端口打满的自连风暴)
 
 **现象:** 探针报告里 NAS 侧会话一直失败,clien 报 `Cannot connect to API: Unable to connect`;探针兜底文案猜「可能登录过期」。**不是登录问题**,是四层叠加:
