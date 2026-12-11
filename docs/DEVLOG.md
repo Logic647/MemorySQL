@@ -4,6 +4,26 @@
 
 ---
 
+## 2026-12-11 · 页脚补公安联网备案(滇公网安备53010202002510号)
+
+用户给了公安备案号与警徽图标(36×40,1.4KB)。页脚在原 ICP 备案旁并排加一条:
+
+```html
+<a class="beian" href="https://beian.mps.gov.cn/#/query/webSearch?code=53010202002510"
+   target="_blank" rel="noreferrer">
+  <img src="assets/beian-gongan.png" alt="" width="20" height="22" />
+  <span>滇公网安备53010202002510号</span>
+</a>
+```
+
+两地备案号共用 `.beian` 样式(`--fg-3` + `tabular-nums`,不抢视觉)。图标只指定 `width=20`,**高度靠全局 `img{height:auto}` 保比例** —— 这正是 11-09 那个「写了 width/height 却被压扁」坑的正确用法。
+
+**一条必须遵守的运维纪律(本次差点又踩)**:为让页面立刻生效,我直接 scp 覆盖了服务器上的 `website/index.html` + 新图标 —— 这会让服务器 git 工作区变脏,**下次 `git pull --ff-only` 必然 abort**(2026-12-09 就是这么让服务器停在 11-09 的)。补救流程:本机提交推送 → `git bundle create x.bundle <服务器HEAD>..main` → 服务器 `git checkout -- website/index.html && rm -f website/assets/beian-gongan.png`(清掉就地改动与未跟踪文件)→ `fetch bundle main:refs/remotes/bundle/main` → `merge --ff-only` → 确认 `git status` 干净。**结论:以后改官网一律「本机改 → 提交推送 → 服务器 pull/bundle」,不要在服务器上就地改文件**,哪怕只为抢几分钟生效时间。
+
+验证:线上两个备案号都在,图标 200(image/png 1403B),`/health` 200,`/dl` HEAD 200;服务器 HEAD = `2dc0d75`,`git status` 干净。
+
+---
+
 ## 2026-12-09 · OpenCode Desktop 1.19.6 → 2.4.6 真机升级验收:迁移正常,拆分写入路径实测通过
 
 **背景**:v0.7.11 带了 OpenCode ≥2.4 适配,但本机一直停在 1.19.6(黑盒数据也停在 11-23)。今天 winget 升到 **2.4.6** 并做真机验收。
