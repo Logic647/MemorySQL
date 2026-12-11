@@ -58,7 +58,7 @@ npm run dist         # 打包 Windows 安装包 + 免安装目录(需 ELECTRON_B
 4. **不导入密钥文件**:各 agent 的 `.env`/`config.yaml`/`credentials*` 一律跳过
 5. **原始文件只读**:所有适配器只读 agent 的数据,永不修改外部文件
 6. **同步字段**:业务表必须带 `updated_at / device_id / deleted`(tombstone),为增量同步预留
-7. 文档同步:每完成一个里程碑,追加 `docs/DEVLOG.md` 并更新本文件"当前状态"
+7. 文档同步:每完成一个里程碑,追加 `docs/DEVLOG.md` 并更新本文件"当前状态";**发版说明(`docs/releases/*-notes.md`)只写用户可感知的本应用变化** —— NAS 探针、看板、CI/部署、测试与内部脚本等维护侧内容只进 DEVLOG,不进更新日志(规范见 `docs/RELEASE.md`)
 
 ## 当前状态(接手 agent 从这里开始)
 
