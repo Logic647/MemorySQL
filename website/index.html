@@ -248,7 +248,9 @@ footer .wrap{display:flex;gap:18px;flex-wrap:wrap;align-items:center;font-size:1
 footer a{color:var(--fg-2);display:inline-flex;align-items:center;gap:5px}
 footer svg{width:15px;height:15px}
 footer .spacer{flex:1}
-footer #icp{color:var(--fg-3);font-variant-numeric:tabular-nums}
+footer .beian{color:var(--fg-3);font-variant-numeric:tabular-nums}
+footer .beian:hover{color:var(--fg-2)}
+footer .beian img{width:20px;height:auto;flex:none}
 </style>
 </head>
 <body>
@@ -356,7 +358,6 @@ footer #icp{color:var(--fg-3);font-variant-numeric:tabular-nums}
   <section id="showcase">
     <div class="wrap">
       <h2 class="reveal">会话库,一眼分清「还在聊」和「已结束」</h2>
-      <p class="sub reveal" style="--d:.06s">以下截图为应用内虚构的演示数据,不含任何真实记录,可直接公开。</p>
       <div class="shot-stack">
         <div class="reveal">
           <img class="shot" src="assets/02-sessions.png?v=light1" width="1360" height="860" loading="lazy" alt="会话库:多家 agent 的会话按项目分组" />
@@ -406,7 +407,7 @@ footer #icp{color:var(--fg-3);font-variant-numeric:tabular-nums}
         </div>
         <div class="cell cell-s reveal" style="--d:.08s">
           <h3>记忆治理</h3>
-          <p>画像、偏好、事实、决策分类管理;收工汇报先落候选,人工确认后才进正式记忆,带冲突检测与续接链。</p>
+          <p>画像、偏好、事实、决策分类管理;收工汇报先落候选,带冲突检测与续接链。</p>
         </div>
         <div class="cell cell-s reveal">
           <h3>托盘常驻 + 全局秒搜</h3>
@@ -414,7 +415,7 @@ footer #icp{color:var(--fg-3);font-variant-numeric:tabular-nums}
         </div>
         <div class="cell cell-s reveal" style="--d:.08s">
           <h3>自动项目日志</h3>
-          <p>按项目在 <code>vault/devlog/</code> 生成开发日志:时间线、决策、待办。纯 Markdown,随时进 Obsidian。</p>
+          <p>按项目在 <code>vault/devlog/</code> 生成开发日志:时间线、决策、待办。</p>
         </div>
       </div>
     </div>
@@ -469,7 +470,7 @@ footer #icp{color:var(--fg-3);font-variant-numeric:tabular-nums}
           <div class="dl-ver reveal" id="dl-ver" style="--d:.06s">正在读取最新版本…</div>
         </div>
       </div>
-      <p class="sub reveal" style="--d:.1s;margin-bottom:4px">所有下载均经由本站服务器镜像;文件与 <a href="https://github.com/Logic647/MemorySQL/releases" target="_blank" rel="noopener">GitHub Releases</a> 官方发布一致。</p>
+      <p class="sub reveal" style="--d:.1s;margin-bottom:4px"> <a href="https://github.com/Logic647/MemorySQL/releases" target="_blank" rel="noopener">GitHub Releases</a> </p>
       <div class="plat-grid">
         <div class="card plat cell reveal" id="dl-win">
           <h4>Windows</h4>
@@ -531,8 +532,13 @@ footer #icp{color:var(--fg-3);font-variant-numeric:tabular-nums}
     <a href="https://github.com/Logic647/MemorySQL" target="_blank" rel="noopener"><svg><use href="#i-github"/></svg>GitHub</a>
     <a href="https://github.com/Logic647/MemorySQL/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
     <span class="spacer"></span>
-    <!-- 工信部要求页脚展示备案号并链接到 beian.miit.gov.cn -->
-    <a id="icp" href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">滇ICP备2026013676号-3</a>
+    <!-- 工信部备案:页脚展示备案号并链接到 beian.miit.gov.cn -->
+    <a id="icp" class="beian" href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">滇ICP备2026013676号-3</a>
+    <!-- 公安联网备案:图标 + 备案号,链接到 beian.mps.gov.cn 查询页 -->
+    <a class="beian" href="https://beian.mps.gov.cn/#/query/webSearch?code=53010202002510" target="_blank" rel="noreferrer">
+      <img src="assets/beian-gongan.png" alt="" width="20" height="22" />
+      <span>滇公网安备53010202002510号</span>
+    </a>
   </div>
 </footer>
 
