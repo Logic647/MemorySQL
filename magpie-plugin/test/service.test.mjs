@@ -25,6 +25,11 @@ test('页面服务：状态/项目/静态页/token/CORS/来源校验', async (t)
   // 页面 HTML 注入 token（sandbox iframe 的 Origin 是 null，API 必须带它）
   const page = await fetch(`${base}/`)
   assert.equal(page.status, 200)
+  // magpie 的插件页是 sandbox iframe，带路页会导航到本服务；frame-ancestors 'none'
+  // 会让整个页面被浏览器拒绝（实机症状：插件页打不开）。
+  const csp = page.headers.get('content-security-policy') ?? ''
+  assert.ok(!/frame-ancestors/i.test(csp), 'CSP 不能禁止被 magpie 的 iframe 嵌入')
+  assert.match(csp, /connect-src 'self' http:\/\/127\.0\.0\.1:/)
   const html = await page.text()
   assert.match(html, /MemorySQL/)
   const token = html.match(/name="memorysql-token" content="([^"]+)"/)?.[1]

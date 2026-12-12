@@ -4,6 +4,20 @@
 
 ---
 
+## 2026-12-12 · magpie 插件 0.8.1：实机插件页打不开 —— CSP `frame-ancestors 'none'`
+
+- **现象**：装进 magpie 后插件页打不开（服务本身正常，`/api/status` 200）。
+- **根因**：服务页 CSP 带了 `frame-ancestors 'none'`，而 magpie 的插件页是
+  sandbox iframe，带路页 `location.replace` 到本服务后浏览器直接拒绝框架。
+  复现（无头 Edge 加载一个 iframe）：
+  `Framing 'http://127.0.0.1:3517/' violates ... "frame-ancestors 'none'". The request has been blocked.`
+- **修复**：去掉 `frame-ancestors` 指令；token（每次启动随机）、Host/Origin 校验、
+  `connect-src 'self'` 都不变。新增回归测试：服务页 CSP 不含 `frame-ancestors`。
+- **版本**：0.8.0 已合并进社区仓库，这次按规则升到 **0.8.1** 走新 PR。
+- 验证：Node / Bun 62 pass + 1 skip；修复后 iframe 不再出现 CSP 拦截日志。
+
+---
+
 ## 2026-12-12 · magpie 插件 0.8.0：CI 修复（Bun 1.4.2 / 端口 3517）
 
 - **Bun 1.4.2**：magpie 自带的 bun 打开读写库必须带 `{create:true}`，传 `{}` 会报

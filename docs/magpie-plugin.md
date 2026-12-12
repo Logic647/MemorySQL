@@ -407,6 +407,11 @@ schema 一改就漂移。app 模式走 MCP 契约；embedded 模式用自己的�
 - 未做：真实 agent 经网关的多天活动数据（本地只用模拟请求验证计数）；
   整理取消（在途一轮仍不可中断）。
 
+2026-12-12（实机修复，0.8.1）：
+
+- 插件页在 magpie 窗口里打不开：服务页 CSP 的 `frame-ancestors 'none'` 阻止了
+  sandbox iframe 加载。去掉该指令；token/Host/Origin/connect-src 不变。新增回归测试。
+
 2026-12-12（从应用导入，0.8.0）：
 
 - 新增「从 MemorySQL 应用导入」：桌面应用全量扫描各 agent，插件只看到经网关的对话，
