@@ -12,6 +12,7 @@ const state = {
   search: { scope: '' },
   distill: null,
   activity: { days: 7, data: null, open: null },
+  app: null,
   poll: 0
 }
 
@@ -1049,6 +1050,7 @@ async function loadTab() {
       setGenerateVisible(false)
       const qs = new URLSearchParams({ project, limit: '30' })
       if (state.agent) qs.set('agent', state.agent)
+      await loadAppSync()
       const data = await api(`api/sessions?${qs.toString()}`)
       renderSessions(data.sessions)
       return
@@ -1065,10 +1067,134 @@ async function loadTab() {
   }
 }
 
+// ----- 与应用同步 ----------------------------------------------------------
+
+async function loadAppSync() {
+  if (state.backend !== 'embedded') {
+    state.app = null
+    return
+  }
+  try {
+    state.app = await api('api/app/status')
+  } catch {
+    state.app = null
+  }
+}
+
+function appLine(app) {
+  if (!app) return '读取同步状态…'
+  if (!app.enabled) return '未开启'
+  if (!app.available) return '已开启 · 未找到应用数据库'
+  const bits = [`应用里 ${app.app?.sessions ?? 0} 场会话`, `已勾选 ${app.selected}/${app.total}`]
+  if (app.dbPath) bits.push(app.dbPath)
+  return bits.join(' · ')
+}
+
+function renderAppSyncBar() {
+  const app = state.app
+  const box = el('section', 'app-sync')
+  const head = el('div', 'app-sync-head')
+
+  const switchLabel = el('label', 'switch')
+  switchLabel.title = '打开后，可以把下面勾选的会话同步到本机 MemorySQL 应用'
+  const toggle = document.createElement('input')
+  toggle.type = 'checkbox'
+  toggle.id = 'appSyncOn'
+  toggle.checked = Boolean(app?.enabled)
+  toggle.addEventListener('change', () => void saveAppSync({ enabled: toggle.checked }))
+  switchLabel.append(toggle, el('span'))
+
+  const who = el('div', 'who')
+  who.append(el('strong', '', '同步到 MemorySQL 应用'))
+  const line = el('span', 'sub', appLine(app))
+  line.title = app?.error || '会话会合并进应用的 memory.db；不会改动应用里已有的其他会话'
+  who.append(line)
+  head.append(switchLabel, who)
+  box.append(head)
+
+  const actions = el('div', 'app-sync-actions')
+  const dir = el('input', 'field')
+  dir.type = 'text'
+  dir.id = 'appSyncDir'
+  dir.value = app?.dataDir || ''
+  dir.placeholder = '应用数据目录（默认自动检测）'
+  dir.title = '填 MemorySQL 应用的数据目录（含 memory.db）或 memory.db 的完整路径；留空自动检测'
+  const save = el('button', 'ghost', '保存路径')
+  save.type = 'button'
+  save.addEventListener('click', () => void saveAppSync({ dataDir: dir.value.trim() }))
+  const run = el('button', 'primary', '同步所选会话')
+  run.type = 'button'
+  run.disabled = !app?.enabled || !app?.available
+  run.addEventListener('click', () => void runAppSync(run))
+  actions.append(dir, save, run)
+  box.append(actions)
+
+  if (!app?.available) {
+    box.append(el('p', 'muted hint', app?.error || '没有找到 MemorySQL 应用数据库（应用还没打开过时不会建库）'))
+  }
+  return box
+}
+
+async function saveAppSync(body) {
+  try {
+    await api('api/app/config', { method: 'POST', body })
+    await loadAppSync()
+    await loadTab()
+    notice('')
+  } catch (err) {
+    notice(`应用同步设置失败：${err.message}`)
+  }
+}
+
+async function runAppSync(button) {
+  if (button) {
+    button.disabled = true
+    button.textContent = '同步中…'
+  }
+  try {
+    const data = await api('api/app/sync', { method: 'POST', body: {} })
+    const failed = data.failed || 0
+    const n = data.synced || 0
+    if (failed) {
+      const first = (data.results || []).find((r) => r.error)
+      notice(`已同步 ${n} 场，${failed} 场失败：${first?.error || '未知错误'}`)
+    } else {
+      notice(`已同步 ${n} 场会话到 MemorySQL 应用。`)
+    }
+    await loadAppSync()
+    await loadTab()
+  } catch (err) {
+    notice(`同步失败：${err.message}`)
+    if (button) {
+      button.disabled = false
+      button.textContent = '同步所选会话'
+    }
+  }
+}
+
+async function toggleAppSync(id, selected) {
+  try {
+    await api('api/app/select', { method: 'POST', body: { ids: [id], selected } })
+    if (selected && state.app?.enabled) {
+      const data = await api('api/app/sync', { method: 'POST', body: { ids: [id] } })
+      if (data.failed) {
+        const first = (data.results || []).find((r) => r.error)
+        notice(`会话 #${id} 同步失败：${first?.error || '未知错误'}`)
+      }
+    }
+    await loadAppSync()
+    await loadTab()
+  } catch (err) {
+    notice(`同步失败：${err.message}`)
+    await loadTab()
+  }
+}
+
 function renderSessions(sessions) {
   const body = $('#detailBody')
   const wrap = el('div', 'sessions')
   const list = Array.isArray(sessions) ? sessions : []
+  if (state.backend === 'embedded') wrap.append(renderAppSyncBar())
   for (const session of list) {
     const row = el('div', 'session-row')
     const btn = el('button', 'session')
@@ -1085,6 +1211,27 @@ function renderSessions(sessions) {
     btn.append(title, meta)
     btn.addEventListener('click', () => void openSession(session.id, session.title))
     row.append(btn)
+
+    if (state.backend === 'embedded') {
+      const pick = el('label', 'check app-pick')
+      const cb = document.createElement('input')
+      cb.type = 'checkbox'
+      cb.checked = session.appSync === true
+      cb.disabled = !state.app?.enabled
+      cb.title = '勾选后把这会话同步到 MemorySQL 应用（勾选即同步；取消勾选不会删除应用里已有的副本）'
+      const stateText = el(
+        'span',
+        'app-sync-state',
+        cb.checked
+          ? session.appSyncedAt
+            ? `已同步 ${ago(session.appSyncedAt)}`
+            : '待同步'
+          : ''
+      )
+      cb.addEventListener('change', () => void toggleAppSync(session.id, cb.checked))
+      pick.append(cb, stateText)
+      row.append(pick)
+    }
 
     const sure = state.sess.removing === session.id
     row.append(

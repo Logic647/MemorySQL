@@ -209,6 +209,22 @@ async function api(req, res, url, options, backendPromise) {
       if (!requireUi()) return
       return json(res, 200, ui.deleteSessions(body))
     }
+    if (url.pathname === '/api/app/status') {
+      if (!requireUi()) return
+      return json(res, 200, await ui.appSyncStatus())
+    }
+    if (url.pathname === '/api/app/config' && method === 'POST') {
+      if (!requireUi()) return
+      return json(res, 200, ui.setAppSync(body))
+    }
+    if (url.pathname === '/api/app/select' && method === 'POST') {
+      if (!requireUi()) return
+      return json(res, 200, ui.setSessionSync(body))
+    }
+    if (url.pathname === '/api/app/sync' && method === 'POST') {
+      if (!requireUi()) return
+      return json(res, 200, await ui.syncAppSessions(body))
+    }
     if (url.pathname === '/api/digest/generate' && method === 'POST') {
       if (!requireUi()) return
       return json(res, 200, await ui.generateDigest(body))

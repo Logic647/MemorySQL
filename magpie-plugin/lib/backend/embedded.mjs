@@ -11,6 +11,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { openDatabase } from './sqlite.mjs'
 import { localDay, migrate } from './schema.mjs'
+import {
+  appDbCandidates,
+  inspectAppDb,
+  resolveAppDbPath,
+  syncSessionsToApp
+} from './app-sync.mjs'
 import { agentTypeOf } from '../agent-map.mjs'
 import {
   chat as llmChat,
@@ -786,7 +792,7 @@ export async function createEmbeddedBackend(options = {}) {
     }
     const rows = all(
       `SELECT s.id, s.title, s.summary, s.started_at, s.last_message_at, s.agent_type, s.message_count,
-              p.name AS project
+              s.app_sync, s.app_synced_at, p.name AS project
          FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
         WHERE ${where.join(' AND ')}
         ORDER BY COALESCE(s.last_message_at, s.started_at, s.updated_at) DESC
@@ -806,7 +812,9 @@ export async function createEmbeddedBackend(options = {}) {
           project: s.project ?? null,
           startedAt: s.started_at ?? null,
           lastMessageAt: s.last_message_at ?? null,
-          messageCount: s.message_count ?? null
+          messageCount: s.message_count ?? null,
+          appSync: s.app_sync === 1,
+          appSyncedAt: s.app_synced_at ?? null
         })),
         null,
         2
@@ -1861,6 +1869,156 @@ export async function createEmbeddedBackend(options = {}) {
     return { ok: true, count: rows.length, ids: rows.map((r) => r.id) }
   }
 
+  // ----- 与 MemorySQL 应用同步 -------------------------------------------
+  // 插件自带库与应用库是两个 SQLite：这里只做「选中会话 → 应用库」的合并。
+  // 是否开启、应用数据目录存 meta（跟 distill.json 的 LLM 设置分开）；
+  // 每场会话是否要同步存在 sessions.app_sync 上，勾选状态不依赖页面内存。
+  function appSyncConfig() {
+    const read = (key, fallback = '') => {
+      const row = get('SELECT value FROM meta WHERE key = ?', key)
+      return row ? String(row.value) : fallback
+    }
+    return {
+      enabled: read('app_sync_enabled', '0') === '1',
+      dataDir: read('app_sync_data_dir', '')
+    }
+  }
+
+  function saveAppSyncConfig(config) {
+    run(
+      "INSERT OR REPLACE INTO meta(key, value) VALUES ('app_sync_enabled', ?)",
+      config.enabled ? '1' : '0'
+    )
+    run(
+      "INSERT OR REPLACE INTO meta(key, value) VALUES ('app_sync_data_dir', ?)",
+      config.dataDir || ''
+    )
+  }
+
+  function setAppSync(args = {}) {
+    const config = appSyncConfig()
+    if (typeof args.enabled === 'boolean') config.enabled = args.enabled
+    if (typeof args.dataDir === 'string') {
+      const raw = args.dataDir.trim()
+      if (raw && !path.isAbsolute(raw)) {
+        return { ok: false, error: '应用数据目录必须是绝对路径（目录或 memory.db）' }
+      }
+      config.dataDir = raw
+    }
+    saveAppSyncConfig(config)
+    return { ok: true, ...config }
+  }
+
+  async function appSyncStatus() {
+    const config = appSyncConfig()
+    const selected = Number(
+      (get('SELECT count(*) AS n FROM sessions WHERE deleted = 0 AND app_sync = 1') ?? { n: 0 }).n
+    )
+    const total = Number(
+      (get('SELECT count(*) AS n FROM sessions WHERE deleted = 0') ?? { n: 0 }).n
+    )
+    const resolved = resolveAppDbPath(config.dataDir)
+    const base = {
+      ok: true,
+      enabled: config.enabled,
+      dataDir: config.dataDir,
+      selected,
+      total,
+      defaultPaths: appDbCandidates()
+    }
+    if (resolved.error) return { ...base, available: false, error: resolved.error }
+    const info = await inspectAppDb(resolved.path)
+    return {
+      ...base,
+      available: info.ok,
+      dbPath: resolved.path,
+      app: info,
+      error: info.ok ? '' : info.error
+    }
+  }
+
+  function setSessionSync(args = {}) {
+    const input = Array.isArray(args.ids) ? args.ids : [args.id]
+    const ids = [...new Set(input.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 500)
+    if (ids.length === 0) return { ok: false, error: '缺少会话 id' }
+    const selected = args.selected !== false
+    const marks = ids.map(() => '?').join(',')
+    const rows = all(`SELECT id FROM sessions WHERE id IN (${marks}) AND deleted = 0`, ...ids)
+    if (rows.length === 0) return { ok: false, error: '会话不存在或已删除' }
+    run(`UPDATE sessions SET app_sync = ? WHERE id IN (${marks})`, selected ? 1 : 0, ...ids)
+    return { ok: true, selected, ids: rows.map((r) => r.id) }
+  }
+
+  async function syncAppSessions(args = {}) {
+    const config = appSyncConfig()
+    if (!config.enabled) return { ok: false, error: '先在页面上开启「同步到 MemorySQL 应用」' }
+    const resolved = resolveAppDbPath(config.dataDir)
+    if (resolved.error) return { ok: false, error: resolved.error }
+    const wanted = Array.isArray(args.ids)
+      ? [...new Set(args.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 500)
+      : []
+    const rows = wanted.length
+      ? all(
+          `SELECT s.*, p.path AS project_path, p.name AS project_name
+             FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
+            WHERE s.id IN (${wanted.map(() => '?').join(',')}) AND s.deleted = 0`,
+          ...wanted
+        )
+      : all(
+          `SELECT s.*, p.path AS project_path, p.name AS project_name
+             FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
+            WHERE s.deleted = 0 AND s.app_sync = 1
+            ORDER BY s.id`
+        )
+    if (rows.length === 0) {
+      return { ok: true, synced: 0, failed: 0, results: [], message: '没有勾选任何会话' }
+    }
+    const sessions = rows.map((row) => ({
+      id: row.id,
+      agentType: row.agent_type,
+      externalId: row.external_id,
+      title: row.title,
+      summary: row.summary,
+      cwd: row.cwd,
+      projectPath: row.project_path,
+      projectName: row.project_name,
+      startedAt: row.started_at,
+      endedAt: row.ended_at,
+      lastMessageAt: row.last_message_at,
+      rawPath: row.raw_path,
+      messages: all(
+        'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? ORDER BY seq',
+        row.id
+      ).map((m) => ({
+        seq: m.seq,
+        role: m.role,
+        content: m.content,
+        ts: m.ts,
+        toolName: m.tool_name
+      }))
+    }))
+    const out = await syncSessionsToApp({ dbPath: resolved.path, sessions })
+    if (!out.ok) return out
+    const now = Date.now()
+    for (const result of out.results) {
+      if (result.ok) run('UPDATE sessions SET app_synced_at = ? WHERE id = ?', now, result.id)
+    }
+    const synced = out.results.filter((r) => r.ok).length
+    return {
+      ok: true,
+      synced,
+      failed: out.results.length - synced,
+      dbPath: resolved.path,
+      results: out.results.map((r) => ({
+        id: r.id,
+        ok: r.ok,
+        outcome: r.outcome,
+        messages: r.messages,
+        error: r.error
+      }))
+    }
+  }
+
   function bare(text) {
     return String(text ?? '')
       .toLowerCase()
@@ -2762,6 +2920,10 @@ Leave out anything you would not change. If nothing should change, answer {}.`
     removeMemories,
     pinMemory,
     deleteSessions,
+    setSessionSync,
+    appSyncStatus,
+    setAppSync,
+    syncAppSessions,
     distillState,
     setDistill,
     runDistill,

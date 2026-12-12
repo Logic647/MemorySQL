@@ -107,7 +107,8 @@ magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3493 ──►
   sessions 时间是**秒**，memories/projects.updated_at 是**毫秒**)；
   v2 加 `source_session_id` / `why` / `distilled_at` / `distilled_count` 与 `project_digests`；
   v3 加 `memory_stats`(每日计数，只存 metric/origin/count，不存正文)与
-  `meta.stats_since`(开始逐日统计的日期)
+  `meta.stats_since`(开始逐日统计的日期)；v4 加 `tidy_changes`(整理撤销记录)；
+  v5 加 `app_sync` / `app_synced_at`(用户勾选要同步到本机 MemorySQL 应用的会话)
 - FTS5 trigram 外部内容表：`sessions_fts` / `messages_fts` / `memories_fts`，
   配 `AFTER INSERT/UPDATE/DELETE` 触发器同步
 - 索引：agent/project/scope/status/content
@@ -173,6 +174,28 @@ magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3493 ──►
 页面删除会话 = tombstone(`deleted=1`)：列表/搜索/续接包/蒸馏候选都按 `deleted=0`
 过滤；同一 `(agent, externalId)` 的后续回写返回 `skipped-deleted`，不会复活已删会话
 (显式 `revive: true` 才恢复，消息变少还要 `replace: true`)。
+
+### 3.4.1 与 MemorySQL 应用同步(可选)
+
+插件库与应用库是两份独立 SQLite。`lib/backend/app-sync.mjs` 只做「插件库 → 应用库」
+的单向合并，用户显式勾选哪些会话才写哪些：
+
+1. 配置存在插件库 `meta`：`app_sync_enabled`(默认 0)、`app_sync_data_dir`(默认空 =
+   自动探测)。Windows `%APPDATA%\memorysql\data\memory.db`，macOS/Linux 对应
+   Electron userData 下 `data/memory.db`；也可在页面填目录或 `memory.db` 的绝对路径。
+2. 每场会话的勾选存 `sessions.app_sync`(v5)；`app_synced_at` 只记最近一次成功同步。
+   取消勾选只改意图，不删应用里已有的副本。
+3. 写入口径对齐应用自己的 ingest：`content_hash` 同构(agent + externalId + role/content)，
+   `last_message_at`、`tool_call_count` 与 FTS(`sessions_fts` / `messages_fts`)一起维护；
+   应用后加的列(如 `title_locked` / `archived` / `is_subagent`)按 `PRAGMA table_info`
+   探测，旧版应用库也能写。
+4. **幂等/保留编辑**：按 `(agent_type, external_id)` 合并；内容哈希没变直接跳过
+   (`unchanged`)；应用里锁定的标题、已有 `summary` 不覆盖；应用里没被勾选的会话不动。
+5. **失败隔离**：一个会话一个事务；应用在跑时靠 WAL + `busy_timeout=5000` 等待，
+   单场失败只记在该条结果里，其他会话照常写入。
+6. 页面：项目 → 会话标签顶部的「同步到 MemorySQL 应用」开关 + 每行勾选框 +
+   「同步所选会话」；状态行显示应用库路径、应用内会话数和已勾选数。
+   app 后端模式没有内置 `ui`，该区块不显示(同步在应用里做，无需代理自己)。
 
 ### 3.5 页面与 agent 行菜单
 
@@ -372,6 +395,16 @@ schema 一改就漂移。app 模式走 MCP 契约；embedded 模式用自己的�
   （只在工具描述和续接包里声明，不改写用户文件）。
 - 未做：真实 agent 经网关的多天活动数据（本地只用模拟请求验证计数）；
   整理取消（在途一轮仍不可中断）。
+
+2026-12-12（应用同步，0.8.0）：
+
+- 新增「与 MemorySQL 应用同步」：页面项目 → 会话里显式开启 + 逐会话勾选，单向合并进
+  本机应用的 `memory.db`。schema v5 加 `sessions.app_sync` / `app_synced_at`，配置存
+  `meta`（`app_sync_enabled` / `app_sync_data_dir`）。新模块 `lib/backend/app-sync.mjs`
+  负责路径探测、应用库检查与写入；写入口径对齐应用 ingest（content_hash、FTS、
+  last_message_at），按 `(agent_type, external_id)` 幂等，应用里锁定的标题/已有总结保留，
+  单个会话失败不影响其他会话。服务新增 `/api/app/status|config|select|sync`。
+  真实应用库副本(v9, 600 会话/96k 消息)冒烟通过；新增 5 条同步测试，共 58 pass + 1 skip。
 
 2026-12-05（端口修复，0.7.2）：
 

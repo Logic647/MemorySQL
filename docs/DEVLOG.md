@@ -4,6 +4,30 @@
 
 ---
 
+## 2026-12-12 · magpie 插件 0.8.0：勾选会话单向同步到 MemorySQL 应用
+
+插件自带库和应用库是两份独立 SQLite。用户希望「经 magpie 网关的对话也能出现在
+应用里」，但不是全量导入 —— 要自己勾选哪些会话。做成默认关闭的单向同步：
+
+- **schema v5**：`sessions.app_sync`（勾选意图）/ `app_synced_at`（最近一次成功同步）；
+  配置存 `meta.app_sync_enabled` / `app_sync_data_dir`，跟 `distill.json` 的 LLM 设置分开。
+- **新模块 `lib/backend/app-sync.mjs`**：应用库路径探测（Windows/macOS/Linux 默认位置，
+  也接受自定义目录或 `memory.db` 文件）；只读检查表齐全 + core-schema 版本 + 会话/消息数；
+  写入按 `(agent_type, external_id)` 合并，`content_hash` 与应用 ingest 同构（角色+内容），
+  同步维护 `sessions_fts` / `messages_fts` / `last_message_at` / `tool_call_count`；
+  应用后加的列按 `PRAGMA table_info` 探测（旧版应用库也能写）；应用里锁定的标题、
+  已有 `summary` 不覆盖；一会话一事务、`busy_timeout` 5s、单场失败不影响其他会话。
+- **页面**：项目 → 会话顶部「同步到 MemorySQL 应用」开关 + 每行勾选框（勾选即同步）+
+  「同步所选会话」+ 应用数据目录输入与状态行（路径、应用内会话数、已勾选数）。
+  服务新增 `/api/app/status|config|select|sync`，沿用现有 token/Host/Origin 校验；
+  app 后端模式没有内置 `ui`，区块不显示。
+- **测试**：新增 `test/app-sync.test.mjs` 5 条（端到端、幂等、旧 schema、locked 标题留存、
+  路径解析）；`node --test` **58 pass + 1 skip**。真实应用库副本（v9，600 会话 /
+  96,300 消息）冒烟：新会话写入、消息、消息 FTS、`integrity_check` 均正常。
+- **发版**：0.8.0；社区包、registry 与 README 同步；旧 PR 关闭，新 PR 一起提交。
+
+---
+
 ## 2026-12-05 · magpie 插件 0.7.2：页面默认端口 3488 与 page-fingerprint 冲突
 
 PR #1403 五天内没有进度，复查发现不是评审问题，而是**默认端口撞了**：社区仓库

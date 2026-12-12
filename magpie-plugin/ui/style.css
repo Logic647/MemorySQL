@@ -995,3 +995,54 @@ button {
   text-overflow: clip;
   overflow-wrap: anywhere;
 }
+
+/* --- 与应用同步 ---------------------------------------------------------- */
+.app-sync {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+}
+.app-sync-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.app-sync-head .who {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.app-sync-head .sub {
+  overflow-wrap: anywhere;
+}
+.app-sync-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.app-sync-actions .field {
+  flex: 1 1 220px;
+  min-width: 160px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.app-sync-actions .primary,
+.app-sync-actions .ghost {
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.app-pick {
+  flex: none;
+  align-self: center;
+  max-width: 116px;
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.app-sync-state {
+  white-space: nowrap;
+}
