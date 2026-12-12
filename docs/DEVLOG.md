@@ -22,7 +22,7 @@
   服务新增 `/api/app/status|config|select|sync`，沿用现有 token/Host/Origin 校验；
   app 后端模式没有内置 `ui`，区块不显示。
 - **测试**：新增 `test/app-sync.test.mjs` 5 条（端到端、幂等、旧 schema、locked 标题留存、
-  路径解析）；`node --test` **58 pass + 1 skip**。真实应用库副本（v9，600 会话 /
+  路径解析）+ 服务路由 1 条；`node --test` **59 pass + 1 skip**。真实应用库副本（v9，600 会话 /
   96,300 消息）冒烟：新会话写入、消息、消息 FTS、`integrity_check` 均正常。
 - **发版**：0.8.0；社区包、registry 与 README 同步。旧 PR #1403 已关闭并在
   [#2378](https://github.com/magpie-community/plugins/pull/2378) 重开（基于最新

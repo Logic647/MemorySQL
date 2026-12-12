@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { startService, stopService } from '../service.mjs'
 import { resetBackend, getBackend } from '../lib/backend/index.mjs'
 
@@ -165,4 +168,85 @@ test('页面搜索返回结构化命中；会话可从页面删除', async (t) =
     await fetch(`${base}/api/search?q=${encodeURIComponent('搜索')}`, { headers: auth })
   ).json()
   assert.equal(after.hits.length, 0)
+})
+
+test('应用同步 API：状态/配置校验/未开启与缺库时的明确错误', async (t) => {
+  resetBackend()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'msql-appapi-'))
+  const missing = path.join(tmp, 'missing')
+  const pagePort = 39900 + Math.floor(Math.random() * 90)
+  const svc = startService({ pagePort, backend: 'embedded', dataDir: ':memory:', llm })
+  t.after(() => {
+    stopService()
+    resetBackend()
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    } catch {
+      /* temp dir left for the OS */
+    }
+  })
+  const port = await svc.ready
+  const base = `http://127.0.0.1:${port}`
+  const html = await (await fetch(`${base}/`)).text()
+  const token = html.match(/name="memorysql-token" content="([^"]+)"/)?.[1]
+  assert.ok(token)
+  const auth = { 'x-memorysql-token': token, 'content-type': 'application/json' }
+
+  assert.equal((await fetch(`${base}/api/app/status`)).status, 401)
+
+  // 明确指定一个不存在的绝对路径：状态可读但 available=false
+  const configured = await (
+    await fetch(`${base}/api/app/config`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ dataDir: missing })
+    })
+  ).json()
+  assert.equal(configured.ok, true)
+  assert.equal(configured.dataDir, missing)
+
+  const status = await (await fetch(`${base}/api/app/status`, { headers: auth })).json()
+  assert.equal(status.ok, true)
+  assert.equal(status.enabled, false)
+  assert.equal(status.available, false)
+  assert.ok(status.error)
+
+  const relative = await (
+    await fetch(`${base}/api/app/config`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ dataDir: 'relative/dir' })
+    })
+  ).json()
+  assert.equal(relative.ok, false)
+  assert.match(relative.error, /绝对路径/)
+
+  // 未开启时同步会被拒绝
+  const disabled = await (
+    await fetch(`${base}/api/app/sync`, { method: 'POST', headers: auth, body: '{}' })
+  ).json()
+  assert.equal(disabled.ok, false)
+  assert.match(disabled.error, /开启/)
+
+  // 开启但库不存在：错误直接指到路径
+  await fetch(`${base}/api/app/config`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ enabled: true })
+  })
+  const noDb = await (
+    await fetch(`${base}/api/app/sync`, { method: 'POST', headers: auth, body: '{}' })
+  ).json()
+  assert.equal(noDb.ok, false)
+  assert.match(noDb.error, /路径|不存在|没有找到/)
+
+  const noIds = await (
+    await fetch(`${base}/api/app/select`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ ids: [] })
+    })
+  ).json()
+  assert.equal(noIds.ok, false)
+  assert.match(noIds.error, /缺少/)
 })

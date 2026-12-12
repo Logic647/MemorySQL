@@ -404,7 +404,8 @@ schema 一改就漂移。app 模式走 MCP 契约；embedded 模式用自己的�
   负责路径探测、应用库检查与写入；写入口径对齐应用 ingest（content_hash、FTS、
   last_message_at），按 `(agent_type, external_id)` 幂等，应用里锁定的标题/已有总结保留，
   单个会话失败不影响其他会话。服务新增 `/api/app/status|config|select|sync`。
-  真实应用库副本(v9, 600 会话/96k 消息)冒烟通过；新增 5 条同步测试，共 58 pass + 1 skip。
+  真实应用库副本(v9, 600 会话/96k 消息)冒烟通过；新增 5 条同步测试 + 1 条服务路由测试，
+  共 59 pass + 1 skip。
 
 2026-12-05（端口修复，0.7.2）：
 
