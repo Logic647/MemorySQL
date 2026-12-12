@@ -4,32 +4,37 @@
 
 ---
 
-## 2026-12-12 · magpie 插件 0.8.0：勾选会话单向同步到 MemorySQL 应用
+## 2026-12-12 · magpie 插件 0.8.0：从 MemorySQL 应用导入勾选会话
 
-插件自带库和应用库是两份独立 SQLite。用户希望「经 magpie 网关的对话也能出现在
-应用里」，但不是全量导入 —— 要自己勾选哪些会话。做成默认关闭的单向同步：
+桌面应用全量扫描各 agent 自己的存储，magpie 插件只看得到经过其网关的对话，
+所以同步方向是**应用库 → 插件库**：用户在页面勾选应用里的会话，导入进插件库
+（应用库只读，从不写它）。默认关闭。
 
-- **schema v5**：`sessions.app_sync`（勾选意图）/ `app_synced_at`（最近一次成功同步）；
-  配置存 `meta.app_sync_enabled` / `app_sync_data_dir`，跟 `distill.json` 的 LLM 设置分开。
-- **新模块 `lib/backend/app-sync.mjs`**：应用库路径探测（Windows/macOS/Linux 默认位置，
-  也接受自定义目录或 `memory.db` 文件）；只读检查表齐全 + core-schema 版本 + 会话/消息数；
-  写入按 `(agent_type, external_id)` 合并，`content_hash` 与应用 ingest 同构（角色+内容），
-  同步维护 `sessions_fts` / `messages_fts` / `last_message_at` / `tool_call_count`；
-  应用后加的列按 `PRAGMA table_info` 探测（旧版应用库也能写）；应用里锁定的标题、
-  已有 `summary` 不覆盖；一会话一事务、`busy_timeout` 5s、单场失败不影响其他会话。
-- **页面**：项目 → 会话顶部「同步到 MemorySQL 应用」开关 + 每行勾选框（勾选即同步）+
-  「同步所选会话」+ 应用数据目录输入与状态行（路径、应用内会话数、已勾选数）。
-  服务新增 `/api/app/status|config|select|sync`，沿用现有 token/Host/Origin 校验；
+- **配置**：`meta.app_import_enabled` / `meta.app_import_data_dir`，跟 `distill.json`
+  的 LLM 设置分开；应用数据目录自动探测（Windows/macOS/Linux 默认位置，也接受自定义
+  目录或 `memory.db` 文件）。不需要给插件 sessions 加列，schema 仍为 v4。
+- **新模块 `lib/backend/app-sync.mjs`**：路径探测、应用库检查（表齐全 + core-schema 版本
+  + 会话/消息数）、按项目路径/项目名列出会话（已导入的先在插件库按
+  `(agent_type, external_id)` 回查并标记）、按应用会话 id 读出完整消息。应用后加的列
+  按 `PRAGMA table_info` 探测，旧版应用库也能列/导入。
+- **导入口径**：新会话建项目 + 会话 + 消息（FTS 触发器维护索引）；已有会话若插件内容是
+  应用内容的前缀，只追加尾部（`merged`）；应用没有更多内容则 `kept`；内容分叉保留插件
+  原文（`kept-divergent`，绝不删历史）。标题/总结/时间/项目从应用补全，`raw_path` 保留
+  网关来源以便后续回写。一个会话一个事务，单场失败不影响其他。
+- **页面**：项目 → 会话顶部「从 MemorySQL 应用导入」开关 + 应用会话清单（勾选）+
+  「导入所选」+ 应用数据目录输入与状态行；没匹配到项目时可「看全部项目」。
+  服务新增 `/api/app/status|config|sessions|import`，沿用现有 token/Host/Origin 校验；
   app 后端模式没有内置 `ui`，区块不显示。
-- **测试**：新增 `test/app-sync.test.mjs` 5 条（端到端、幂等、旧 schema、locked 标题留存、
-  路径解析）+ 服务路由 1 条；`node --test` **59 pass + 1 skip**。真实应用库副本（v9，600 会话 /
-  96,300 消息）冒烟：新会话写入、消息、消息 FTS、`integrity_check` 均正常。
+- **测试**：新增 `test/app-sync.test.mjs` 6 条（按项目列出/导入后检索、幂等与补尾部、
+  分叉保留、旧 schema、错误路径、路径解析）+ 服务路由 1 条；`node --test`
+  **60 pass + 1 skip**。真实应用库副本（v9，600 会话 / 96,300 消息）冒烟：列表/导入正常，
+  2633 条消息的大型会话导入约 703ms。
 - **发版**：0.8.0；社区包、registry 与 README 同步。旧 PR #1403 已关闭并在
   [#2378](https://github.com/magpie-community/plugins/pull/2378) 重开（基于最新
   `main` 425b12b，只含 `packages/memorysql` + README/registry）；`check.mjs`、
   `bumped`、`bun test` 均过，CI 仍等维护者批准首次贡献者的 workflow。
 - **规范复核(usemagpie `/docs/zh/plugins`)**：①`magpie.summary` 原 en 481 / zh 457
-  字节，超过每语言 300 字节上限会被 magpie 直接忽略 → 收紧到 **206 / 280 字节**（单行）；
+  字节，超过每语言 300 字节上限会被 magpie 直接忽略 → 收紧到 **208 / 271 字节**（单行）；
   ②`gatewayTimeoutMs` 下限从 300ms 对齐文档的 **100ms**，内部 fetch 超时改为
   `min(750, max(50, budget-50))`，显式配 100ms 时不会再超出宿主钩子预算；
   其余逐项核对通过：入口只导出插件函数、页面脚本全为文件（无内联）、

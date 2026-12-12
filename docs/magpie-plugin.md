@@ -107,8 +107,7 @@ magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3493 ──►
   sessions 时间是**秒**，memories/projects.updated_at 是**毫秒**)；
   v2 加 `source_session_id` / `why` / `distilled_at` / `distilled_count` 与 `project_digests`；
   v3 加 `memory_stats`(每日计数，只存 metric/origin/count，不存正文)与
-  `meta.stats_since`(开始逐日统计的日期)；v4 加 `tidy_changes`(整理撤销记录)；
-  v5 加 `app_sync` / `app_synced_at`(用户勾选要同步到本机 MemorySQL 应用的会话)
+  `meta.stats_since`(开始逐日统计的日期)；v4 加 `tidy_changes`(整理撤销记录)
 - FTS5 trigram 外部内容表：`sessions_fts` / `messages_fts` / `memories_fts`，
   配 `AFTER INSERT/UPDATE/DELETE` 触发器同步
 - 索引：agent/project/scope/status/content
@@ -175,27 +174,29 @@ magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3493 ──►
 过滤；同一 `(agent, externalId)` 的后续回写返回 `skipped-deleted`，不会复活已删会话
 (显式 `revive: true` 才恢复，消息变少还要 `replace: true`)。
 
-### 3.4.1 与 MemorySQL 应用同步(可选)
+### 3.4.1 从 MemorySQL 应用导入(可选)
 
-插件库与应用库是两份独立 SQLite。`lib/backend/app-sync.mjs` 只做「插件库 → 应用库」
-的单向合并，用户显式勾选哪些会话才写哪些：
+桌面应用全量扫描各 agent 自己的存储，而插件只能看到经过 magpie 网关的对话，
+所以 `lib/backend/app-sync.mjs` 只做「应用库 → 插件库」的读取与合并：用户在页面
+勾选应用里的会话，导入进插件库(应用库只读，从不写它)。
 
-1. 配置存在插件库 `meta`：`app_sync_enabled`(默认 0)、`app_sync_data_dir`(默认空 =
+1. 配置存在插件库 `meta`：`app_import_enabled`(默认 0)、`app_import_data_dir`(默认空 =
    自动探测)。Windows `%APPDATA%\memorysql\data\memory.db`，macOS/Linux 对应
    Electron userData 下 `data/memory.db`；也可在页面填目录或 `memory.db` 的绝对路径。
-2. 每场会话的勾选存 `sessions.app_sync`(v5)；`app_synced_at` 只记最近一次成功同步。
-   取消勾选只改意图，不删应用里已有的副本。
-3. 写入口径对齐应用自己的 ingest：`content_hash` 同构(agent + externalId + role/content)，
-   `last_message_at`、`tool_call_count` 与 FTS(`sessions_fts` / `messages_fts`)一起维护；
-   应用后加的列(如 `title_locked` / `archived` / `is_subagent`)按 `PRAGMA table_info`
-   探测，旧版应用库也能写。
-4. **幂等/保留编辑**：按 `(agent_type, external_id)` 合并；内容哈希没变直接跳过
-   (`unchanged`)；应用里锁定的标题、已有 `summary` 不覆盖；应用里没被勾选的会话不动。
-5. **失败隔离**：一个会话一个事务；应用在跑时靠 WAL + `busy_timeout=5000` 等待，
-   单场失败只记在该条结果里，其他会话照常写入。
-6. 页面：项目 → 会话标签顶部的「同步到 MemorySQL 应用」开关 + 每行勾选框 +
-   「同步所选会话」；状态行显示应用库路径、应用内会话数和已勾选数。
-   app 后端模式没有内置 `ui`，该区块不显示(同步在应用里做，无需代理自己)。
+2. `listAppSessions` 按项目路径(或项目名精确/近似)过滤，读 `sessions` + `projects`；
+   应用后加的列(如 `last_message_at` / `is_subagent`)按 `PRAGMA table_info` 探测，
+   旧版应用库也能列。已导入的行用 `(agent_type, external_id)` 在插件库回查后标记。
+3. `readAppSessions` 按应用会话 id 读出消息；`importAppSessions` 在插件库里：
+   - 新会话：建项目、插会话与消息(FTS 触发器维护索引)；
+   - 已有会话且插件内容是**应用内容的前缀**：只追加尾部(`merged`)；
+   - 应用没有更多内容：不改消息(`kept`)；
+   - 内容分叉：保留插件已有原文(`kept-divergent`)，绝不因为导入删历史；
+   - 标题/总结/时间/项目从应用侧补全，`raw_path` 保留网关来源以便后续回写。
+4. **幂等/失败隔离**：按 `(agent_type, external_id)` 合并；一个会话一个事务，
+   单场失败只记在该条结果里。
+5. 页面：项目 → 会话标签顶部的「从 MemorySQL 应用导入」开关 + 应用会话清单
+   (勾选) + 「导入所选」+ 应用数据目录输入与状态行；没匹配到项目时可「看全部项目」。
+   app 后端模式没有内置 `ui`，该区块不显示。
 
 ### 3.5 页面与 agent 行菜单
 
@@ -396,16 +397,18 @@ schema 一改就漂移。app 模式走 MCP 契约；embedded 模式用自己的�
 - 未做：真实 agent 经网关的多天活动数据（本地只用模拟请求验证计数）；
   整理取消（在途一轮仍不可中断）。
 
-2026-12-12（应用同步，0.8.0）：
+2026-12-12（从应用导入，0.8.0）：
 
-- 新增「与 MemorySQL 应用同步」：页面项目 → 会话里显式开启 + 逐会话勾选，单向合并进
-  本机应用的 `memory.db`。schema v5 加 `sessions.app_sync` / `app_synced_at`，配置存
-  `meta`（`app_sync_enabled` / `app_sync_data_dir`）。新模块 `lib/backend/app-sync.mjs`
-  负责路径探测、应用库检查与写入；写入口径对齐应用 ingest（content_hash、FTS、
-  last_message_at），按 `(agent_type, external_id)` 幂等，应用里锁定的标题/已有总结保留，
-  单个会话失败不影响其他会话。服务新增 `/api/app/status|config|select|sync`。
-  真实应用库副本(v9, 600 会话/96k 消息)冒烟通过；新增 5 条同步测试 + 1 条服务路由测试，
-  共 59 pass + 1 skip。
+- 新增「从 MemorySQL 应用导入」：桌面应用全量扫描各 agent，插件只看到经网关的对话，
+  所以方向是「应用库 → 插件库」。页面项目 → 会话里显式开启，默认列出当前项目在应用里的
+  会话，勾选后导入；也可「看全部项目」。配置存 `meta`（`app_import_enabled` /
+  `app_import_data_dir`）。新模块 `lib/backend/app-sync.mjs` 负责路径探测、应用库检查、
+  按项目列出会话、按 id 读出消息；导入在插件库里按 `(agent_type, external_id)` 合并：
+  应用更全时只追加尾部，内容分叉时保留插件原文（不删历史），标题/总结/时间/项目补全，
+  `raw_path` 保留网关来源。应用库只读，单场失败不影响其他。服务新增
+  `/api/app/status|config|sessions|import`。
+  真实应用库副本(v9, 600 会话/96k 消息)冒烟通过（含 2633 条消息的大型会话，703ms）；
+  新增 6 条导入测试 + 1 条服务路由测试，共 60 pass + 1 skip。
 
 2026-12-05（端口修复，0.7.2）：
 

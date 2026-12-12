@@ -873,7 +873,7 @@ test('迁移：0.6.0（schema 2）的库升级后一行不丢', async (t) => {
   const context = await backend.call('memory_get_context', { cwd: '/work/alpha' })
   assert.match(context, /alpha fact 1/)
   const check = new DatabaseSync(path.join(dir, 'memory.db'))
-  assert.equal(check.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '5')
+  assert.equal(check.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '4')
   check.close()
 })
 

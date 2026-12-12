@@ -211,19 +211,30 @@ async function api(req, res, url, options, backendPromise) {
     }
     if (url.pathname === '/api/app/status') {
       if (!requireUi()) return
-      return json(res, 200, await ui.appSyncStatus())
+      return json(res, 200, await ui.appImportStatus())
     }
     if (url.pathname === '/api/app/config' && method === 'POST') {
       if (!requireUi()) return
-      return json(res, 200, ui.setAppSync(body))
+      return json(res, 200, ui.setAppImport(body))
     }
-    if (url.pathname === '/api/app/select' && method === 'POST') {
+    if (url.pathname === '/api/app/sessions') {
       if (!requireUi()) return
-      return json(res, 200, ui.setSessionSync(body))
+      return json(
+        res,
+        200,
+        await ui.listAppImportSessions({
+          project,
+          cwd,
+          agent,
+          q: q.get('q') ?? '',
+          limit: clamp(q.get('limit'), 50, 1, 100),
+          offset: clamp(q.get('offset'), 0, 0, 100000)
+        })
+      )
     }
-    if (url.pathname === '/api/app/sync' && method === 'POST') {
+    if (url.pathname === '/api/app/import' && method === 'POST') {
       if (!requireUi()) return
-      return json(res, 200, await ui.syncAppSessions(body))
+      return json(res, 200, await ui.importAppSessions(body))
     }
     if (url.pathname === '/api/digest/generate' && method === 'POST') {
       if (!requireUi()) return

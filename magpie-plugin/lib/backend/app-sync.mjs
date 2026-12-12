@@ -1,40 +1,14 @@
-// 与 MemorySQL 应用（桌面版）的会话库同步。
+// 读取本机 MemorySQL 应用（桌面版）的会话库，供插件按用户勾选导入。
 //
-// 方向只有「插件库 → 应用库」：插件捕获的是经 magpie 网关的对话，应用捕获的是
-// 本机 agent 自己的存储，两边会话集不同。用户勾选后把选中的会话合并进应用库，
-// 应用侧按 (agent_type, external_id) 去重，重复同步是幂等的 —— 不会每次追加一份。
+// 方向只有「应用库 → 插件库」：桌面应用全量扫描各 agent 自己的存储，而 magpie
+// 插件只能看到经过网关的对话，所以应用库更全。这里只负责读：探测路径、列出
+// 会话、按 id 读出消息；写回插件库由 embedded.mjs 用现有 importSession 口径完成。
 //
-// 应用库可能正被 MemorySQL 应用开着（WAL）：这里每次同步短暂开库、一个会话一个
-// 事务、busy_timeout 5s；某一场失败只影响它自己，其他照常写入。
-//
-// 写入口径刻意跟应用自己的 ingest 对齐（examples: content_hash、last_message_at、
-// 消息级 FTS），这样应用下次扫描同一会话时不会把内容当成「新内容」再重写一遍。
-import crypto from 'node:crypto'
+// 应用库可能正被应用开着（WAL）：每次操作短暂开库、只读查询，busy_timeout 5s。
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openDatabase } from './sqlite.mjs'
-
-const CONTENT_CAP = 100_000
-
-/** 与应用 ingest.ts 的 hashSession 同构；应用用它判断内容是否变化。 */
-function hashAppSession({ agentType, externalId, messages }) {
-  const h = crypto.createHash('sha256')
-  h.update(String(agentType ?? ''))
-  h.update('\0')
-  h.update(String(externalId ?? ''))
-  h.update('\0')
-  for (const m of messages) {
-    const content = String(m.content ?? '')
-    h.update(String(m.role ?? ''))
-    h.update('\0')
-    h.update(
-      content.length > CONTENT_CAP ? `${content.slice(0, CONTENT_CAP)}\n…[truncated]` : content
-    )
-    h.update('\0')
-  }
-  return h.digest('hex')
-}
 
 /** 应用默认数据目录（Electron userData/data）。找不到就返回候选列表给页面展示。 */
 export function appDbCandidates() {
@@ -110,6 +84,25 @@ function tableColumns(db, table) {
   }
 }
 
+/** 应用库的最小形状：projects / sessions / session_messages。 */
+function appShape(db) {
+  const names = tableNames(db)
+  for (const table of ['projects', 'sessions', 'session_messages']) {
+    if (!names.has(table)) {
+      return { ok: false, error: '这个数据库不是 MemorySQL 应用库（缺少 projects/sessions/session_messages 表）' }
+    }
+  }
+  return {
+    ok: true,
+    names,
+    cols: {
+      projects: tableColumns(db, 'projects'),
+      sessions: tableColumns(db, 'sessions'),
+      messages: tableColumns(db, 'session_messages')
+    }
+  }
+}
+
 /** 只读检查：是不是应用库、里有多少会话、core-schema 迁移到了第几版。 */
 export async function inspectAppDb(dbPath) {
   if (!dbPath) return { ok: false, error: '没有配置应用数据库路径' }
@@ -121,18 +114,9 @@ export async function inspectAppDb(dbPath) {
     return { ok: false, path: dbPath, error: `打不开应用数据库：${err?.message ?? err}` }
   }
   try {
-    const names = tableNames(db)
-    for (const table of ['projects', 'sessions', 'session_messages']) {
-      if (!names.has(table)) {
-        return {
-          ok: false,
-          path: dbPath,
-          error: '这个数据库不是 MemorySQL 应用库（缺少 projects/sessions/session_messages 表）'
-        }
-      }
-    }
-    const sessionCols = tableColumns(db, 'sessions')
-    const deleted = sessionCols.has('deleted') ? 'WHERE deleted = 0' : ''
+    const shape = appShape(db)
+    if (!shape.ok) return { ok: false, path: dbPath, error: shape.error }
+    const deleted = shape.cols.sessions.has('deleted') ? 'WHERE deleted = 0' : ''
     const sessions = Number(
       (db.prepare(`SELECT count(*) AS n FROM sessions ${deleted}`).get() ?? { n: 0 }).n
     )
@@ -140,7 +124,7 @@ export async function inspectAppDb(dbPath) {
       (db.prepare('SELECT count(*) AS n FROM session_messages').get() ?? { n: 0 }).n
     )
     let schemaVersion = null
-    if (names.has('schema_migrations')) {
+    if (shape.names.has('schema_migrations')) {
       const row = db
         .prepare("SELECT max(version) AS v FROM schema_migrations WHERE plugin = 'core-schema'")
         .get()
@@ -158,188 +142,58 @@ export async function inspectAppDb(dbPath) {
   }
 }
 
-function insertSql(table, columns) {
-  const cols = [...columns]
-  return `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`
+function sessionSelect(cols) {
+  const pick = (name, alias = name) => (cols.sessions.has(name) ? `s.${name} AS ${alias}` : `NULL AS ${alias}`)
+  return [
+    's.id AS app_id',
+    pick('agent_type', 'agent_type'),
+    pick('external_id', 'external_id'),
+    pick('title', 'title'),
+    pick('summary', 'summary'),
+    pick('cwd', 'cwd'),
+    pick('raw_path', 'raw_path'),
+    pick('started_at', 'started_at'),
+    pick('ended_at', 'ended_at'),
+    pick('last_message_at', 'last_message_at'),
+    pick('message_count', 'message_count'),
+    pick('is_subagent', 'is_subagent'),
+    cols.projects.has('path') ? 'p.path AS project_path' : 'NULL AS project_path',
+    cols.projects.has('name') ? 'p.name AS project_name' : 'NULL AS project_name'
+  ].join(', ')
 }
 
-function toolCallCount(messages) {
-  return messages.filter((m) => m.role === 'tool').length
-}
-
-function syncOneSession(db, session, names, cols) {
-  const messages = Array.isArray(session.messages) ? session.messages : []
-  const now = Date.now()
-  const contentHash = hashAppSession({
-    agentType: session.agentType,
-    externalId: session.externalId,
-    messages
-  })
-  return db.tx(() => {
-    const exists = db
-      .prepare('SELECT * FROM sessions WHERE agent_type = ? AND external_id = ?')
-      .get(session.agentType, session.externalId)
-    // 内容没变就不动消息（应用自己的 ingest 也是这个口径）；标题/项目等
-    // 元数据的变化交给下一次真正有内容变化时一起写。
-    if (exists && exists.content_hash === contentHash) {
-      return {
-        id: session.id,
-        ok: true,
-        outcome: 'unchanged',
-        appSessionId: Number(exists.id),
-        messages: messages.length
-      }
-    }
-
-    let projectId = null
-    const projectPath = String(session.projectPath ?? session.cwd ?? '').trim()
-    if (projectPath) {
-      const findSql =
-        process.platform === 'win32'
-          ? 'SELECT id FROM projects WHERE path = ? COLLATE NOCASE'
-          : 'SELECT id FROM projects WHERE path = ?'
-      const found = db.prepare(findSql).get(projectPath)
-      if (found) {
-        projectId = Number(found.id)
-      } else {
-        const insertCols = ['path', 'name', 'updated_at']
-        const values = [
-          projectPath,
-          session.projectName || path.basename(projectPath) || projectPath,
-          now
-        ]
-        if (cols.projects.has('tech_stack')) {
-          insertCols.push('tech_stack')
-          values.push(null)
-        }
-        if (cols.projects.has('device_id')) {
-          insertCols.push('device_id')
-          values.push('local')
-        }
-        const result = db.prepare(insertSql('projects', insertCols)).run(...values)
-        projectId = Number(result.lastInsertRowid)
-      }
-    }
-
-    const title =
-      exists && exists.title_locked
-        ? exists.title || session.title || ''
-        : session.title || exists?.title || ''
-    const summary = exists?.summary ? exists.summary : session.summary || ''
-
-    let sessionId
-    if (exists) {
-      sessionId = Number(exists.id)
-      const set = []
-      const values = []
-      const put = (column, value) => {
-        if (!cols.sessions.has(column) || value === undefined) return
-        set.push(`${column} = ?`)
-        values.push(value)
-      }
-      put('project_id', projectId ?? exists.project_id ?? null)
-      put('cwd', session.cwd ?? exists.cwd ?? null)
-      put('started_at', session.startedAt ?? exists.started_at ?? null)
-      put('ended_at', session.endedAt ?? exists.ended_at ?? null)
-      put('last_message_at', session.lastMessageAt ?? exists.last_message_at ?? null)
-      put('title', title)
-      put('summary', summary)
-      put('content_hash', contentHash)
-      put('raw_path', session.rawPath ?? exists.raw_path ?? null)
-      put('message_count', messages.length)
-      put('tool_call_count', toolCallCount(messages))
-      put('updated_at', now)
-      if (set.length > 0) {
-        db.prepare(`UPDATE sessions SET ${set.join(', ')} WHERE id = ?`).run(...values, sessionId)
-      }
-    } else {
-      const fields = {
-        agent_type: session.agentType,
-        external_id: session.externalId,
-        project_id: projectId,
-        cwd: session.cwd ?? null,
-        started_at: session.startedAt ?? null,
-        ended_at: session.endedAt ?? null,
-        last_message_at: session.lastMessageAt ?? null,
-        title,
-        summary,
-        raw_path: session.rawPath ?? null,
-        content_hash: contentHash,
-        message_count: messages.length,
-        tool_call_count: toolCallCount(messages),
-        updated_at: now,
-        device_id: 'local',
-        deleted: 0,
-        archived: 0,
-        is_subagent: 0,
-        parent_external_id: null
-      }
-      const insertCols = Object.keys(fields).filter((column) => cols.sessions.has(column))
-      const result = db
-        .prepare(insertSql('sessions', insertCols))
-        .run(...insertCols.map((column) => fields[column]))
-      sessionId = Number(result.lastInsertRowid)
-    }
-
-    // 消息整段替换：应用侧 session_messages 没有外部内容 FTS，
-    // 旧行删掉前必须先把 messages_fts 的 rowid 一起删。
-    const hasMsgFts = names.has('messages_fts')
-    const old = db.prepare('SELECT id FROM session_messages WHERE session_id = ?').all(sessionId)
-    if (hasMsgFts) {
-      const delFts = db.prepare('DELETE FROM messages_fts WHERE rowid = ?')
-      for (const row of old) delFts.run(Number(row.id))
-    }
-    db.prepare('DELETE FROM session_messages WHERE session_id = ?').run(sessionId)
-
-    const messageCols = ['session_id', 'seq', 'role', 'content', 'ts', 'tool_name']
-    if (cols.messages.has('meta')) messageCols.push('meta')
-    const insertMessage = db.prepare(insertSql('session_messages', messageCols))
-    const insertMsgFts = hasMsgFts
-      ? db.prepare('INSERT INTO messages_fts (rowid, content) VALUES (?, ?)')
-      : null
-    for (let i = 0; i < messages.length; i += 1) {
-      const message = messages[i]
-      const content = String(message.content ?? '')
-      const params = [
-        sessionId,
-        Number.isInteger(message.seq) ? message.seq : i,
-        String(message.role ?? 'user'),
-        content,
-        Number.isFinite(Number(message.ts)) && Number(message.ts) > 0 ? Number(message.ts) : null,
-        message.toolName ?? message.tool_name ?? null
-      ]
-      if (cols.messages.has('meta')) params.push(null)
-      const result = insertMessage.run(...params)
-      insertMsgFts?.run(Number(result.lastInsertRowid), content)
-    }
-
-    if (names.has('sessions_fts')) {
-      db.prepare('DELETE FROM sessions_fts WHERE rowid = ?').run(sessionId)
-      db.prepare('INSERT INTO sessions_fts (rowid, title, summary) VALUES (?, ?, ?)').run(
-        sessionId,
-        title,
-        summary
-      )
-    }
-
-    return {
-      id: session.id,
-      ok: true,
-      outcome: exists ? 'updated' : 'created',
-      appSessionId: sessionId,
-      messages: messages.length
-    }
-  })
+function rowToSession(row) {
+  return {
+    appId: Number(row.app_id),
+    agent: row.agent_type ?? null,
+    externalId: row.external_id ?? null,
+    title: row.title ?? null,
+    summary: row.summary ?? null,
+    cwd: row.cwd ?? null,
+    rawPath: row.raw_path ?? null,
+    projectPath: row.project_path ?? null,
+    projectName: row.project_name ?? null,
+    startedAt: row.started_at ?? null,
+    endedAt: row.ended_at ?? null,
+    lastMessageAt: row.last_message_at ?? null,
+    messageCount: Number(row.message_count ?? 0),
+    isSubagent: row.is_subagent === 1
+  }
 }
 
 /**
- * 把若干插件会话写进应用库。sessions 形状：
- * { id, agentType, externalId, title, summary, cwd, projectPath, projectName,
- *   startedAt, endedAt, lastMessageAt, rawPath, messages: [{ seq, role, content, ts, toolName }] }
- *
- * 返回 { ok, results }；单场失败不抛错，记在 results[i].error。
+ * 列出应用库里的会话（默认按最后消息时间倒序）。
+ * project 既可以是对应项目的路径（绝对路径），也可以是项目名。
+ * 返回 filteredBy：project / name-like / all，页面据此提示用了哪种过滤。
  */
-export async function syncSessionsToApp({ dbPath, sessions }) {
+export async function listAppSessions({
+  dbPath,
+  project = '',
+  agent = '',
+  q = '',
+  limit = 50,
+  offset = 0
+}) {
   if (!dbPath) return { ok: false, error: '没有配置应用数据库路径' }
   if (!fs.existsSync(dbPath)) return { ok: false, error: `应用数据库不存在：${dbPath}` }
   let db
@@ -349,33 +203,119 @@ export async function syncSessionsToApp({ dbPath, sessions }) {
     return { ok: false, error: `打不开应用数据库：${err?.message ?? err}` }
   }
   try {
-    const names = tableNames(db)
-    for (const table of ['projects', 'sessions', 'session_messages']) {
-      if (!names.has(table)) {
-        return {
-          ok: false,
-          error: '这个数据库不是 MemorySQL 应用库（缺少 projects/sessions/session_messages 表）'
-        }
+    const shape = appShape(db)
+    if (!shape.ok) return { ok: false, error: shape.error }
+    const cols = shape.cols
+    const cap = Math.min(Math.max(Number(limit) || 50, 1), 100)
+    const skip = Math.min(Math.max(Number(offset) || 0, 0), 100_000)
+    const where = ['1 = 1']
+    const params = []
+    if (cols.sessions.has('deleted')) where.push('s.deleted = 0')
+    if (agent) {
+      where.push('s.agent_type = ?')
+      params.push(agent)
+    }
+    if (q) {
+      where.push("s.title LIKE ? ESCAPE '\\'")
+      params.push(`%${String(q).replace(/[\\%_]/g, (c) => `\\${c}`)}%`)
+    }
+    const joins = 'LEFT JOIN projects p ON p.id = s.project_id'
+    const order = cols.sessions.has('last_message_at')
+      ? 'COALESCE(s.last_message_at, s.started_at, s.updated_at) DESC'
+      : 'COALESCE(s.started_at, s.updated_at) DESC'
+    const select = sessionSelect(cols)
+    const run = (extraWhere, extraParams, filteredBy) => {
+      const sql = `SELECT ${select} FROM sessions s ${joins}
+        WHERE ${where.concat(extraWhere).join(' AND ')}
+        ORDER BY ${order} LIMIT ? OFFSET ?`
+      const rows = db.prepare(sql).all(...params, ...extraParams, cap, skip)
+      const total = Number(
+        (db
+          .prepare(
+            `SELECT count(*) AS n FROM sessions s ${joins} WHERE ${where.concat(extraWhere).join(' AND ')}`
+          )
+          .get(...params, ...extraParams) ?? { n: 0 }).n
+      )
+      return {
+        ok: true,
+        sessions: rows.map(rowToSession),
+        total,
+        filteredBy,
+        limit: cap,
+        offset: skip
       }
     }
-    const cols = {
-      projects: tableColumns(db, 'projects'),
-      sessions: tableColumns(db, 'sessions'),
-      messages: tableColumns(db, 'session_messages')
+
+    const projectText = String(project ?? '').trim()
+    if (!projectText) return run([], [], 'all')
+    if (path.isAbsolute(projectText)) {
+      const sql =
+        process.platform === 'win32'
+          ? 'p.path = ? COLLATE NOCASE'
+          : 'p.path = ?'
+      return run([sql], [projectText], 'project')
     }
-    const results = []
-    for (const session of sessions) {
-      try {
-        results.push(syncOneSession(db, session, names, cols))
-      } catch (err) {
-        results.push({
-          id: session.id,
-          ok: false,
-          error: String(err?.message ?? err).slice(0, 300)
-        })
-      }
+    const exact = run(['p.name = ?'], [projectText], 'project')
+    if (exact.sessions.length > 0 || exact.total > 0) return exact
+    return run(["p.name LIKE ? ESCAPE '\\'"], [`%${projectText.replace(/[\\%_]/g, (c) => `\\${c}`)}%`], 'name-like')
+  } catch (err) {
+    return { ok: false, error: `读取应用会话失败：${err?.message ?? err}` }
+  } finally {
+    try {
+      db.close()
+    } catch {
+      /* ignore */
     }
-    return { ok: true, results }
+  }
+}
+
+/** 按应用库的会话 id 读出完整内容（含消息），供导入。 */
+export async function readAppSessions({ dbPath, ids }) {
+  if (!dbPath) return { ok: false, error: '没有配置应用数据库路径' }
+  const wanted = [...new Set((Array.isArray(ids) ? ids : [ids]).map(Number).filter((n) => Number.isInteger(n) && n > 0))]
+  if (wanted.length === 0) return { ok: false, error: '缺少应用库会话 id' }
+  if (wanted.length > 200) return { ok: false, error: '一次最多导入 200 场会话' }
+  if (!fs.existsSync(dbPath)) return { ok: false, error: `应用数据库不存在：${dbPath}` }
+  let db
+  try {
+    db = await openDatabase(dbPath)
+  } catch (err) {
+    return { ok: false, error: `打不开应用数据库：${err?.message ?? err}` }
+  }
+  try {
+    const shape = appShape(db)
+    if (!shape.ok) return { ok: false, error: shape.error }
+    const cols = shape.cols
+    const marks = wanted.map(() => '?').join(',')
+    const select = sessionSelect(cols)
+    const rows = db
+      .prepare(`SELECT ${select} FROM sessions s LEFT JOIN projects p ON p.id = s.project_id WHERE s.id IN (${marks})`)
+      .all(...wanted)
+    const found = new Set(rows.map((row) => Number(row.app_id)))
+    const messageCols = ['seq', 'role', 'content']
+    if (cols.messages.has('ts')) messageCols.push('ts')
+    if (cols.messages.has('tool_name')) messageCols.push('tool_name')
+    const stmtMessages = db.prepare(
+      `SELECT ${messageCols.join(', ')} FROM session_messages WHERE session_id = ? ORDER BY seq`
+    )
+    const sessions = rows.map((row) => {
+      const session = rowToSession(row)
+      session.messages = stmtMessages.all(session.appId).map((message, index) => ({
+        seq: Number.isInteger(message.seq) ? message.seq : index,
+        role: message.role,
+        content: message.content,
+        ts: message.ts ?? null,
+        toolName: message.tool_name ?? null
+      }))
+      return session
+    })
+    return {
+      ok: true,
+      sessions,
+      missing: wanted.filter((id) => !found.has(id))
+    }
+  } catch (err) {
+    return { ok: false, error: `读取应用会话失败：${err?.message ?? err}` }
   } finally {
     try {
       db.close()

@@ -3,7 +3,7 @@
 //
 // 时间口径与 MemorySQL 保持一致：sessions 的时间是 **unix 秒**，
 // projects/memories.updated_at 是 **毫秒**。
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 4
 
 const TABLES = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -217,15 +217,6 @@ export function migrate(db) {
   db.exec(STATS)
   // v4 整理撤销记录：同样每次建表自愈。
   db.exec(TIDY)
-  // v5 与应用同步：用户勾选哪些会话要同步到 MemorySQL 应用（默认不勾）。
-  // app_synced_at 只记最近一次成功同步的时间；勾选是用户意图，同步是动作，
-  // 两者分开存，解勾不会抹掉「曾经同步过」的事实。
-  if (!hasColumn(db, 'sessions', 'app_sync')) {
-    db.exec('ALTER TABLE sessions ADD COLUMN app_sync INTEGER NOT NULL DEFAULT 0')
-  }
-  if (!hasColumn(db, 'sessions', 'app_synced_at')) {
-    db.exec('ALTER TABLE sessions ADD COLUMN app_synced_at INTEGER')
-  }
   const since = db.prepare("SELECT value FROM meta WHERE key = 'stats_since'").get()
   if (!since) {
     db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('stats_since', ?)").run(localDay())
@@ -238,8 +229,5 @@ export function migrate(db) {
   }
   if (current < 4) {
     db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '4')").run()
-  }
-  if (current < 5) {
-    db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '5')").run()
   }
 }

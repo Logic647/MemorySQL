@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { startService, stopService } from '../service.mjs'
 import { resetBackend, getBackend } from '../lib/backend/index.mjs'
+import { openDatabase } from '../lib/backend/sqlite.mjs'
 
 const llm = {
   async resolveModel() {
@@ -170,10 +171,61 @@ test('页面搜索返回结构化命中；会话可从页面删除', async (t) =
   assert.equal(after.hits.length, 0)
 })
 
-test('应用同步 API：状态/配置校验/未开启与缺库时的明确错误', async (t) => {
+test('应用导入 API：状态/配置校验/列出与导入', async (t) => {
   resetBackend()
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'msql-appapi-'))
   const missing = path.join(tmp, 'missing')
+  const appDir = path.join(tmp, 'appdata')
+  fs.mkdirSync(appDir, { recursive: true })
+  const app = await openDatabase(path.join(appDir, 'memory.db'))
+  app.exec(`
+    CREATE TABLE projects (
+      id INTEGER PRIMARY KEY, path TEXT UNIQUE, name TEXT NOT NULL,
+      tech_stack TEXT, updated_at INTEGER NOT NULL, device_id TEXT,
+      deleted INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE sessions (
+      id INTEGER PRIMARY KEY, agent_type TEXT NOT NULL, external_id TEXT NOT NULL,
+      project_id INTEGER REFERENCES projects(id), cwd TEXT, started_at INTEGER,
+      ended_at INTEGER, last_message_at INTEGER, title TEXT, summary TEXT,
+      raw_path TEXT, content_hash TEXT NOT NULL, message_count INTEGER NOT NULL DEFAULT 0,
+      tool_call_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+      device_id TEXT, deleted INTEGER NOT NULL DEFAULT 0,
+      UNIQUE (agent_type, external_id)
+    );
+    CREATE TABLE session_messages (
+      id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, seq INTEGER NOT NULL,
+      role TEXT NOT NULL, content TEXT NOT NULL, ts INTEGER, tool_name TEXT, meta TEXT,
+      UNIQUE (session_id, seq)
+    );
+  `)
+  const projectId = Number(
+    app
+      .prepare('INSERT INTO projects (path, name, updated_at) VALUES (?, ?, ?)')
+      .run('H:/demo/api', 'api', Date.now()).lastInsertRowid
+  )
+  const appSessionId = Number(
+    app
+      .prepare(
+        `INSERT INTO sessions (agent_type, external_id, project_id, cwd, started_at, ended_at,
+           last_message_at, title, summary, raw_path, content_hash, message_count, tool_call_count,
+           updated_at, deleted)
+         VALUES ('zcode', 'api-1', ?, 'H:/demo/api', 100, 200, 200, 'API 导入', '', '', 'h1', 2, 0, ?, 0)`
+      )
+      .run(projectId, Date.now()).lastInsertRowid
+  )
+  app
+    .prepare(
+      "INSERT INTO session_messages (session_id, seq, role, content, ts, tool_name, meta) VALUES (?, 0, 'user', '来自应用', 100, NULL, NULL)"
+    )
+    .run(appSessionId)
+  app
+    .prepare(
+      "INSERT INTO session_messages (session_id, seq, role, content, ts, tool_name, meta) VALUES (?, 1, 'assistant', '应用里的回复', 200, NULL, NULL)"
+    )
+    .run(appSessionId)
+  app.close()
+
   const pagePort = 39900 + Math.floor(Math.random() * 90)
   const svc = startService({ pagePort, backend: 'embedded', dataDir: ':memory:', llm })
   t.after(() => {
@@ -221,12 +273,17 @@ test('应用同步 API：状态/配置校验/未开启与缺库时的明确错�
   assert.equal(relative.ok, false)
   assert.match(relative.error, /绝对路径/)
 
-  // 未开启时同步会被拒绝
-  const disabled = await (
-    await fetch(`${base}/api/app/sync`, { method: 'POST', headers: auth, body: '{}' })
+  // 未开启时列出/导入都会被拒绝
+  const disabledList = await (
+    await fetch(`${base}/api/app/sessions`, { headers: auth })
   ).json()
-  assert.equal(disabled.ok, false)
-  assert.match(disabled.error, /开启/)
+  assert.equal(disabledList.ok, false)
+  assert.match(disabledList.error, /开启/)
+  const disabledImport = await (
+    await fetch(`${base}/api/app/import`, { method: 'POST', headers: auth, body: '{"ids":[1]}' })
+  ).json()
+  assert.equal(disabledImport.ok, false)
+  assert.match(disabledImport.error, /开启/)
 
   // 开启但库不存在：错误直接指到路径
   await fetch(`${base}/api/app/config`, {
@@ -234,19 +291,35 @@ test('应用同步 API：状态/配置校验/未开启与缺库时的明确错�
     headers: auth,
     body: JSON.stringify({ enabled: true })
   })
-  const noDb = await (
-    await fetch(`${base}/api/app/sync`, { method: 'POST', headers: auth, body: '{}' })
-  ).json()
+  const noDb = await (await fetch(`${base}/api/app/sessions`, { headers: auth })).json()
   assert.equal(noDb.ok, false)
   assert.match(noDb.error, /路径|不存在|没有找到/)
 
-  const noIds = await (
-    await fetch(`${base}/api/app/select`, {
+  // 指向真实的应用库：列出 → 导入 → 插件会话列表里出现
+  await fetch(`${base}/api/app/config`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ dataDir: appDir, enabled: true })
+  })
+  const listed = await (await fetch(`${base}/api/app/sessions?limit=10`, { headers: auth })).json()
+  assert.equal(listed.ok, true)
+  assert.equal(listed.sessions.length, 1)
+  assert.equal(listed.sessions[0].imported, false)
+
+  const importedResult = await (
+    await fetch(`${base}/api/app/import`, {
       method: 'POST',
       headers: auth,
-      body: JSON.stringify({ ids: [] })
+      body: JSON.stringify({ ids: [appSessionId] })
     })
   ).json()
-  assert.equal(noIds.ok, false)
-  assert.match(noIds.error, /缺少/)
+  assert.equal(importedResult.ok, true)
+  assert.equal(importedResult.imported, 1)
+
+  const sessions = await (await fetch(`${base}/api/sessions?limit=10`, { headers: auth })).json()
+  assert.equal(sessions.sessions.length, 1)
+  assert.equal(sessions.sessions[0].title, 'API 导入')
+
+  const after = await (await fetch(`${base}/api/app/sessions?limit=10`, { headers: auth })).json()
+  assert.equal(after.sessions[0].imported, true)
 })

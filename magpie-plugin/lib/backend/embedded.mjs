@@ -14,8 +14,9 @@ import { localDay, migrate } from './schema.mjs'
 import {
   appDbCandidates,
   inspectAppDb,
-  resolveAppDbPath,
-  syncSessionsToApp
+  listAppSessions,
+  readAppSessions,
+  resolveAppDbPath
 } from './app-sync.mjs'
 import { agentTypeOf } from '../agent-map.mjs'
 import {
@@ -792,7 +793,7 @@ export async function createEmbeddedBackend(options = {}) {
     }
     const rows = all(
       `SELECT s.id, s.title, s.summary, s.started_at, s.last_message_at, s.agent_type, s.message_count,
-              s.app_sync, s.app_synced_at, p.name AS project
+              p.name AS project
          FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
         WHERE ${where.join(' AND ')}
         ORDER BY COALESCE(s.last_message_at, s.started_at, s.updated_at) DESC
@@ -812,9 +813,7 @@ export async function createEmbeddedBackend(options = {}) {
           project: s.project ?? null,
           startedAt: s.started_at ?? null,
           lastMessageAt: s.last_message_at ?? null,
-          messageCount: s.message_count ?? null,
-          appSync: s.app_sync === 1,
-          appSyncedAt: s.app_synced_at ?? null
+          messageCount: s.message_count ?? null
         })),
         null,
         2
@@ -1869,34 +1868,35 @@ export async function createEmbeddedBackend(options = {}) {
     return { ok: true, count: rows.length, ids: rows.map((r) => r.id) }
   }
 
-  // ----- 与 MemorySQL 应用同步 -------------------------------------------
-  // 插件自带库与应用库是两个 SQLite：这里只做「选中会话 → 应用库」的合并。
-  // 是否开启、应用数据目录存 meta（跟 distill.json 的 LLM 设置分开）；
-  // 每场会话是否要同步存在 sessions.app_sync 上，勾选状态不依赖页面内存。
-  function appSyncConfig() {
+  // ----- 从 MemorySQL 应用导入 -------------------------------------------
+  // 桌面应用全量扫描各 agent 自己的存储，而插件只能看到经过 magpie 网关的
+  // 对话，所以方向是「应用库 → 插件库」：页面列出应用里的会话，用户勾选后
+  // 按 (agent_type, external_id) 合并进插件库。只读应用库，从不写它。
+  // 是否开启、应用数据目录存 meta（跟 distill.json 的 LLM 设置分开）。
+  function appImportConfig() {
     const read = (key, fallback = '') => {
       const row = get('SELECT value FROM meta WHERE key = ?', key)
       return row ? String(row.value) : fallback
     }
     return {
-      enabled: read('app_sync_enabled', '0') === '1',
-      dataDir: read('app_sync_data_dir', '')
+      enabled: read('app_import_enabled', '0') === '1',
+      dataDir: read('app_import_data_dir', '')
     }
   }
 
-  function saveAppSyncConfig(config) {
+  function saveAppImportConfig(config) {
     run(
-      "INSERT OR REPLACE INTO meta(key, value) VALUES ('app_sync_enabled', ?)",
+      "INSERT OR REPLACE INTO meta(key, value) VALUES ('app_import_enabled', ?)",
       config.enabled ? '1' : '0'
     )
     run(
-      "INSERT OR REPLACE INTO meta(key, value) VALUES ('app_sync_data_dir', ?)",
+      "INSERT OR REPLACE INTO meta(key, value) VALUES ('app_import_data_dir', ?)",
       config.dataDir || ''
     )
   }
 
-  function setAppSync(args = {}) {
-    const config = appSyncConfig()
+  function setAppImport(args = {}) {
+    const config = appImportConfig()
     if (typeof args.enabled === 'boolean') config.enabled = args.enabled
     if (typeof args.dataDir === 'string') {
       const raw = args.dataDir.trim()
@@ -1905,15 +1905,12 @@ export async function createEmbeddedBackend(options = {}) {
       }
       config.dataDir = raw
     }
-    saveAppSyncConfig(config)
+    saveAppImportConfig(config)
     return { ok: true, ...config }
   }
 
-  async function appSyncStatus() {
-    const config = appSyncConfig()
-    const selected = Number(
-      (get('SELECT count(*) AS n FROM sessions WHERE deleted = 0 AND app_sync = 1') ?? { n: 0 }).n
-    )
+  async function appImportStatus() {
+    const config = appImportConfig()
     const total = Number(
       (get('SELECT count(*) AS n FROM sessions WHERE deleted = 0') ?? { n: 0 }).n
     )
@@ -1922,7 +1919,6 @@ export async function createEmbeddedBackend(options = {}) {
       ok: true,
       enabled: config.enabled,
       dataDir: config.dataDir,
-      selected,
       total,
       defaultPaths: appDbCandidates()
     }
@@ -1937,85 +1933,197 @@ export async function createEmbeddedBackend(options = {}) {
     }
   }
 
-  function setSessionSync(args = {}) {
-    const input = Array.isArray(args.ids) ? args.ids : [args.id]
-    const ids = [...new Set(input.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 500)
-    if (ids.length === 0) return { ok: false, error: '缺少会话 id' }
-    const selected = args.selected !== false
-    const marks = ids.map(() => '?').join(',')
-    const rows = all(`SELECT id FROM sessions WHERE id IN (${marks}) AND deleted = 0`, ...ids)
-    if (rows.length === 0) return { ok: false, error: '会话不存在或已删除' }
-    run(`UPDATE sessions SET app_sync = ? WHERE id IN (${marks})`, selected ? 1 : 0, ...ids)
-    return { ok: true, selected, ids: rows.map((r) => r.id) }
-  }
-
-  async function syncAppSessions(args = {}) {
-    const config = appSyncConfig()
-    if (!config.enabled) return { ok: false, error: '先在页面上开启「同步到 MemorySQL 应用」' }
+  async function listAppImportSessions(args = {}) {
+    const config = appImportConfig()
+    if (!config.enabled) return { ok: false, error: '先在页面上开启「从 MemorySQL 应用导入」' }
     const resolved = resolveAppDbPath(config.dataDir)
     if (resolved.error) return { ok: false, error: resolved.error }
-    const wanted = Array.isArray(args.ids)
-      ? [...new Set(args.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 500)
-      : []
-    const rows = wanted.length
-      ? all(
-          `SELECT s.*, p.path AS project_path, p.name AS project_name
-             FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
-            WHERE s.id IN (${wanted.map(() => '?').join(',')}) AND s.deleted = 0`,
-          ...wanted
-        )
-      : all(
-          `SELECT s.*, p.path AS project_path, p.name AS project_name
-             FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
-            WHERE s.deleted = 0 AND s.app_sync = 1
-            ORDER BY s.id`
-        )
-    if (rows.length === 0) {
-      return { ok: true, synced: 0, failed: 0, results: [], message: '没有勾选任何会话' }
-    }
-    const sessions = rows.map((row) => ({
-      id: row.id,
-      agentType: row.agent_type,
-      externalId: row.external_id,
-      title: row.title,
-      summary: row.summary,
-      cwd: row.cwd,
-      projectPath: row.project_path,
-      projectName: row.project_name,
-      startedAt: row.started_at,
-      endedAt: row.ended_at,
-      lastMessageAt: row.last_message_at,
-      rawPath: row.raw_path,
-      messages: all(
-        'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? ORDER BY seq',
-        row.id
-      ).map((m) => ({
-        seq: m.seq,
-        role: m.role,
-        content: m.content,
-        ts: m.ts,
-        toolName: m.tool_name
-      }))
-    }))
-    const out = await syncSessionsToApp({ dbPath: resolved.path, sessions })
+    const project = typeof args.project === 'string' ? args.project.trim() : ''
+    const cwd = typeof args.cwd === 'string' ? args.cwd.trim() : ''
+    const agent = typeof args.agent === 'string' ? args.agent.trim() : ''
+    const out = await listAppSessions({
+      dbPath: resolved.path,
+      project: project || cwd,
+      agent,
+      q: args.q,
+      limit: args.limit,
+      offset: args.offset
+    })
     if (!out.ok) return out
-    const now = Date.now()
-    for (const result of out.results) {
-      if (result.ok) run('UPDATE sessions SET app_synced_at = ? WHERE id = ?', now, result.id)
+    // 已导入：插件库里已有同一 (agent_type, external_id)；再导入只做合并。
+    const sessions = out.sessions.map((session) => {
+      const existing = session.agent
+        ? get(
+            'SELECT id, message_count FROM sessions WHERE agent_type = ? AND external_id = ? AND deleted = 0',
+            session.agent,
+            session.externalId
+          )
+        : undefined
+      return {
+        ...session,
+        imported: Boolean(existing),
+        pluginId: existing?.id ?? null,
+        pluginMessages: existing?.message_count ?? 0
+      }
+    })
+    return { ...out, dbPath: resolved.path, sessions }
+  }
+
+  function importOneAppSession(session) {
+    const agent = String(session.agent ?? '').trim()
+    const externalId = String(session.externalId ?? '').trim()
+    if (!agent || !externalId) {
+      return { appId: session.appId, ok: false, error: '应用会话缺少 agent/external_id' }
     }
-    const synced = out.results.filter((r) => r.ok).length
+    const messages = Array.isArray(session.messages) ? session.messages : []
+    const projectId = session.projectPath
+      ? ensureProject(session.projectPath)
+      : session.cwd
+        ? ensureProject(projectRootFor(session.cwd))
+        : null
+    const existing = get(
+      `SELECT id, title, summary, message_count, tool_call_count, last_message_at, raw_path
+         FROM sessions WHERE agent_type = ? AND external_id = ?`,
+      agent,
+      externalId
+    )
+    const firstUser = messages.find((m) => m.role === 'user')?.content ?? ''
+    const title =
+      session.title || existing?.title || firstLine(firstUser) || externalId
+    const summary = session.summary || existing?.summary || ''
+    let lastMessageAt = Number(existing?.last_message_at ?? 0) || 0
+    for (const message of messages) {
+      const ts = Number(message.ts)
+      if (Number.isFinite(ts) && ts > lastMessageAt) lastMessageAt = ts
+    }
+    const fromApp = Number(session.lastMessageAt)
+    if (Number.isFinite(fromApp) && fromApp > lastMessageAt) lastMessageAt = fromApp
+    const fallbackEnded = Number(session.endedAt)
+    if (lastMessageAt === 0 && Number.isFinite(fallbackEnded) && fallbackEnded > 0) {
+      lastMessageAt = fallbackEnded
+    }
+    lastMessageAt = lastMessageAt > 0 ? Math.floor(lastMessageAt) : null
+    const now = Date.now()
+
+    const result = db.tx(() => {
+      let id
+      let outcome
+      let finalCount
+      if (existing) {
+        id = existing.id
+        const stored = all(
+          'SELECT seq, role, content FROM session_messages WHERE session_id = ? ORDER BY seq',
+          id
+        )
+        // 应用是全量扫描，通常更全；只在「插件已有内容是应用内容的前缀」时
+        // 追加尾部。内容分叉时保留插件原文（绝不因为导入删除已存历史）。
+        const prefixOK =
+          stored.length <= messages.length &&
+          stored.every(
+            (m, i) => m.role === messages[i]?.role && m.content === messages[i]?.content
+          )
+        if (messages.length > stored.length && prefixOK) {
+          insertMessages(id, messages.slice(stored.length), stored.length)
+          outcome = 'merged'
+        } else if (messages.length > stored.length) {
+          outcome = 'kept-divergent'
+        } else {
+          outcome = 'kept'
+        }
+        const counts = get(
+          "SELECT count(*) AS n, sum(CASE WHEN role = 'tool' THEN 1 ELSE 0 END) AS tools FROM session_messages WHERE session_id = ?",
+          id
+        )
+        finalCount = Number(counts?.n ?? 0)
+        const rawPath =
+          outcome === 'merged'
+            ? session.rawPath || existing.raw_path || `memorysql-app:${agent}`
+            : existing.raw_path ?? session.rawPath ?? `memorysql-app:${agent}`
+        run(
+          `UPDATE sessions SET project_id = COALESCE(?, project_id), cwd = COALESCE(?, cwd),
+             started_at = COALESCE(?, started_at), ended_at = COALESCE(?, ended_at),
+             last_message_at = ?, title = ?, summary = ?, raw_path = ?,
+             message_count = ?, tool_call_count = ?, updated_at = ?, deleted = 0
+           WHERE id = ?`,
+          projectId,
+          session.cwd ?? null,
+          Number.isFinite(Number(session.startedAt)) && session.startedAt > 0
+            ? Math.floor(Number(session.startedAt))
+            : null,
+          Number.isFinite(Number(session.endedAt)) && session.endedAt > 0
+            ? Math.floor(Number(session.endedAt))
+            : null,
+          lastMessageAt,
+          title,
+          summary,
+          rawPath,
+          finalCount,
+          Number(counts?.tools ?? 0),
+          now,
+          id
+        )
+      } else {
+        const toolCalls = messages.filter((m) => m.role === 'tool').length
+        id = Number(
+          run(
+            `INSERT INTO sessions (agent_type, external_id, project_id, cwd, started_at, ended_at,
+               last_message_at, title, summary, raw_path, message_count, tool_call_count, updated_at, deleted)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+            agent,
+            externalId,
+            projectId,
+            session.cwd ?? null,
+            Number.isFinite(Number(session.startedAt)) && session.startedAt > 0
+              ? Math.floor(Number(session.startedAt))
+              : null,
+            Number.isFinite(Number(session.endedAt)) && session.endedAt > 0
+              ? Math.floor(Number(session.endedAt))
+              : null,
+            lastMessageAt,
+            title,
+            summary,
+            session.rawPath || `memorysql-app:${agent}`,
+            messages.length,
+            toolCalls,
+            now
+          ).lastInsertRowid
+        )
+        insertMessages(id, messages, 0)
+        outcome = 'imported'
+        finalCount = messages.length
+      }
+      return { appId: session.appId, ok: true, pluginId: id, outcome, messages: finalCount }
+    })
+    return result
+  }
+
+  async function importAppSessions(args = {}) {
+    const config = appImportConfig()
+    if (!config.enabled) return { ok: false, error: '先在页面上开启「从 MemorySQL 应用导入」' }
+    const resolved = resolveAppDbPath(config.dataDir)
+    if (resolved.error) return { ok: false, error: resolved.error }
+    const out = await readAppSessions({ dbPath: resolved.path, ids: args.ids })
+    if (!out.ok) return out
+    const results = []
+    for (const session of out.sessions) {
+      try {
+        results.push(importOneAppSession(session))
+      } catch (err) {
+        results.push({
+          appId: session.appId,
+          ok: false,
+          error: String(err?.message ?? err).slice(0, 300)
+        })
+      }
+    }
+    const imported = results.filter((r) => r.ok).length
     return {
       ok: true,
-      synced,
-      failed: out.results.length - synced,
+      imported,
+      failed: results.length - imported,
+      missing: out.missing,
       dbPath: resolved.path,
-      results: out.results.map((r) => ({
-        id: r.id,
-        ok: r.ok,
-        outcome: r.outcome,
-        messages: r.messages,
-        error: r.error
-      }))
+      results
     }
   }
 
@@ -2920,10 +3028,10 @@ Leave out anything you would not change. If nothing should change, answer {}.`
     removeMemories,
     pinMemory,
     deleteSessions,
-    setSessionSync,
-    appSyncStatus,
-    setAppSync,
-    syncAppSessions,
+    appImportStatus,
+    setAppImport,
+    listAppImportSessions,
+    importAppSessions,
     distillState,
     setDistill,
     runDistill,

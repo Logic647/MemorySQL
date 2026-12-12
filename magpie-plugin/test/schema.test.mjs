@@ -14,8 +14,6 @@ test('migrate 自愈：版本号已是 2 但缺 v2 列时补齐', async (t) => {
   const columns = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name)
   assert.ok(columns('sessions').includes('distilled_at'))
   assert.ok(columns('sessions').includes('distilled_count'))
-  assert.ok(columns('sessions').includes('app_sync'))
-  assert.ok(columns('sessions').includes('app_synced_at'))
   assert.ok(columns('memories').includes('source_session_id'))
   assert.ok(columns('memories').includes('why'))
   assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name='project_digests'").get())
@@ -28,7 +26,7 @@ test('migrate 幂等：新库跑两次不报错', async (t) => {
   migrate(db)
   assert.equal(
     db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value,
-    '5'
+    '4'
   )
   assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name='memory_stats'").get())
   assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name='tidy_changes'").get())

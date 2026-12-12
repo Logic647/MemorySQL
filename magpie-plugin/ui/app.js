@@ -13,6 +13,8 @@ const state = {
   distill: null,
   activity: { days: 7, data: null, open: null },
   app: null,
+  appList: { sessions: [], total: 0, loading: false, error: '', filteredBy: 'all', all: false },
+  appPicked: new Set(),
   poll: 0
 }
 
@@ -1050,7 +1052,8 @@ async function loadTab() {
       setGenerateVisible(false)
       const qs = new URLSearchParams({ project, limit: '30' })
       if (state.agent) qs.set('agent', state.agent)
-      await loadAppSync()
+      await loadAppStatus()
+      await loadAppSessions()
       const data = await api(`api/sessions?${qs.toString()}`)
       renderSessions(data.sessions)
       return
@@ -1067,9 +1070,11 @@ async function loadTab() {
   }
 }
 
-// ----- 与应用同步 ----------------------------------------------------------
+// ----- 从 MemorySQL 应用导入 ------------------------------------------------
+// 桌面应用全量扫描各 agent 自己的存储；插件只能看到经过 magpie 网关的会话。
+// 页面列出应用库里当前项目的会话，勾选后合并进插件库（只读应用库，不写它）。
 
-async function loadAppSync() {
+async function loadAppStatus() {
   if (state.backend !== 'embedded') {
     state.app = null
     return
@@ -1082,34 +1087,70 @@ async function loadAppSync() {
 }
 
 function appLine(app) {
-  if (!app) return '读取同步状态…'
+  if (!app) return '读取应用状态…'
   if (!app.enabled) return '未开启'
   if (!app.available) return '已开启 · 未找到应用数据库'
-  const bits = [`应用里 ${app.app?.sessions ?? 0} 场会话`, `已勾选 ${app.selected}/${app.total}`]
-  if (app.dbPath) bits.push(app.dbPath)
-  return bits.join(' · ')
+  return `应用里 ${app.app?.sessions ?? 0} 场会话 · 插件里 ${app.total ?? 0} 场`
 }
 
-function renderAppSyncBar() {
+async function loadAppSessions() {
+  state.appList.sessions = []
+  state.appList.error = ''
+  state.appList.filteredBy = 'all'
+  if (!state.app?.enabled || !state.app?.available) return
+  state.appList.loading = true
+  try {
+    const qs = new URLSearchParams({ limit: '50' })
+    const project = state.appList.all ? '' : projectArg()
+    if (project) qs.set('project', project)
+    if (state.agent) qs.set('agent', state.agent)
+    const data = await api(`api/app/sessions?${qs.toString()}`)
+    state.appList.sessions = Array.isArray(data.sessions) ? data.sessions : []
+    state.appList.filteredBy = data.filteredBy || 'all'
+    state.appList.total = data.total ?? state.appList.sessions.length
+  } catch (err) {
+    state.appList.error = err.message
+  } finally {
+    state.appList.loading = false
+  }
+  // 丢掉已不在列表里的勾选
+  const visible = new Set(state.appList.sessions.map((session) => session.appId))
+  for (const id of [...state.appPicked]) if (!visible.has(id)) state.appPicked.delete(id)
+}
+
+function refreshAppSessions() {
+  void (async () => {
+    await loadAppSessions()
+    await loadTab()
+  })()
+}
+
+function renderAppImportPanel() {
   const app = state.app
   const box = el('section', 'app-sync')
   const head = el('div', 'app-sync-head')
 
   const switchLabel = el('label', 'switch')
-  switchLabel.title = '打开后，可以把下面勾选的会话同步到本机 MemorySQL 应用'
+  switchLabel.title = '打开后可以浏览应用里的会话，勾选导入到插件库'
   const toggle = document.createElement('input')
   toggle.type = 'checkbox'
-  toggle.id = 'appSyncOn'
+  toggle.id = 'appImportOn'
   toggle.checked = Boolean(app?.enabled)
-  toggle.addEventListener('change', () => void saveAppSync({ enabled: toggle.checked }))
+  toggle.addEventListener('change', () => void saveAppImport({ enabled: toggle.checked }))
   switchLabel.append(toggle, el('span'))
 
   const who = el('div', 'who')
-  who.append(el('strong', '', '同步到 MemorySQL 应用'))
+  who.append(el('strong', '', '从 MemorySQL 应用导入'))
   const line = el('span', 'sub', appLine(app))
-  line.title = app?.error || '会话会合并进应用的 memory.db；不会改动应用里已有的其他会话'
+  line.title = app?.error || '应用全量扫描各 agent；勾选的会话会合并进插件库，不会改动应用库'
   who.append(line)
   head.append(switchLabel, who)
+
+  const refresh = el('button', 'ghost', '刷新')
+  refresh.type = 'button'
+  refresh.disabled = !app?.enabled || !app?.available
+  refresh.addEventListener('click', () => refreshAppSessions())
+  head.append(refresh)
   box.append(head)
 
   const actions = el('div', 'app-sync-actions')
@@ -1121,72 +1162,161 @@ function renderAppSyncBar() {
   dir.title = '填 MemorySQL 应用的数据目录（含 memory.db）或 memory.db 的完整路径；留空自动检测'
   const save = el('button', 'ghost', '保存路径')
   save.type = 'button'
-  save.addEventListener('click', () => void saveAppSync({ dataDir: dir.value.trim() }))
-  const run = el('button', 'primary', '同步所选会话')
-  run.type = 'button'
-  run.disabled = !app?.enabled || !app?.available
-  run.addEventListener('click', () => void runAppSync(run))
-  actions.append(dir, save, run)
+  save.addEventListener('click', () => void saveAppImport({ dataDir: dir.value.trim() }))
+  const importBtn = el(
+    'button',
+    'primary',
+    `导入所选${state.appPicked.size ? `（${state.appPicked.size}）` : ''}`
+  )
+  importBtn.type = 'button'
+  importBtn.id = 'appImportRun'
+  importBtn.disabled = !app?.enabled || !app?.available || state.appPicked.size === 0
+  importBtn.addEventListener('click', () => void importPickedAppSessions(importBtn))
+  actions.append(dir, save, importBtn)
   box.append(actions)
 
   if (!app?.available) {
-    box.append(el('p', 'muted hint', app?.error || '没有找到 MemorySQL 应用数据库（应用还没打开过时不会建库）'))
+    box.append(
+      el('p', 'muted hint', app?.error || '没有找到 MemorySQL 应用数据库（应用还没打开过时不会建库）')
+    )
+    return box
   }
+  if (!app?.enabled) {
+    box.append(el('p', 'muted hint', '打开上面的开关后，列出应用里的会话。'))
+    return box
+  }
+  if (state.appList.loading) {
+    box.append(el('p', 'muted hint', '正在读取应用里的会话…'))
+    return box
+  }
+  if (state.appList.error) {
+    box.append(el('p', 'muted hint err', state.appList.error))
+    return box
+  }
+
+  const sessions = state.appList.sessions
+  if (sessions.length === 0) {
+    box.append(
+      el(
+        'p',
+        'muted hint',
+        state.appList.all ? '应用里没有符合条件的会话。' : '这个项目在应用里没有匹配到会话。'
+      )
+    )
+    if (!state.appList.all) {
+      const allBtn = el('button', 'ghost', '看全部项目')
+      allBtn.type = 'button'
+      allBtn.addEventListener('click', () => {
+        state.appList.all = true
+        refreshAppSessions()
+      })
+      box.append(allBtn)
+    }
+    return box
+  }
+
+  const list = el('div', 'app-list')
+  for (const session of sessions) list.append(renderAppSessionRow(session))
+  box.append(list)
+
+  const foot = el('div', 'app-sync-foot')
+  foot.append(
+    el(
+      'span',
+      'muted',
+      state.appList.all
+        ? `最近 ${sessions.length} 场（全部项目）`
+        : `最近 ${sessions.length} 场（当前项目）`
+    )
+  )
+  if (!state.appList.all && state.appList.filteredBy === 'name-like') {
+    foot.append(el('span', 'muted', '按项目名近似匹配'))
+  }
+  if (!state.appList.all) {
+    const allBtn = el('button', 'link', '看全部项目')
+    allBtn.type = 'button'
+    allBtn.addEventListener('click', () => {
+      state.appList.all = true
+      refreshAppSessions()
+    })
+    foot.append(allBtn)
+  }
+  box.append(foot)
   return box
 }
 
-async function saveAppSync(body) {
+function renderAppSessionRow(session) {
+  const row = el('label', 'app-row')
+  const cb = document.createElement('input')
+  cb.type = 'checkbox'
+  cb.checked = state.appPicked.has(session.appId)
+  cb.title = '勾选后点「导入所选」合并进插件库；已导入的再导入会补全消息'
+  cb.addEventListener('change', () => {
+    if (cb.checked) state.appPicked.add(session.appId)
+    else state.appPicked.delete(session.appId)
+    const btn = $('#appImportRun')
+    if (btn) {
+      btn.textContent = `导入所选${state.appPicked.size ? `（${state.appPicked.size}）` : ''}`
+      btn.disabled = state.appPicked.size === 0
+    }
+  })
+  const body = el('span', 'app-row-body')
+  body.append(el('strong', '', session.title || `应用会话 #${session.appId}`))
+  const bits = [
+    `#${session.appId}`,
+    session.agent || '?',
+    fmtDay(session.lastMessageAt || session.startedAt),
+    `${session.messageCount ?? 0} 条`
+  ]
+  if (session.isSubagent) bits.push('子代理')
+  if (session.projectName && state.appList.all) bits.push(session.projectName)
+  body.append(el('span', 'app-row-meta', bits.filter(Boolean).join(' · ')))
+  row.append(cb, body)
+  if (session.imported) {
+    const complete = Number(session.pluginMessages || 0) >= Number(session.messageCount || 0)
+    row.append(el('span', 'app-badge', complete ? '已导入' : '已导入 · 可补全'))
+  }
+  return row
+}
+
+async function saveAppImport(body) {
   try {
     await api('api/app/config', { method: 'POST', body })
-    await loadAppSync()
+    await loadAppStatus()
     await loadTab()
     notice('')
   } catch (err) {
-    notice(`应用同步设置失败：${err.message}`)
+    notice(`应用导入设置失败：${err.message}`)
   }
 }
 
-async function runAppSync(button) {
+async function importPickedAppSessions(button) {
+  const ids = [...state.appPicked]
+  if (ids.length === 0) return
   if (button) {
     button.disabled = true
-    button.textContent = '同步中…'
+    button.textContent = '导入中…'
   }
   try {
-    const data = await api('api/app/sync', { method: 'POST', body: {} })
+    const data = await api('api/app/import', { method: 'POST', body: { ids } })
     const failed = data.failed || 0
-    const n = data.synced || 0
+    const n = data.imported || 0
     if (failed) {
       const first = (data.results || []).find((r) => r.error)
-      notice(`已同步 ${n} 场，${failed} 场失败：${first?.error || '未知错误'}`)
+      notice(`已导入 ${n} 场，${failed} 场失败：${first?.error || '未知错误'}`)
     } else {
-      notice(`已同步 ${n} 场会话到 MemorySQL 应用。`)
+      notice(`已从应用导入 ${n} 场会话（已合并进插件库）。`)
     }
-    await loadAppSync()
+    state.appPicked.clear()
+    await loadAppStatus()
     await loadTab()
+    void loadProjects()
   } catch (err) {
-    notice(`同步失败：${err.message}`)
+    notice(`导入失败：${err.message}`)
     if (button) {
       button.disabled = false
-      button.textContent = '同步所选会话'
+      button.textContent = '导入所选'
     }
-  }
-}
-
-async function toggleAppSync(id, selected) {
-  try {
-    await api('api/app/select', { method: 'POST', body: { ids: [id], selected } })
-    if (selected && state.app?.enabled) {
-      const data = await api('api/app/sync', { method: 'POST', body: { ids: [id] } })
-      if (data.failed) {
-        const first = (data.results || []).find((r) => r.error)
-        notice(`会话 #${id} 同步失败：${first?.error || '未知错误'}`)
-      }
-    }
-    await loadAppSync()
-    await loadTab()
-  } catch (err) {
-    notice(`同步失败：${err.message}`)
-    await loadTab()
   }
 }
 
@@ -1194,7 +1324,7 @@ function renderSessions(sessions) {
   const body = $('#detailBody')
   const wrap = el('div', 'sessions')
   const list = Array.isArray(sessions) ? sessions : []
-  if (state.backend === 'embedded') wrap.append(renderAppSyncBar())
+  if (state.backend === 'embedded') wrap.append(renderAppImportPanel())
   for (const session of list) {
     const row = el('div', 'session-row')
     const btn = el('button', 'session')
@@ -1211,27 +1341,6 @@ function renderSessions(sessions) {
     btn.append(title, meta)
     btn.addEventListener('click', () => void openSession(session.id, session.title))
     row.append(btn)
-
-    if (state.backend === 'embedded') {
-      const pick = el('label', 'check app-pick')
-      const cb = document.createElement('input')
-      cb.type = 'checkbox'
-      cb.checked = session.appSync === true
-      cb.disabled = !state.app?.enabled
-      cb.title = '勾选后把这会话同步到 MemorySQL 应用（勾选即同步；取消勾选不会删除应用里已有的副本）'
-      const stateText = el(
-        'span',
-        'app-sync-state',
-        cb.checked
-          ? session.appSyncedAt
-            ? `已同步 ${ago(session.appSyncedAt)}`
-            : '待同步'
-          : ''
-      )
-      cb.addEventListener('change', () => void toggleAppSync(session.id, cb.checked))
-      pick.append(cb, stateText)
-      row.append(pick)
-    }
 
     const sure = state.sess.removing === session.id
     row.append(
@@ -1256,7 +1365,7 @@ function renderSessions(sessions) {
   }
   if (list.length === 0) {
     wrap.append(
-      el('p', 'muted', '这个项目还没有会话。agent 经 magpie 网关跑一轮后，对话会自动回写到这里。')
+      el('p', 'muted', '这个项目还没有会话。agent 经 magpie 网关跑一轮后会自动回写；也可以从上面的「从 MemorySQL 应用导入」里勾选。')
     )
   }
   body.replaceChildren(wrap)
