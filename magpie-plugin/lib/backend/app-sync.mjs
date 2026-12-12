@@ -52,6 +52,14 @@ function appReadTarget(dbPath, cacheDir) {
     const hasJournal = fs.existsSync(`${dbPath}-journal`)
     if (hasJournal) fs.copyFileSync(`${dbPath}-journal`, `${target}-journal`)
     fs.writeFileSync(metaFile, JSON.stringify({ stamp, at: Date.now() }))
+    // copyFileSync 保留源文件的 mode（应用库常见 0644）；快照里统一收紧到 0600。
+    for (const suffix of ['', '-wal', '-journal']) {
+      try {
+        fs.chmodSync(`${target}${suffix}`, 0o600)
+      } catch {
+        /* Windows 不认 POSIX 权限位 */
+      }
+    }
   }
   return {
     path: target,

@@ -165,7 +165,7 @@ magpie plugin dump     # 看钩子/选项
 
 `page/index.html` 是「带路页」：magpie 的插件页面在 sandbox 里（`connect-src 'none'`），
 所以它只负责接住 agent 行菜单的 action，然后把框架导航到插件自己的本地服务
-（`127.0.0.1:<pagePort>`，默认 3493）。真正的 UI 由 `service.mjs` 提供：
+（`127.0.0.1:<pagePort>`，默认 3517）。真正的 UI 由 `service.mjs` 提供：
 
 - 记忆：状态分段、搜索、作用域、添加/编辑/确认/归档/删除/置顶、多行展开
 - 记忆活动：7 / 30 天的新增、召回率、更新率、清理率、注入趋势
@@ -207,7 +207,7 @@ CORS，别的站点就算嵌一个 sandbox 也读不到 token，不能直连 loo
 | `skipSubagents` | `true` | 跳过子代理请求 |
 | `recallRemote` | `false` | 远程/网关密钥请求也注入 |
 | `captureRemote` | `false` | 远程/网关密钥请求也回写 |
-| `pagePort` | `3493` | 页面服务端口 |
+| `pagePort` | `3517` | 页面服务端口 |
 | `port` / `endpoint` | `8642` / `""` | 仅 `backend: "app"`：MemorySQL MCP 端口/显式端点 |
 
 ### 什么时候用 `backend: "app"`

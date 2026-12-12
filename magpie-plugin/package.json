@@ -61,7 +61,7 @@
       "skipSubagents": true,
       "recallRemote": false,
       "captureRemote": false,
-      "pagePort": 3493
+      "pagePort": 3517
     },
     "page": {
       "title": "MemorySQL",
@@ -73,7 +73,7 @@
       "file": "page/index.html",
       "icon": "page/icon.png",
       "service": {
-        "port": 3493,
+        "port": 3517,
         "option": "pagePort"
       }
     },

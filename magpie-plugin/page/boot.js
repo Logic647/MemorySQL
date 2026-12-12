@@ -11,7 +11,7 @@
       })
     }
     const options = await magpie.options.get().catch(() => ({}))
-    const port = Number(options?.pagePort) || 3493
+    const port = Number(options?.pagePort) || 3517
     // action 在页面 hello 之后才投递；没点菜单项时也不至于等太久
     if (!agent) await new Promise((resolve) => setTimeout(resolve, 500))
     // magpie web 里 127.0.0.1 是浏览器自己的电脑：优先用桥接给的服务地址
@@ -29,6 +29,6 @@
     const query = agent ? `?agent=${encodeURIComponent(agent)}` : ''
     location.replace(`${base}${query}`)
   } catch {
-    location.replace('http://127.0.0.1:3493/')
+    location.replace('http://127.0.0.1:3517/')
   }
 })()

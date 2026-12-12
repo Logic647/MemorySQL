@@ -20,8 +20,13 @@ async function loadDriver() {
 export async function openDatabase(file, options = {}) {
   const readonly = options.readonly === true
   const { Database, bun } = await loadDriver()
-  // bun:sqlite 只认 readonly 且会对拼错的键抛错，node:sqlite 用 readOnly。
-  const db = new Database(file, readonly ? (bun ? { readonly: true } : { readOnly: true }) : {})
+  // bun:sqlite 只认 readonly/create 且会对拼错的键抛错，node:sqlite 用 readOnly。
+  // Bun 1.4.2（magpie 打包的版本）打开读写库时必须带 SQLITE_OPEN_CREATE，
+  // 传 {} 会报 "flags must include SQLITE_OPEN_READONLY or SQLITE_OPEN_READWRITE"。
+  const db = new Database(
+    file,
+    readonly ? (bun ? { readonly: true } : { readOnly: true }) : bun ? { create: true } : {}
+  )
   if (!readonly) db.exec('PRAGMA foreign_keys = ON')
   // magpie 的 app / CLI 宿主可能同时开着同一个库；写锁等 5 秒再报错。
   // 只读连接不该为了等锁把共享宿主卡住：默认 500ms。

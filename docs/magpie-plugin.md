@@ -84,7 +84,7 @@ magpie tool server /mcp/magpie/tools ──► backend.call('memory_*')
         │ tools/call
 agent 的 MCP 客户端
 
-magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3493 ──► backend
+magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3517 ──► backend
 ```
 
 ### 3.1 后端抽象
@@ -427,6 +427,10 @@ schema 一改就漂移。app 模式走 MCP 契约；embedded 模式用自己的�
   逐场导入并在场间让出事件循环，单场消息上限 5000；⑤文件权限测试补 mock llm，
   不再访问真实网关；⑥`startService` 的 ready 失败内部消化、监听只挂一份；README
   包名、smoke 的 node:test 兼容。收尾：Node / Bun 均 **62 pass + 1 skip**。
+- **CI 修复**：Bun 1.4.2(magpie 自带版本)打开读写库要 `{create:true}`（`{}` 会
+  `SQLITE_MISUSE`）；社区 registry 里 `magpie-council-plugin` 已占 3493，默认页端口
+  3493 → **3517**；smoke 的 fetch 替换移进 try/finally；快照副本 chmod 0600；
+  macOS agents 缓存路径补 `~/Library/Caches`。
 
 2026-12-05（端口修复，0.7.2）：
 

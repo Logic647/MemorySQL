@@ -4,6 +4,23 @@
 
 ---
 
+## 2026-12-12 · magpie 插件 0.8.0：CI 修复（Bun 1.4.2 / 端口 3517）
+
+- **Bun 1.4.2**：magpie 自带的 bun 打开读写库必须带 `{create:true}`，传 `{}` 会报
+  `SQLITE_MISUSE: flags must include SQLITE_OPEN_READONLY or SQLITE_OPEN_READWRITE`。
+  `sqlite.mjs` 按驱动分支传参（Bun 读写 `{create:true}`、只读 `{readonly:true}`；
+  Node 读写 `{}`、只读 `{readOnly:true}`）。
+- **端口**：社区 registry 里 `magpie-council-plugin` 已占 3493 → 默认页面端口改
+  **3517**（`service.mjs` / `page/boot.js` / `package.json` / README / 设计文档）；
+  `scripts/check.mjs` 通过，`listed.mjs` 未再报端口冲突。
+- **测试隔离**：`smoke.test.mjs` 的 `globalThis.fetch` 替换移进 try/finally ——
+  `bun test` 单进程跑所有文件，之前它失败会把后面的 `service.test` 带红。
+- **非阻塞项**：应用库快照副本 `chmod 0600`（`copyFileSync` 会保留源 mode）；
+  `detectedAgents` 补 macOS `~/Library/Caches/magpie/agents-state.json`。
+- 验证：Bun 1.4.5 / Node 均 **62 pass + 1 skip**；`check.mjs` ✓。
+
+---
+
 ## 2026-12-12 · magpie 插件 0.8.0：第二轮 review 修复（只读/续写/跨平台测试）
 
 yetone 复审 `e8b52938`，3 must / 2 should / 3 nit，逐条修复：

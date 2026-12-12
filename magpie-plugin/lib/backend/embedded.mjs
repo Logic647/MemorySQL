@@ -118,13 +118,22 @@ function resolveDataDir(options) {
 function detectedAgents(options = {}) {
   let list = options.agentsState
   if (!Array.isArray(list)) {
-    const base = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache')
-    try {
-      const raw = JSON.parse(fs.readFileSync(path.join(base, 'magpie', 'agents-state.json'), 'utf8'))
-      list = raw?.state?.agents
-    } catch {
-      list = []
+    // magpie 的缓存不是各平台同路径：Linux 走 XDG，macOS 在 ~/Library/Caches。
+    const bases = []
+    if (process.env.XDG_CACHE_HOME) bases.push(process.env.XDG_CACHE_HOME)
+    bases.push(path.join(os.homedir(), '.cache'))
+    if (process.platform === 'darwin') bases.push(path.join(os.homedir(), 'Library', 'Caches'))
+    list = []
+    for (const base of bases) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(base, 'magpie', 'agents-state.json'), 'utf8'))
+        list = raw?.state?.agents
+        if (Array.isArray(list)) break
+      } catch {
+        /* try the next candidate */
+      }
     }
+    if (!Array.isArray(list)) list = []
   }
   if (!Array.isArray(list)) return []
   const out = []
