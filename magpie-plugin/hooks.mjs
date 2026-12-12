@@ -35,7 +35,8 @@ function clamp(value, fallback, min, max) {
 }
 
 function normalize(options = {}, defaultCapture = false) {
-  const gatewayTimeoutMs = clamp(options.gatewayTimeoutMs, DEFAULT_GATEWAY_TIMEOUT, 300, 30_000)
+  // 文档口径：gatewayTimeoutMs 取 100–30000 毫秒（默认 1s 由宿主给）。
+  const gatewayTimeoutMs = clamp(options.gatewayTimeoutMs, DEFAULT_GATEWAY_TIMEOUT, 100, 30_000)
   return {
     backend: options.backend === 'app' ? 'app' : 'embedded',
     port: clamp(options.port, 8642, 1, 65535),
@@ -45,12 +46,10 @@ function normalize(options = {}, defaultCapture = false) {
     capture: options.capture === undefined ? defaultCapture : options.capture === true,
     maxBytes: clamp(options.maxBytes, DEFAULT_MAX_BYTES, 512, 16_000),
     gatewayTimeoutMs,
-    // 没显式配置时按 magpie 的 1s 默认预算留 250ms；显式配置时按配置算。
-    // 本地 MCP 查询通常几十毫秒，超时就 fail open。
-    timeoutMs:
-      options.gatewayTimeoutMs === undefined
-        ? Math.min(750, gatewayTimeoutMs - 250)
-        : Math.max(200, gatewayTimeoutMs - 250),
+    // 钩子预算由宿主按 gatewayTimeoutMs 计（默认 1s）。本地 MCP 查询通常
+    // 几十毫秒，留 50ms 余量后取不超过 750ms，超时就 fail open；显式配到
+    // 100ms 时也只有 50ms 可用，不能反而超过宿主预算。
+    timeoutMs: Math.min(750, Math.max(50, gatewayTimeoutMs - 50)),
     skipAgents: skipSet(options.skipAgents),
     skipSubagents: options.skipSubagents !== false,
     recallRemote: options.recallRemote === true,

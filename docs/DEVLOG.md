@@ -28,6 +28,13 @@
   [#2378](https://github.com/magpie-community/plugins/pull/2378) 重开（基于最新
   `main` 425b12b，只含 `packages/memorysql` + README/registry）；`check.mjs`、
   `bumped`、`bun test` 均过，CI 仍等维护者批准首次贡献者的 workflow。
+- **规范复核(usemagpie `/docs/zh/plugins`)**：①`magpie.summary` 原 en 481 / zh 457
+  字节，超过每语言 300 字节上限会被 magpie 直接忽略 → 收紧到 **206 / 280 字节**（单行）；
+  ②`gatewayTimeoutMs` 下限从 300ms 对齐文档的 **100ms**，内部 fetch 超时改为
+  `min(750, max(50, budget-50))`，显式配 100ms 时不会再超出宿主钩子预算；
+  其余逐项核对通过：入口只导出插件函数、页面脚本全为文件（无内联）、
+  `page.service.option` 已声明 `pagePort`、`actions` 的 id/menu/数量合规、
+  图标 10KB（<1MB）、package 无 postinstall、工具经 `tool` 钩子暴露。
 
 ---
 
