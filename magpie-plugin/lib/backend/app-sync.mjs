@@ -249,11 +249,17 @@ export async function listAppSessions({
     const projectText = String(project ?? '').trim()
     if (!projectText) return run([], [], 'all')
     if (path.isAbsolute(projectText)) {
-      const sql =
-        process.platform === 'win32'
-          ? 'p.path = ? COLLATE NOCASE'
-          : 'p.path = ?'
-      return run([sql], [projectText], 'project')
+      // Windows 上插件记的路径可能是 `/`，应用里是 `\`：两种写法都算同一个项目。
+      if (process.platform === 'win32') {
+        return run(
+          [
+            "(p.path = ? COLLATE NOCASE OR REPLACE(p.path, '/', '\\') = REPLACE(?, '/', '\\') COLLATE NOCASE)"
+          ],
+          [projectText, projectText],
+          'project'
+        )
+      }
+      return run(['p.path = ?'], [projectText], 'project')
     }
     const exact = run(['p.name = ?'], [projectText], 'project')
     if (exact.sessions.length > 0 || exact.total > 0) return exact
