@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -72,10 +73,10 @@ CREATE TABLE sessions (
 `
 
 // 应用库的最小可读形状（v9）。legacy=true 时模拟旧版应用：只有 v1 的列。
-async function makeAppDb(dir, { legacy = false } = {}) {
+async function makeAppDb(dir, { legacy = false, journalMode } = {}) {
   const file = path.join(dir, 'data', 'memory.db')
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  const db = await openDatabase(file)
+  const db = await openDatabase(file, journalMode ? { journalMode } : {})
   db.exec(`
     CREATE TABLE projects (
       id INTEGER PRIMARY KEY, path TEXT UNIQUE, name TEXT NOT NULL,
@@ -99,8 +100,8 @@ async function makeAppDb(dir, { legacy = false } = {}) {
 }
 
 /** 直接往应用库塞一场会话（模拟桌面应用全量扫描的结果）。 */
-async function addAppSession(file, data) {
-  const db = await openDatabase(file)
+async function addAppSession(file, data, { journalMode } = {}) {
+  const db = await openDatabase(file, journalMode ? { journalMode } : {})
   const projectPath = data.projectPath || null
   let projectId = null
   if (projectPath) {
@@ -202,7 +203,6 @@ test('从应用导入：按项目列出、勾选导入后可在插件里检索/�
   const status = await backend.ui.appImportStatus()
   assert.equal(status.enabled, true)
   assert.equal(status.available, true)
-  assert.equal(status.app.sessions, 2)
   assert.equal(status.total, 0, '插件库一开始没有会话')
 
   const listed = await backend.ui.listAppImportSessions({ project: projectDir, limit: 50 })
@@ -422,4 +422,109 @@ test('应用库路径：目录和 memory.db 文件都可以接受', async (t) =>
   const byFile = resolveAppDbPath(file)
   assert.equal(byFile.path, file)
   assert.ok(appDbCandidates().length >= 1)
+})
+
+async function appSnapshot(file) {
+  const data = fs.readFileSync(file)
+  // 直接读 SQLite 头的 read/write format version，避免为了查 journal mode
+  // 再开一次连接（只读连接本身可能在 WAL 库旁创建 -wal/-shm）。
+  const journal = data[18] === 2 && data[19] === 2 ? 'wal' : 'delete'
+  return {
+    sha: crypto.createHash('sha256').update(data).digest('hex'),
+    mtime: fs.statSync(file).mtimeMs,
+    journal,
+    files: fs.readdirSync(path.dirname(file)).sort()
+  }
+}
+
+test('应用库只读：导入关闭时完全不碰；开启后 status/list/import 也不改文件', async (t) => {
+  const dir = tempDir()
+  t.after(() => cleanup(dir))
+  // 应用收工后是 WAL 模式但没有 -wal/-shm；任何 sidecar 都会被立刻发现。
+  const appFile = await makeAppDb(dir)
+  const appId = await addAppSession(appFile, {
+    externalId: 'readonly-1',
+    projectPath: path.join(dir, 'proj', 'readonly'),
+    messages: [{ role: 'user', content: '只读测试' }]
+  })
+  // Bun 的 close 可能留下 -wal/-shm（Node 会收敛成单文件）：两种情况都接受，
+  // 只要求 status/list/import 不新增文件、不改主库字节/mtime/journal。
+  const before = await appSnapshot(appFile)
+  assert.equal(before.journal, 'wal')
+
+  const backend = await createEmbeddedBackend({ memory: true })
+  t.after(() => backend.close())
+  backend.ui.setAppImport({ dataDir: dir })
+  const disabled = await backend.ui.appImportStatus()
+  assert.equal(disabled.enabled, false)
+  assert.equal(disabled.available, null)
+  assert.deepEqual(await appSnapshot(appFile), before, '导入关闭时应用库不应被打开/修改')
+
+  backend.ui.setAppImport({ enabled: true })
+  const status = await backend.ui.appImportStatus()
+  assert.equal(status.available, true)
+  const listed = await backend.ui.listAppImportSessions({})
+  assert.equal(listed.ok, true)
+  const imported = await backend.ui.importAppSessions({ ids: [appId] })
+  assert.equal(imported.imported, 1)
+
+  const after = await appSnapshot(appFile)
+  assert.equal(after.sha, before.sha, '主库字节不变')
+  assert.equal(after.mtime, before.mtime, '主库 mtime 不变')
+  assert.equal(after.journal, before.journal, 'journal mode 不变')
+  assert.deepEqual(after.files, before.files, '应用目录文件集合不变')
+  assert.deepEqual(
+    after.files.filter((name) => !before.files.includes(name)),
+    [],
+    '不应新增 -wal/-shm 等文件'
+  )
+})
+
+test('从应用导入后经网关续写：不重复追加历史', async (t) => {
+  const dir = tempDir()
+  t.after(() => cleanup(dir))
+  const appFile = await makeAppDb(dir)
+  const projectDir = path.join(dir, 'proj', 'uuid-c')
+  const appId = await addAppSession(appFile, {
+    externalId: 'uuid-C',
+    projectPath: projectDir,
+    title: '续写不重复',
+    messages: [
+      { role: 'user', content: 'old chat only the app saw', ts: 1000 },
+      { role: 'assistant', content: 'ok', ts: 1001 },
+      { role: 'tool', content: 'ls -> a b c', ts: 1002, toolName: 'ls' },
+      { role: 'assistant', content: 'listed', ts: 1003 }
+    ]
+  })
+  const backend = await createEmbeddedBackend({ memory: true })
+  t.after(() => backend.close())
+  await configure(backend, dir)
+  const out = await backend.ui.importAppSessions({ ids: [appId] })
+  assert.equal(out.results[0].messages, 4)
+
+  // 用户接着在同一会话里经 magpie 继续：客户端历史没有 tool 行、也没有 ts。
+  const next = JSON.parse(
+    await backend.call('memory_import_session', {
+      agent: 'zcode',
+      externalId: 'uuid-C',
+      cwd: projectDir,
+      messages: [
+        { role: 'user', content: 'old chat only the app saw' },
+        { role: 'assistant', content: 'ok' },
+        { role: 'assistant', content: 'listed' },
+        { role: 'user', content: 'continue' },
+        { role: 'assistant', content: 'continued' }
+      ]
+    })
+  )
+  assert.equal(next.messages, 6, '只追加新的一轮，不重复历史')
+
+  const oldHits = JSON.parse(
+    await backend.call('memory_search', { query: 'old chat only the app saw', format: 'json' })
+  )
+  assert.equal(oldHits.length, 1, '旧消息不能出现两份')
+  const toolHits = JSON.parse(
+    await backend.call('memory_search', { query: 'ls -> a b c', format: 'json' })
+  )
+  assert.equal(toolHits.length, 1, '导入时的 tool 行保留')
 })

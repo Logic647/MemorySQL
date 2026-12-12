@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { onRequest, onResponse, reset } from '../hooks.mjs'
 import { resetEndpointCache } from '../lib/endpoint.mjs'
-import { fakeMemorySQL } from './helpers.mjs'
+import { fakeMemorySQL, workPath } from './helpers.mjs'
 
 function options(port, extra = {}) {
   return {
@@ -22,7 +22,7 @@ function ctx(port, extra = {}) {
     protocol: 'chat',
     agent: 'Claude Code',
     session: 's1',
-    cwd: 'H:/work/demo',
+    cwd: workPath('demo'),
     origin: 'local',
     options: options(port),
     signal: new AbortController().signal,
@@ -112,7 +112,7 @@ test('capture 回写的是客户端原始历史（不含注入块）', async (t)
   assert.ok(imported)
   assert.equal(imported.agent, 'claudecode')
   assert.equal(imported.externalId, 's1')
-  assert.equal(imported.cwd, 'H:/work/demo')
+  assert.equal(imported.cwd, workPath('demo'))
   assert.deepEqual(
     imported.messages.map((m) => [m.role, m.content]),
     [

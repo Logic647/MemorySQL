@@ -13,7 +13,7 @@ import { openDatabase } from './sqlite.mjs'
 import { localDay, migrate } from './schema.mjs'
 import {
   appDbCandidates,
-  inspectAppDb,
+  clearAppReadCache,
   listAppSessions,
   readAppSessions,
   resolveAppDbPath
@@ -167,6 +167,8 @@ export async function createEmbeddedBackend(options = {}) {
     }
   }
   const file = inMemory ? ':memory:' : path.join(dataDir, 'memory.db')
+  // 应用库没开时先复制一份到这里读，避免在应用目录里创建 -wal/-shm。
+  const appReadCacheDir = inMemory ? null : path.join(dataDir, 'app-read-cache')
   if (!inMemory) {
     // SQLite 建库默认按 umask（常见 0644）；先建 0600 再打开。
     try {
@@ -1273,15 +1275,6 @@ export async function createEmbeddedBackend(options = {}) {
     )
   }
 
-  function sameMessage(stored, incoming) {
-    return (
-      stored.role === incoming.role &&
-      stored.content === incoming.content &&
-      (stored.ts ?? null) === (incoming.ts ?? null) &&
-      (stored.tool_name ?? null) === (incoming.toolName ?? null)
-    )
-  }
-
   function insertMessages(sessionId, list, startSeq) {
     for (let i = 0; i < list.length; i += 1) {
       const m = list[i]
@@ -1314,55 +1307,63 @@ export async function createEmbeddedBackend(options = {}) {
   }
 
   // 只追加，不因为客户端压缩/裁剪视图就删除已存历史。
-  // 常见情况（纯追加）只读「最后一条 + 总数」，不扫整场会话。
+  //
+  // 对齐口径：网关回写的历史只有 user/assistant（没有 tool 行），也没有 ts；
+  // 而从应用导入的会话可能带 tool 行和 ts。所以：
+  // - 比较对齐时只看 role + content；
+  // - 跳过已存的 tool 行（网关 capture 从来不带它们）。
+  // 否则导入过的会话经网关续写时，会把整段历史再追加一遍。
   function syncMessages(sessionId, messages, { replace = false } = {}) {
     if (replace) {
       run('DELETE FROM session_messages WHERE session_id = ?', sessionId)
       insertMessages(sessionId, messages, 0)
       return messageStats(sessionId)
     }
-    const storedCount = Number(
-      get('SELECT count(*) AS n FROM session_messages WHERE session_id = ?', sessionId)?.n ?? 0
+    const stored = all(
+      'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? ORDER BY seq',
+      sessionId
     )
-    if (storedCount === 0) {
+    if (stored.length === 0) {
       insertMessages(sessionId, messages, 0)
       return messageStats(sessionId)
     }
-    const last = get(
-      `SELECT seq, role, content, ts, tool_name FROM session_messages
-        WHERE session_id = ? ORDER BY seq DESC LIMIT 1`,
-      sessionId
-    )
-    // 纯追加：客户端把已存的最后一条原样带回来了。
-    if (messages.length > storedCount && sameMessage(last, messages[storedCount - 1])) {
-      insertMessages(sessionId, messages.slice(storedCount), last.seq + 1)
+    const incomingHasTool = messages.some((m) => m.role === 'tool')
+    const visible = incomingHasTool ? stored : stored.filter((m) => m.role !== 'tool')
+    const same = (a, b) => {
+      if (!a || !b) return false
+      if (a.role !== b.role || a.content !== b.content) return false
+      // 带 tool 的导入（非网关回写）仍按完整字段比较；网关侧没有 ts。
+      if (!incomingHasTool) return true
+      return (a.ts ?? null) === (b.ts ?? null) && (a.tool_name ?? null) === (b.toolName ?? null)
+    }
+    const last = stored[stored.length - 1]
+    const nextSeq = Number(last.seq) + 1
+    const visibleLast = visible[visible.length - 1]
+
+    // 纯追加：客户端把已存的最后一条原样带回来了（tool 行不参与对齐）。
+    if (messages.length > visible.length && same(visibleLast, messages[visible.length - 1])) {
+      insertMessages(sessionId, messages.slice(visible.length), nextSeq)
       return messageStats(sessionId)
     }
     // 客户端这次没有更多内容（压缩后的历史以同一条结尾）：不动档案。
-    if (messages.length <= storedCount && sameMessage(last, messages[messages.length - 1])) {
+    if (messages.length <= visible.length && same(visibleLast, messages[messages.length - 1])) {
       return messageStats(sessionId)
     }
 
-    // 压缩/改写：找「已存历史的最长后缀」在客户端历史里出现的位置，
+    // 压缩/改写：找「已存可见历史的最长后缀」在客户端历史里出现的位置，
     // 只追加它后面的新消息。摘要等新前缀不写档案（它只是已有内容的压缩）。
-    const tail = all(
-      `SELECT seq, role, content, ts, tool_name FROM session_messages
-        WHERE session_id = ? ORDER BY seq DESC LIMIT 200`,
-      sessionId
-    ).reverse()
+    const tail = visible.slice(-200)
     let overlap = 0
     let at = -1
-    // 用「档案最后一条」做锚点：在客户端历史里从后往前找它，再往前扩展。
-    // 比逐长度扫整段快得多，压缩后的历史通常只有一两个候选。
     let candidates = 0
     for (let j = messages.length - 1; j >= 0 && candidates < 20; j -= 1) {
-      if (!sameMessage(last, messages[j])) continue
+      if (!same(visibleLast, messages[j])) continue
       candidates += 1
       let k = 1
       while (
         k < tail.length &&
         j - k >= 0 &&
-        sameMessage(tail[tail.length - 1 - k], messages[j - k])
+        same(tail[tail.length - 1 - k], messages[j - k])
       ) {
         k += 1
       }
@@ -1375,24 +1376,18 @@ export async function createEmbeddedBackend(options = {}) {
     if (overlap > 0) {
       const start = at + overlap
       if (start < messages.length) {
-        insertMessages(sessionId, messages.slice(start), last.seq + 1)
+        insertMessages(sessionId, messages.slice(start), nextSeq)
       }
       return messageStats(sessionId)
     }
-    // 客户端发的是档案的前缀：没有新内容。
-    if (messages.length <= storedCount) {
-      const head = all(
-        `SELECT seq, role, content, ts, tool_name FROM session_messages
-          WHERE session_id = ? ORDER BY seq LIMIT ?`,
-        sessionId,
-        messages.length
-      )
-      if (head.length === messages.length && head.every((m, i) => sameMessage(m, messages[i]))) {
+    // 客户端发的是档案的前缀（跳过 tool 行后）：没有新内容。
+    if (messages.length <= visible.length) {
+      if (visible.slice(0, messages.length).every((m, i) => same(m, messages[i]))) {
         return messageStats(sessionId)
       }
     }
     // 完全对不上：追加全部，宁可多一条，也不删已经存下的历史。
-    insertMessages(sessionId, messages, last.seq + 1)
+    insertMessages(sessionId, messages, nextSeq)
     return messageStats(sessionId)
   }
 
@@ -1914,7 +1909,6 @@ export async function createEmbeddedBackend(options = {}) {
     const total = Number(
       (get('SELECT count(*) AS n FROM sessions WHERE deleted = 0') ?? { n: 0 }).n
     )
-    const resolved = resolveAppDbPath(config.dataDir)
     const base = {
       ok: true,
       enabled: config.enabled,
@@ -1922,14 +1916,35 @@ export async function createEmbeddedBackend(options = {}) {
       total,
       defaultPaths: appDbCandidates()
     }
+    // 导入没开启时完全不碰应用库；开启后状态也只做文件级检查（读 16 字节头），
+    // 不打开数据库 —— 只读连接也可能在 WAL 库旁边创建 -wal/-shm。
+    if (!config.enabled) {
+      return { ...base, available: null, dbPath: '', app: null, error: '' }
+    }
+    const resolved = resolveAppDbPath(config.dataDir)
     if (resolved.error) return { ...base, available: false, error: resolved.error }
-    const info = await inspectAppDb(resolved.path)
-    return {
-      ...base,
-      available: info.ok,
-      dbPath: resolved.path,
-      app: info,
-      error: info.ok ? '' : info.error
+    if (!sqliteHeaderOK(resolved.path)) {
+      return {
+        ...base,
+        available: false,
+        dbPath: resolved.path,
+        app: null,
+        error: `不是 SQLite 数据库：${resolved.path}`
+      }
+    }
+    return { ...base, available: true, dbPath: resolved.path, app: null, error: '' }
+  }
+
+  /** 只读 16 字节魔数：不打开数据库，不会在应用目录里创建 -wal/-shm。 */
+  function sqliteHeaderOK(file) {
+    try {
+      const fd = fs.openSync(file, 'r')
+      const buf = Buffer.alloc(16)
+      const read = fs.readSync(fd, buf, 0, 16, 0)
+      fs.closeSync(fd)
+      return read === 16 && buf.toString('utf8') === 'SQLite format 3\u0000'
+    } catch {
+      return false
     }
   }
 
@@ -1947,7 +1962,8 @@ export async function createEmbeddedBackend(options = {}) {
       agent,
       q: args.q,
       limit: args.limit,
-      offset: args.offset
+      offset: args.offset,
+      cacheDir: appReadCacheDir
     })
     if (!out.ok) return out
     // 已导入：插件库里已有同一 (agent_type, external_id)；再导入只做合并。
@@ -2102,26 +2118,48 @@ export async function createEmbeddedBackend(options = {}) {
     if (!config.enabled) return { ok: false, error: '先在页面上开启「从 MemorySQL 应用导入」' }
     const resolved = resolveAppDbPath(config.dataDir)
     if (resolved.error) return { ok: false, error: resolved.error }
-    const out = await readAppSessions({ dbPath: resolved.path, ids: args.ids })
-    if (!out.ok) return out
+    const ids = [
+      ...new Set(
+        (Array.isArray(args.ids) ? args.ids : [args.ids])
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n > 0)
+      )
+    ].slice(0, 200)
+    if (ids.length === 0) return { ok: false, error: '缺少应用库会话 id' }
+    // 逐场读取 + 逐场导入，并在每场之间让出事件循环：bun:sqlite 是同步的，
+    // 不能一口气导入 200 场把共享插件宿主（网关钩子也跑在这里）卡住。
     const results = []
-    for (const session of out.sessions) {
-      try {
-        results.push(importOneAppSession(session))
-      } catch (err) {
-        results.push({
-          appId: session.appId,
-          ok: false,
-          error: String(err?.message ?? err).slice(0, 300)
-        })
+    const missing = []
+    for (const id of ids) {
+      const one = await readAppSessions({
+        dbPath: resolved.path,
+        ids: [id],
+        cacheDir: appReadCacheDir
+      })
+      if (!one.ok) {
+        results.push({ appId: id, ok: false, error: one.error })
+      } else {
+        missing.push(...one.missing)
+        for (const session of one.sessions) {
+          try {
+            results.push(importOneAppSession(session))
+          } catch (err) {
+            results.push({
+              appId: session.appId,
+              ok: false,
+              error: String(err?.message ?? err).slice(0, 300)
+            })
+          }
+        }
       }
+      await new Promise((resolve) => setTimeout(resolve, 0))
     }
     const imported = results.filter((r) => r.ok).length
     return {
       ok: true,
       imported,
       failed: results.length - imported,
-      missing: out.missing,
+      missing,
       dbPath: resolved.path,
       results
     }
@@ -3090,6 +3128,7 @@ Leave out anything you would not change. If nothing should change, answer {}.`
       if (tickInterval) clearInterval(tickInterval)
       tickTimeout = null
       tickInterval = null
+      if (appReadCacheDir) clearAppReadCache(appReadCacheDir)
       db.close()
     }
   }

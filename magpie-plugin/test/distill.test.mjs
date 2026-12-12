@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createEmbeddedBackend } from '../lib/backend/embedded.mjs'
+import { workPath } from './helpers.mjs'
 
 function mockLlm({ distilled = [], digest = {}, dream = {} } = {}) {
   return {
@@ -38,7 +39,7 @@ async function importQuietSession(backend) {
     await backend.call('memory_import_session', {
       agent: 'claudecode',
       externalId: 'quiet-1',
-      cwd: 'H:/work/demo',
+      cwd: workPath('demo'),
       title: '讨论测试习惯',
       endedAt: twoHoursAgo,
       messages: [
@@ -134,12 +135,12 @@ test('LLM 整理：合并重复记忆，用户锁定/手写的不动', async (t)
   const a = await backend.call('memory_write', {
     kind: 'fact',
     content: '登录先查 session 过期',
-    cwd: 'H:/work/demo'
+    cwd: workPath('demo')
   })
   const b = await backend.call('memory_write', {
     kind: 'fact',
     content: '登录问题优先查 session 过期时间',
-    cwd: 'H:/work/demo'
+    cwd: workPath('demo')
   })
   assert.match(String(a), /已写入/)
   assert.match(String(b), /已写入/)

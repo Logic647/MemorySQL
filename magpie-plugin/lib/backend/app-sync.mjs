@@ -4,11 +4,80 @@
 // 插件只能看到经过网关的对话，所以应用库更全。这里只负责读：探测路径、列出
 // 会话、按 id 读出消息；写回插件库由 embedded.mjs 用现有 importSession 口径完成。
 //
-// 应用库可能正被应用开着（WAL）：每次操作短暂开库、只读查询，busy_timeout 5s。
+// 应用库可能正被应用开着（WAL）：只读查询、busy_timeout 500ms。
+//
+// 只读连接在 WAL 库旁边仍可能创建 `-wal/-shm`。应用正在跑时这两个文件本来就在，
+// 原地只读；应用没开（没有 -wal + -shm）时先复制一份到插件自己的缓存目录再读，
+// 保证应用目录一个字节、一个文件都不会多。
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openDatabase } from './sqlite.mjs'
+
+// 单场最多导入多少条：与 capture 一致，取最新的一段。
+const MAX_IMPORT_MESSAGES = 5000
+
+/**
+ * 选一个可读的数据库路径：
+ * - 应用正在跑（-wal 与 -shm 都在）：直接读原库，不会新增文件；
+ * - 应用没开（或只有残留 wal）：复制到 cacheDir 下的快照再读。
+ * 缓存按「源文件 size + mtime」失效；同一路径重复打开不会反复拷 400MB。
+ */
+function appReadTarget(dbPath, cacheDir) {
+  const hasWal = fs.existsSync(`${dbPath}-wal`)
+  const hasShm = fs.existsSync(`${dbPath}-shm`)
+  if (hasWal && hasShm) return { path: dbPath, readonly: true, cacheDir: null }
+
+  const root = cacheDir || path.join(os.tmpdir(), 'msql-app-read')
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 })
+  const stat = fs.statSync(dbPath)
+  const stamp = `${stat.size}-${Math.floor(stat.mtimeMs)}`
+  const digest = crypto.createHash('sha1').update(dbPath).digest('hex').slice(0, 12)
+  const dir = path.join(root, digest)
+  const target = path.join(dir, 'memory.db')
+  const metaFile = path.join(dir, 'meta.json')
+  let cached = null
+  try {
+    cached = JSON.parse(fs.readFileSync(metaFile, 'utf8'))
+  } catch {
+    /* no cache yet */
+  }
+  if (!cached || cached.stamp !== stamp || !fs.existsSync(target)) {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    fs.copyFileSync(dbPath, target)
+    if (hasWal) fs.copyFileSync(`${dbPath}-wal`, `${target}-wal`)
+    // 热 journal 需要写恢复，复制后允许 SQLite 在副本里回滚。
+    const hasJournal = fs.existsSync(`${dbPath}-journal`)
+    if (hasJournal) fs.copyFileSync(`${dbPath}-journal`, `${target}-journal`)
+    fs.writeFileSync(metaFile, JSON.stringify({ stamp, at: Date.now() }))
+  }
+  return {
+    path: target,
+    readonly: !fs.existsSync(`${target}-journal`),
+    cacheDir: dir
+  }
+}
+
+/** 插件关闭时清掉快照缓存；下次开启会按源文件重新拷。 */
+export function clearAppReadCache(cacheDir) {
+  if (!cacheDir) return
+  try {
+    fs.rmSync(cacheDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+  } catch {
+    /* 缓存删不掉不影响正确性 */
+  }
+}
+
+async function openAppDb(dbPath, cacheDir) {
+  const target = appReadTarget(dbPath, cacheDir)
+  const db = await openDatabase(target.path, {
+    readonly: target.readonly,
+    busyTimeoutMs: 500
+  })
+  return { db, target }
+}
 
 /** 应用默认数据目录（Electron userData/data）。找不到就返回候选列表给页面展示。 */
 export function appDbCandidates() {
@@ -104,12 +173,12 @@ function appShape(db) {
 }
 
 /** 只读检查：是不是应用库、里有多少会话、core-schema 迁移到了第几版。 */
-export async function inspectAppDb(dbPath) {
+export async function inspectAppDb(dbPath, cacheDir) {
   if (!dbPath) return { ok: false, error: '没有配置应用数据库路径' }
   if (!fs.existsSync(dbPath)) return { ok: false, path: dbPath, error: `文件不存在：${dbPath}` }
   let db
   try {
-    db = await openDatabase(dbPath)
+    ;({ db } = await openAppDb(dbPath, cacheDir))
   } catch (err) {
     return { ok: false, path: dbPath, error: `打不开应用数据库：${err?.message ?? err}` }
   }
@@ -192,13 +261,14 @@ export async function listAppSessions({
   agent = '',
   q = '',
   limit = 50,
-  offset = 0
+  offset = 0,
+  cacheDir
 }) {
   if (!dbPath) return { ok: false, error: '没有配置应用数据库路径' }
   if (!fs.existsSync(dbPath)) return { ok: false, error: `应用数据库不存在：${dbPath}` }
   let db
   try {
-    db = await openDatabase(dbPath)
+    ;({ db } = await openAppDb(dbPath, cacheDir))
   } catch (err) {
     return { ok: false, error: `打不开应用数据库：${err?.message ?? err}` }
   }
@@ -276,7 +346,7 @@ export async function listAppSessions({
 }
 
 /** 按应用库的会话 id 读出完整内容（含消息），供导入。 */
-export async function readAppSessions({ dbPath, ids }) {
+export async function readAppSessions({ dbPath, ids, cacheDir }) {
   if (!dbPath) return { ok: false, error: '没有配置应用数据库路径' }
   const wanted = [...new Set((Array.isArray(ids) ? ids : [ids]).map(Number).filter((n) => Number.isInteger(n) && n > 0))]
   if (wanted.length === 0) return { ok: false, error: '缺少应用库会话 id' }
@@ -284,7 +354,7 @@ export async function readAppSessions({ dbPath, ids }) {
   if (!fs.existsSync(dbPath)) return { ok: false, error: `应用数据库不存在：${dbPath}` }
   let db
   try {
-    db = await openDatabase(dbPath)
+    ;({ db } = await openAppDb(dbPath, cacheDir))
   } catch (err) {
     return { ok: false, error: `打不开应用数据库：${err?.message ?? err}` }
   }
@@ -301,18 +371,24 @@ export async function readAppSessions({ dbPath, ids }) {
     const messageCols = ['seq', 'role', 'content']
     if (cols.messages.has('ts')) messageCols.push('ts')
     if (cols.messages.has('tool_name')) messageCols.push('tool_name')
+    // 与 capture 的上限一致：单场只取最新 5000 条，避免一次导入把宿主内存打满。
     const stmtMessages = db.prepare(
-      `SELECT ${messageCols.join(', ')} FROM session_messages WHERE session_id = ? ORDER BY seq`
+      `SELECT ${messageCols.join(', ')} FROM session_messages
+        WHERE session_id = ? ORDER BY seq DESC LIMIT ?`
     )
     const sessions = rows.map((row) => {
       const session = rowToSession(row)
-      session.messages = stmtMessages.all(session.appId).map((message, index) => ({
+      const latest = stmtMessages.all(session.appId, MAX_IMPORT_MESSAGES + 1)
+      const truncated = latest.length > MAX_IMPORT_MESSAGES
+      const ascending = (truncated ? latest.slice(0, MAX_IMPORT_MESSAGES) : latest).reverse()
+      session.messages = ascending.map((message, index) => ({
         seq: Number.isInteger(message.seq) ? message.seq : index,
         role: message.role,
         content: message.content,
         ts: message.ts ?? null,
         toolName: message.tool_name ?? null
       }))
+      if (truncated) session.truncated = true
       return session
     })
     return {

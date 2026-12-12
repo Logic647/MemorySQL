@@ -4,6 +4,37 @@
 
 ---
 
+## 2026-12-12 · magpie 插件 0.8.0：第二轮 review 修复（只读/续写/跨平台测试）
+
+yetone 复审 `e8b52938`，3 must / 2 should / 3 nit，逐条修复：
+
+- **Must1 应用库只读**：`openDatabase(file,{readonly})`（Bun 用 `readonly`、Node 用
+  `readOnly`；只读连接不设 journal/synchronous/foreign_keys，`busy_timeout=500ms`）；
+  `inspectAppDb` / `listAppSessions` / `readAppSessions` 全部只读；**导入关闭时
+  `appImportStatus` 完全不打开应用库**（只读 16 字节魔数）。应用正在跑（`-wal` 与
+  `-shm` 都在）时原地只读；应用没开时先复制主库（必要时带 `-wal`/`-journal`）到插件
+  缓存再读，不在应用目录建 `-wal/-shm`。新增测试：WAL 模式且无 sidecar 的应用库，
+  导入关闭/开启后的 status、list、import 前后，字节、mtime、journal_mode、目录文件
+  全部不变。
+- **Must2 续写不重复**：`syncMessages` 对齐只看 `role + content`，并跳过已存 `tool` 行
+  （网关回写没有 tool 行和 ts；导入的会话有）。测试：应用 4 条（含 tool）→ 导入 →
+  网关续写 5 条（无 tool/ts）→ 插件 6 条，旧消息只出现一次，tool 行保留。
+- **Must3 跨平台测试**：`test/helpers.mjs` 提供 `WORK` / `workPath()`（真实 temp
+  绝对路径），embedded/distill/hooks/service-memory 全部替换 `H:/work/*`、`/work/*`；
+  在带 `.git` 的 checkout 里 `bun test` 从 54+7 fail 变成 **62 pass + 1 skip**，
+  Node 同样 62+1。
+- **Should4 导入不卡宿主**：逐场读取 + 逐场导入，每场之间 `setTimeout(0)` 让出事件循环；
+  单场消息上限 5000（取最新一段，与 capture 一致）。
+- **Should5 测试不再打真网关**：文件权限测试补 `llm: mockLLM([])`。
+- **Nits**：`startService` 的 `ready` 失败在内部消化（避免 unhandled rejection），
+  `error`/`listening` 监听只挂一份（不再随重试累积、无 MaxListeners 告警）；
+  README 安装名改为 `@magpie-community/tools-memorysql`；社区包 smoke 改用
+  `node:test` + 临时 cwd，`node --test` 也能通过。
+- 验证：Node / Bun 均 **62 pass + 1 skip**；`check.mjs`、`bumped` 通过；
+  真实应用库副本仍只读。
+
+---
+
 ## 2026-12-12 · magpie 插件 0.8.0：从 MemorySQL 应用导入勾选会话
 
 桌面应用全量扫描各 agent 自己的存储，magpie 插件只看得到经过其网关的对话，

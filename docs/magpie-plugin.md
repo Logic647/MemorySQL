@@ -178,23 +178,33 @@ magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3493 ──►
 
 桌面应用全量扫描各 agent 自己的存储，而插件只能看到经过 magpie 网关的对话，
 所以 `lib/backend/app-sync.mjs` 只做「应用库 → 插件库」的读取与合并：用户在页面
-勾选应用里的会话，导入进插件库(应用库只读，从不写它)。
+勾选应用里的会话，导入进插件库。应用库全程**只读**：
+`openDatabase(file,{readonly})`(Bun 用 `readonly`、Node 用 `readOnly`)，只读连接不设
+journal/synchronous/foreign_keys，`busy_timeout=500ms`；导入关闭时状态接口连打开都
+不会打开应用库。应用正在跑(`-wal` 与 `-shm` 都在)时原地只读；应用没开时先把主库
+(必要时带 `-wal`/`-journal`)复制一份到插件缓存再读，**不在应用目录里创建
+`-wal/-shm`**；缓存按源文件 size+mtime 失效，后端关闭时清掉。
 
 1. 配置存在插件库 `meta`：`app_import_enabled`(默认 0)、`app_import_data_dir`(默认空 =
    自动探测)。Windows `%APPDATA%\memorysql\data\memory.db`，macOS/Linux 对应
    Electron userData 下 `data/memory.db`；也可在页面填目录或 `memory.db` 的绝对路径。
 2. `listAppSessions` 按项目路径(或项目名精确/近似)过滤，读 `sessions` + `projects`；
    应用后加的列(如 `last_message_at` / `is_subagent`)按 `PRAGMA table_info` 探测，
-   旧版应用库也能列。已导入的行用 `(agent_type, external_id)` 在插件库回查后标记。
-3. `readAppSessions` 按应用会话 id 读出消息；`importAppSessions` 在插件库里：
+   旧版应用库也能列。已导入的行用 `(agent_type, external_id)` 在插件库回查后标记；
+   Windows 上路径正/反斜杠两种写法都算同一个项目。
+3. `readAppSessions` 按应用会话 id 读出消息(单场最多 5000 条，取最新一段，与 capture
+   上限一致)；`importAppSessions` **逐场读取 + 逐场导入**，每场之间让出事件循环，
+   避免同步 SQLite 把共享插件宿主(网关钩子也跑在这里)卡住。写入口径：
    - 新会话：建项目、插会话与消息(FTS 触发器维护索引)；
    - 已有会话且插件内容是**应用内容的前缀**：只追加尾部(`merged`)；
    - 应用没有更多内容：不改消息(`kept`)；
    - 内容分叉：保留插件已有原文(`kept-divergent`)，绝不因为导入删历史；
    - 标题/总结/时间/项目从应用侧补全，`raw_path` 保留网关来源以便后续回写。
-4. **幂等/失败隔离**：按 `(agent_type, external_id)` 合并；一个会话一个事务，
+4. **续写对齐**：网关回写的历史没有 `tool` 行和 `ts`，对齐时只看 `role + content`
+   并跳过已存 `tool` 行，导入过的会话经网关继续时不会把整段历史再追加一遍。
+5. **幂等/失败隔离**：按 `(agent_type, external_id)` 合并；一个会话一个事务，
    单场失败只记在该条结果里。
-5. 页面：项目 → 会话标签顶部的「从 MemorySQL 应用导入」开关 + 应用会话清单
+6. 页面：项目 → 会话标签顶部的「从 MemorySQL 应用导入」开关 + 应用会话清单
    (勾选) + 「导入所选」+ 应用数据目录输入与状态行；没匹配到项目时可「看全部项目」。
    app 后端模式没有内置 `ui`，该区块不显示。
 
@@ -409,6 +419,14 @@ schema 一改就漂移。app 模式走 MCP 契约；embedded 模式用自己的�
   `/api/app/status|config|sessions|import`。
   真实应用库副本(v9, 600 会话/96k 消息)冒烟通过（含 2633 条消息的大型会话，703ms）；
   新增 6 条导入测试 + 1 条服务路由测试，共 60 pass + 1 skip。
+- **第二轮 review 修复**：①应用库真正只读（`openDatabase(file,{readonly})`，不设
+  journal/synchronous/foreign_keys，500ms busy timeout；导入关闭时不打开应用库），
+  含“字节/mtime/journal/目录文件不变”测试；②网关续写对齐只看 role+content、跳过
+  tool 行，导入后经网关继续不重复历史；③测试项目目录改用真实 temp 绝对路径
+  （`test/helpers.mjs` 的 `workPath()`），带 `.git` 的 checkout 里也能跑；④导入逐场读取/
+  逐场导入并在场间让出事件循环，单场消息上限 5000；⑤文件权限测试补 mock llm，
+  不再访问真实网关；⑥`startService` 的 ready 失败内部消化、监听只挂一份；README
+  包名、smoke 的 node:test 兼容。收尾：Node / Bun 均 **62 pass + 1 skip**。
 
 2026-12-05（端口修复，0.7.2）：
 

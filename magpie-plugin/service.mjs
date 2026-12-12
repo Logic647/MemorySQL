@@ -397,26 +397,42 @@ export function startService(options = {}, backendPromise = null) {
   const ready = new Promise((resolve, reject) => {
     settle = { resolve, reject }
   })
+  // 调用方不一定消费 ready（index.mjs 就是 fire-and-forget）；失败在内部消化，
+  // 否则会变成 unhandled rejection。
+  ready.catch(() => {})
   starting = { port, ready, server }
-  const listen = () => {
-    server.once('error', (err) => {
-      if (err?.code === 'EADDRINUSE' && attempts < 20) {
-        attempts++
-        setTimeout(listen, 500)
-        return
-      }
-      console.error('[memorysql] page service failed:', err?.message ?? err)
-      starting = null
-      settle.reject(err)
-    })
-    server.listen(port, '127.0.0.1', () => {
-      instance = { port, server, ready }
-      starting = null
-      settle.resolve(port)
-      console.log(`[memorysql] page service on http://127.0.0.1:${port}`)
-    })
+
+  const onListening = () => {
+    server.off('error', onError)
+    server.off('listening', onListening)
+    instance = { port, server, ready }
+    starting = null
+    settle.resolve(port)
+    console.log(`[memorysql] page service on http://127.0.0.1:${port}`)
   }
-  listen()
+  const onError = (err) => {
+    // 端口被上一个宿主占用：后台重试。监听器只挂一份（过去每次重试都加
+    // 一个 listening 监听，重试 20 次会触发 MaxListenersExceededWarning）。
+    if (err?.code === 'EADDRINUSE' && attempts < 20) {
+      attempts += 1
+      setTimeout(() => {
+        try {
+          server.listen(port, '127.0.0.1')
+        } catch (retryErr) {
+          onError(retryErr)
+        }
+      }, 500)
+      return
+    }
+    server.off('error', onError)
+    server.off('listening', onListening)
+    console.error('[memorysql] page service failed:', err?.message ?? err)
+    starting = null
+    settle.reject(err)
+  }
+  server.on('error', onError)
+  server.on('listening', onListening)
+  server.listen(port, '127.0.0.1')
   return starting
 }
 

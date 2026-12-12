@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createEmbeddedBackend } from '../lib/backend/embedded.mjs'
 import { getBackend, resetBackend } from '../lib/backend/index.mjs'
 import { onRequest, onResponse, reset as resetHooks } from '../hooks.mjs'
+import { workPath } from './helpers.mjs'
 
 async function fresh() {
   return createEmbeddedBackend({ memory: true })
@@ -63,7 +64,7 @@ test('内置存储：导入、追加、短列表跳过、项目/会话/检索', 
     await call('memory_import_session', {
       agent: 'claudecode',
       externalId: 's1',
-      cwd: 'H:/work/demo',
+      cwd: workPath('demo'),
       title: '修登录 bug',
       endedAt: 1_760_000_000,
       messages: [
@@ -105,12 +106,12 @@ test('内置存储：导入、追加、短列表跳过、项目/会话/检索', 
   assert.equal(sessions[0].project, 'demo')
 
   // cwd 子目录也能解析到项目根
-  const context = await call('memory_get_context', { cwd: 'H:/work/demo/src/plugins' })
+  const context = await call('memory_get_context', { cwd: workPath('demo', 'src', 'plugins') })
   assert.match(context, /## 项目: demo/)
   assert.match(context, /最近会话/)
   assert.match(context, /修登录 bug/)
 
-  await call('memory_write', { kind: 'decision', content: '登录问题优先查 session 过期', cwd: 'H:/work/demo' })
+  await call('memory_write', { kind: 'decision', content: '登录问题优先查 session 过期', cwd: workPath('demo') })
   const twoChar = await call('memory_search', { query: '登录' })
   assert.match(twoChar, /登录问题优先查 session 过期/)
 
@@ -137,7 +138,7 @@ test('内置存储：收工汇报进入待确认进度与简报', async (t) => {
   await call('memory_import_session', {
     agent: 'codex',
     externalId: 's2',
-    cwd: 'H:/work/demo',
+    cwd: workPath('demo'),
     messages: [{ role: 'user', content: '开工' }]
   })
   const out = await call('memory_log_progress', {
@@ -172,7 +173,7 @@ test('网关钩子 + 内置存储：注入默认关，开启后捕获的下一�
     protocol: 'chat',
     agent,
     session,
-    cwd: 'H:/work/demo',
+    cwd: workPath('demo'),
     origin: 'local',
     options: { backend: 'embedded', dataDir: ':memory:', gatewayTimeoutMs: 1500, llm: hookLlm },
     signal: new AbortController().signal,
@@ -244,7 +245,7 @@ test('内置存储：结构化搜索（命中片段/会话 id）+ 删除会话 +
     await call('memory_import_session', {
       agent: 'zcode',
       externalId: 's-del',
-      cwd: 'H:/work/demo',
+      cwd: workPath('demo'),
       title: '排查 magpie 插件搜索',
       endedAt: 1_760_000_100,
       messages: [
@@ -325,7 +326,7 @@ test('内置存储：记忆注入默认关，开关与目标 agent 可保存', a
   await call('memory_import_session', {
     agent: 'zcode',
     externalId: 'agent-list',
-    cwd: 'H:/work/demo',
+    cwd: workPath('demo'),
     messages: [{ role: 'user', content: '你好' }]
   })
   const saved = await backend.ui.setDistill({
@@ -377,7 +378,7 @@ test('内置存储：项目总结按安静期用 LLM 生成', async (t) => {
   await call('memory_import_session', {
     agent: 'zcode',
     externalId: 'digest-1',
-    cwd: 'H:/work/demo',
+    cwd: workPath('demo'),
     title: '做项目',
     endedAt: Math.floor(Date.now() / 1000) - 3600,
     messages: [
@@ -594,7 +595,7 @@ async function seedScopes(backend) {
   await backend.call('memory_import_session', {
     agent: 'claudecode',
     externalId: 'seed',
-    cwd: '/work/alpha',
+    cwd: workPath('alpha'),
     messages: [
       { role: 'user', content: 'alpha question' },
       { role: 'assistant', content: 'alpha answer' }
@@ -602,8 +603,8 @@ async function seedScopes(backend) {
   })
   await backend.call('memory_write', { kind: 'fact', content: 'global fact A' })
   await backend.call('memory_write', { kind: 'fact', content: 'global fact A again' })
-  await backend.call('memory_write', { kind: 'fact', content: 'alpha fact 1', cwd: '/work/alpha' })
-  await backend.call('memory_write', { kind: 'fact', content: 'alpha fact 2', cwd: '/work/alpha' })
+  await backend.call('memory_write', { kind: 'fact', content: 'alpha fact 1', cwd: workPath('alpha') })
+  await backend.call('memory_write', { kind: 'fact', content: 'alpha fact 2', cwd: workPath('alpha') })
 }
 
 function dbRows(dir) {
@@ -710,7 +711,7 @@ test('项目范围：给了没命中的 cwd 只给全局记忆，不落到最近
   t.after(() => backend.close())
   await seedScopes(backend)
   const context = await backend.call('memory_get_context', {
-    cwd: '/work/beta',
+    cwd: workPath('beta'),
     include_last_session: false
   })
   assert.match(context, /global fact A/)
@@ -755,7 +756,7 @@ test('会话压缩：客户端历史变短也不删已存档案', async (t) => {
   await backend.call('memory_import_session', {
     agent: 'claudecode',
     externalId: 'compact',
-    cwd: '/work/alpha',
+    cwd: workPath('alpha'),
     messages: original
   })
   const after = [{ role: 'user', content: 'summary of earlier work' }]
@@ -764,7 +765,7 @@ test('会话压缩：客户端历史变短也不删已存档案', async (t) => {
     await backend.call('memory_import_session', {
       agent: 'claudecode',
       externalId: 'compact',
-      cwd: '/work/alpha',
+      cwd: workPath('alpha'),
       messages: after
     })
   }
@@ -825,7 +826,7 @@ test('文件权限：数据目录 0700，库与设置 0600（POSIX）', async (t
     return
   }
   const dir = path.join(tempDir('msql-modes-'), 'memorysql')
-  const backend = await createEmbeddedBackend({ dataDir: dir })
+  const backend = await createEmbeddedBackend({ dataDir: dir, llm: mockLLM([]) })
   t.after(() => {
     try {
       backend.close()
@@ -870,7 +871,7 @@ test('迁移：0.6.0（schema 2）的库升级后一行不丢', async (t) => {
     await backend.call('memory_search', { query: 'alpha', format: 'json' }, { internal: true })
   )
   assert.ok(hits.length > 0)
-  const context = await backend.call('memory_get_context', { cwd: '/work/alpha' })
+  const context = await backend.call('memory_get_context', { cwd: workPath('alpha') })
   assert.match(context, /alpha fact 1/)
   const check = new DatabaseSync(path.join(dir, 'memory.db'))
   assert.equal(check.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '4')

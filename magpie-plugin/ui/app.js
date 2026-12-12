@@ -1090,7 +1090,9 @@ function appLine(app) {
   if (!app) return '读取应用状态…'
   if (!app.enabled) return '未开启'
   if (!app.available) return '已开启 · 未找到应用数据库'
-  return `应用里 ${app.app?.sessions ?? 0} 场会话 · 插件里 ${app.total ?? 0} 场`
+  const bits = [`插件里 ${app.total ?? 0} 场会话`]
+  if (app.dbPath) bits.push(app.dbPath)
+  return bits.join(' · ')
 }
 
 async function loadAppSessions() {
@@ -1175,14 +1177,14 @@ function renderAppImportPanel() {
   actions.append(dir, save, importBtn)
   box.append(actions)
 
+  if (!app?.enabled) {
+    box.append(el('p', 'muted hint', '打开上面的开关后，列出应用里的会话。'))
+    return box
+  }
   if (!app?.available) {
     box.append(
       el('p', 'muted hint', app?.error || '没有找到 MemorySQL 应用数据库（应用还没打开过时不会建库）')
     )
-    return box
-  }
-  if (!app?.enabled) {
-    box.append(el('p', 'muted hint', '打开上面的开关后，列出应用里的会话。'))
     return box
   }
   if (state.appList.loading) {

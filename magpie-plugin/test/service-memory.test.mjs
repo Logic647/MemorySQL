@@ -6,6 +6,7 @@ import path from 'node:path'
 import { startService, stopService } from '../service.mjs'
 import { resetBackend, getBackend } from '../lib/backend/index.mjs'
 import { openDatabase } from '../lib/backend/sqlite.mjs'
+import { workPath } from './helpers.mjs'
 
 const llm = {
   async resolveModel() {
@@ -137,7 +138,7 @@ test('页面搜索返回结构化命中；会话可从页面删除', async (t) =
     await backend.call('memory_import_session', {
       agent: 'zcode',
       externalId: 'svc-del',
-      cwd: 'H:/work/demo',
+      cwd: workPath('demo'),
       title: '页面里的搜索和删除',
       messages: [
         { role: 'user', content: '搜索框输入插件没有结果' },
@@ -260,8 +261,9 @@ test('应用导入 API：状态/配置校验/列出与导入', async (t) => {
   const status = await (await fetch(`${base}/api/app/status`, { headers: auth })).json()
   assert.equal(status.ok, true)
   assert.equal(status.enabled, false)
-  assert.equal(status.available, false)
-  assert.ok(status.error)
+  // 导入关闭时完全不碰应用库，也不探测它
+  assert.equal(status.available, null)
+  assert.equal(status.error, '')
 
   const relative = await (
     await fetch(`${base}/api/app/config`, {
@@ -291,6 +293,10 @@ test('应用导入 API：状态/配置校验/列出与导入', async (t) => {
     headers: auth,
     body: JSON.stringify({ enabled: true })
   })
+  const enabledStatus = await (await fetch(`${base}/api/app/status`, { headers: auth })).json()
+  assert.equal(enabledStatus.enabled, true)
+  assert.equal(enabledStatus.available, false)
+  assert.ok(enabledStatus.error)
   const noDb = await (await fetch(`${base}/api/app/sessions`, { headers: auth })).json()
   assert.equal(noDb.ok, false)
   assert.match(noDb.error, /路径|不存在|没有找到/)

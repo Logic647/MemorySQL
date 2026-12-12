@@ -1,6 +1,24 @@
 // 一个最小的 MemorySQL MCP 替身：/health + /mcp(tools/call)。
 // 只实现本插件用到的部分，便于在 node --test 里跑，不需要 Electron。
 import http from 'node:http'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+// 测试里的「项目目录」必须是各平台都成立的绝对路径。过去用 H:/work/demo，
+// 在 macOS/Linux 上不是绝对路径，projectRootFor 会往上走到 checkout 的 .git，
+// 项目名就变成仓库目录名，CI 里因此红。
+export const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'msql-work-'))
+export function workPath(...parts) {
+  return path.join(WORK, ...parts)
+}
+process.on('exit', () => {
+  try {
+    fs.rmSync(WORK, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  } catch {
+    /* temp dir left for the OS */
+  }
+})
 
 function write(res, status, body) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })

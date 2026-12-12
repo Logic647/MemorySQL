@@ -29,7 +29,7 @@
 
 ```sh
 # npm（发布后）
-magpie plugin add @logic647/tools-memorysql
+magpie plugin add @magpie-community/tools-memorysql
 
 # 本地开发：文件夹就地加载（在本目录）
 magpie plugin add .
@@ -109,7 +109,7 @@ magpie plugin dump     # 看钩子/选项
 
 口径：
 
-- **单向**：只读应用库，不写它；导入只落到插件库。
+- **单向**：只读应用库，不写它；导入只落到插件库。**导入关闭时连打开都不会打开应用库**；应用没开时先复制一份快照到插件缓存再读，不在应用目录里创建 `-wal/-shm`。
 - **幂等**：按 `(agent_type, external_id)` 合并；应用内容比插件多时只追加尾部；应用内容被改写/分叉时保留插件已有原文（不删历史），列表里标 `已导入 · 可补全`。
 - **失败隔离**：一场会话读取/写入失败只影响它自己，结果里逐条返回错误。
 - 应用正开着也能读（WAL + `busy_timeout` 5s）；应用库不存在时状态行会显示探测到的默认路径。
