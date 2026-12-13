@@ -204,9 +204,24 @@ journal/synchronous/foreign_keys，`busy_timeout=500ms`；导入关闭时状态�
    并跳过已存 `tool` 行，导入过的会话经网关继续时不会把整段历史再追加一遍。
 5. **幂等/失败隔离**：按 `(agent_type, external_id)` 合并；一个会话一个事务，
    单场失败只记在该条结果里。
-6. 页面：项目 → 会话标签顶部的「从 MemorySQL 应用导入」开关 + 应用会话清单
-   (勾选) + 「导入所选」+ 应用数据目录输入与状态行；没匹配到项目时可「看全部项目」。
-   app 后端模式没有内置 `ui`，该区块不显示。
+6. 页面：**记忆页**的「从 MemorySQL 应用导入」折叠区（打开开关后显示应用会话清单、
+   「导入所选」、应用数据目录输入与状态行）；列表默认跨全部项目（记忆页没有「当前
+   项目」概念，最多 50 场）。app 后端模式没有内置 `ui`，该区块不显示。
+
+### 3.4.2 给 agent 的使用指引(页面)
+
+记忆页另有「给 agent 的使用指引」折叠区：`ui/app.js` 的 `GUIDE_PROMPT` 常量渲染成
+可复制的系统提示词，**只讲「需要查阅记忆时主动调用」**（何时 `get_context` /
+`search` / `get_project_brief` / `get_project_digest` / `list_sessions` /
+`get_session`，查不到就直说），不包含写记忆与收工汇报。复制按钮先试
+`navigator.clipboard`，沙箱 iframe 里被拒时退回「选中 + `execCommand('copy')`」，
+仍失败就把整段选中，提示用户 Ctrl+C。**改工具名或调用口径时要同步这段常量与
+README**。项目页改为撑满视口（`#view-projects` flex + `grid-template-rows:
+minmax(0,1fr)`），续接包/项目总结不再因 `max-height: 52vh` 在底部留白。
+
+会话标题可在项目 → 会话里「改名」：`ui.renameSession` 只改插件库 `sessions.title`
+（FTS 触发器同步索引，搜索立即可用），空标题/超过 200 字符拒绝；不改各 agent 自己
+的存储，同一会话后续回写默认保留新标题。
 
 ### 3.5 页面与 agent 行菜单
 
@@ -214,7 +229,7 @@ journal/synchronous/foreign_keys，`busy_timeout=500ms`；导入关闭时状态�
   导航到 `magpie.service`(magpie web)或 `127.0.0.1:<pagePort>`(桌面)。
 - `service.mjs`:Bun 里的本地 HTTP 服务，只绑 127.0.0.1，校验 Host/Origin；
   提供 `/api/status`、`/api/projects`、`/api/sessions`、`/api/sessions/remove`、
-  `/api/search`、`/api/context`、`/api/digest`、`/api/session`，以及记忆页的
+  `/api/sessions/rename`、`/api/search`、`/api/context`、`/api/digest`、`/api/session`，以及记忆页的
   `/api/memories`(GET/POST)、`/api/memories/status|remove|pin`、
   `/api/distill`(GET/POST)、`/api/distill/run`、`/api/dream/run`、
   `/api/digest/run`、`/api/digest/generate`，全部转给当前后端。`/api/search` 在内置后端用
@@ -224,7 +239,7 @@ journal/synchronous/foreign_keys，`busy_timeout=500ms`；导入关闭时状态�
   随机 token 注入页面 HTML 的 `<meta name="memorysql-token">`，API 必须带
   `x-memorysql-token`；静态 HTML 不带 CORS（别的 sandbox 页面读不到 token）。
 - `ui/`:状态(内置存储 / MemorySQL 应用)、记忆页、项目列表、
-  续接包/总结/会话(显示 `#id`、两步确认删除)、跨 agent 搜索(命中片段高亮、可展开会话、
+  续接包/总结/会话(显示 `#id`、可改名、两步确认删除)、跨 agent 搜索(命中片段高亮、可展开会话、
   同一会话最多先展示 3 条)、项目总结(安静期 + 立即生成)、整理记忆(间隔 + 立即整理)、
   记忆注入开关与目标 agent、所有控件的悬停说明。
   相对路径 + `magpie.service` 兼容 `magpie web`。

@@ -4,6 +4,39 @@
 
 ---
 
+## 2026-12-13 · magpie 插件 0.8.2：项目页撑满 + 应用导入移到记忆页 + agent 使用指引
+
+- **项目页底部空白**：`#view-projects` 改 flex 撑满视口（body 改 flex 列 +
+  `layout` 用 `grid-template-rows: minmax(0,1fr)`），项目列表与详情区从
+  `max-height: 44vh/52vh` 改为 `flex:1 + overflow:auto`，`pre.result` 不再限高；
+  1400×1000 无头实测 `layout` 高 821px、`detailBody` 725px，底部不再留空白。
+  短屏保底 `layout min-height:320px`；移动端（≤760px）维持原来的滚动高度。
+- **应用导入搬家**：原先挂在「项目 → 会话」标签顶部，会把会话列表挤得很臃肿。
+  现在改为记忆页的独立折叠区（`#appImportPanel`，默认收起，标题行显示开关状态与
+  应用库路径）；展开后是开关 / 应用数据目录 / 刷新 / 导入所选 / 应用会话清单。
+  记忆页没有「当前项目」概念，列表默认跨全部项目（最多 50 场）；项目页会话标签
+  不再渲染导入区，空态提示改为「到记忆页导入」。
+- **给 agent 的使用指引**：记忆页新增「给 agent 的使用指引」折叠区，
+  `ui/app.js` 的 `GUIDE_PROMPT` 是一段可直接复制的系统提示词（何时 `get_context` /
+  `search` / `write` / `log_progress`，以及「只写确信结论」「项目规则优先写
+  AGENTS.md」等边界）。复制先试 `navigator.clipboard`，沙箱 iframe 被拒时退回
+  选中 + `execCommand('copy')`，仍失败就把整段选中并提示 Ctrl+C。
+- **指引文案收窄（同日）**：按用户要求只保留「需要查阅记忆时主动调用」——
+  `get_context` / `search` / `get_project_brief` / `get_project_digest` /
+  `list_sessions` / `get_session` 的调用时机，删掉写记忆、收工汇报与边界段。
+- **会话改名（同日）**：项目 → 会话每行加「改名」，内联输入 + 保存/取消
+  （回车保存、Esc 取消）。后端新增 `ui.renameSession` 与
+  `POST /api/sessions/rename`：只改插件库 `sessions.title`（FTS 触发器同步搜索），
+  空标题/超过 200 字符拒绝，不改各 agent 自己的存储；成功提示用绿色 `notice ok`。
+- **测试**：`service.test` 增加断言（两个折叠区都在记忆页 HTML 里、应用导入默认
+  `hidden`）；`embedded.test` 新增「会话重命名」用例（空标题/超长/不存在拒绝、
+  列表与 FTS 搜索同步、旧标题搜不到）；`service-memory.test` 增加 rename API 断言；
+  无头 Edge 走通改名编辑/保存与复制回退，无页面异常。
+- 版本 0.8.2（PR #2419 的 0.8.1 尚未合并，本次并入同一支线；按用户要求先本机
+  验收，再推 PR）。
+
+---
+
 ## 2026-12-12 · magpie 插件 0.8.1：实机插件页打不开 —— CSP `frame-ancestors 'none'`
 
 - **现象**：装进 magpie 后插件页打不开（服务本身正常，`/api/status` 200）。

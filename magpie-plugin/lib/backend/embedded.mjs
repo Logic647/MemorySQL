@@ -1872,6 +1872,21 @@ export async function createEmbeddedBackend(options = {}) {
     return { ok: true, count: rows.length, ids: rows.map((r) => r.id) }
   }
 
+  // 页面重命名会话标题：只改插件库里的 title（FTS 由触发器同步），
+  // 不改各 agent 自己的存储；同一会话后续回写默认保留这个标题。
+  function renameSession(args = {}) {
+    const id = Number(args.id)
+    if (!Number.isInteger(id) || id <= 0) return { ok: false, error: '缺少会话 id' }
+    const title = typeof args.title === 'string' ? args.title.trim().replace(/\s+/g, ' ') : ''
+    if (!title) return { ok: false, error: '标题不能为空' }
+    if (title.length > 200) return { ok: false, error: '标题最长 200 个字符' }
+    const row = get('SELECT id, title FROM sessions WHERE id = ? AND deleted = 0', id)
+    if (!row) return { ok: false, error: '会话不存在或已删除' }
+    if (row.title === title) return { ok: true, id, title, unchanged: true }
+    run('UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?', title, Date.now(), id)
+    return { ok: true, id, title }
+  }
+
   // ----- 从 MemorySQL 应用导入 -------------------------------------------
   // 桌面应用全量扫描各 agent 自己的存储，而插件只能看到经过 magpie 网关的
   // 对话，所以方向是「应用库 → 插件库」：页面列出应用里的会话，用户勾选后
@@ -3075,6 +3090,7 @@ Leave out anything you would not change. If nothing should change, answer {}.`
     removeMemories,
     pinMemory,
     deleteSessions,
+    renameSession,
     appImportStatus,
     setAppImport,
     listAppImportSessions,

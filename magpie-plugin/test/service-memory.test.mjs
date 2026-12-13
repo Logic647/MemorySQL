@@ -326,6 +326,28 @@ test('应用导入 API：状态/配置校验/列出与导入', async (t) => {
   assert.equal(sessions.sessions.length, 1)
   assert.equal(sessions.sessions[0].title, 'API 导入')
 
+  // 会话标题重命名：只改插件库，列表与搜索跟着更新
+  const renamed = await (
+    await fetch(`${base}/api/sessions/rename`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ id: sessions.sessions[0].id, title: '  改名 后 ' })
+    })
+  ).json()
+  assert.equal(renamed.ok, true)
+  assert.equal(renamed.title, '改名 后')
+  const relisted = await (await fetch(`${base}/api/sessions?limit=10`, { headers: auth })).json()
+  assert.equal(relisted.sessions[0].title, '改名 后')
+  const emptyTitle = await (
+    await fetch(`${base}/api/sessions/rename`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ id: sessions.sessions[0].id, title: '  ' })
+    })
+  ).json()
+  assert.equal(emptyTitle.ok, false)
+  assert.match(emptyTitle.error, /不能为空/)
+
   const after = await (await fetch(`${base}/api/app/sessions?limit=10`, { headers: auth })).json()
   assert.equal(after.sessions[0].imported, true)
 })

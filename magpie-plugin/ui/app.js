@@ -8,15 +8,39 @@ const state = {
   selected: null,
   tab: 'context',
   mem: { status: 'active', scope: '', q: '', open: null, draft: null, data: null, removing: null, timer: 0 },
-  sess: { removing: null },
+  sess: { removing: null, renaming: null },
   search: { scope: '' },
   distill: null,
   activity: { days: 7, data: null, open: null },
   app: null,
+  appOpen: false,
   appList: { sessions: [], total: 0, loading: false, error: '', filteredBy: 'all', all: false },
   appPicked: new Set(),
+  guideOpen: false,
   poll: 0
 }
+
+// 给 agent 的系统提示词（页面「使用指引」里可一键复制）：
+// 只讲「需要查阅记忆时主动调用」，不涉及写入/收工汇报。
+// 工具名在 magpie 里带 memorysql_ 前缀；其他客户端前缀可能不同，认后半段即可。
+const GUIDE_PROMPT = `# MemorySQL 使用指引
+
+你有 MemorySQL 长期记忆库：跨 agent 的历史会话、项目总结和长期记忆。
+工具名以这些结尾（magpie 里带 memorysql_ 前缀）：
+get_context / get_project_brief / get_project_digest / list_sessions / get_session / search。
+
+需要查阅记忆时主动调用，不用等用户提醒：
+
+1. 开始任务、进入不熟悉的项目、用户说「续接 / 接着上次 / 继续做」：
+   先调用 get_context({ project: "<当前项目目录名>" })，每个会话最多一次。
+2. 用户问「上次怎么做的 / 为什么这样定 / 踩过什么坑」：
+   先调用 search({ query, project }) 再回答，结论要能指到具体会话。
+3. 接手做了一半的项目、被问「这个项目进展到哪了」：
+   用 get_project_brief 或 get_project_digest。
+4. 需要按项目 / agent / 时间列会话：用 list_sessions；
+   已有会话 id 要逐条看原文：用 get_session({ id })。
+
+查不到就直说没查到，不要凭印象编造。`
 
 const KIND_OPTIONS = ['persona', 'preference', 'fact', 'decision']
 const KIND_LABEL = { persona: '画像', preference: '偏好', fact: '事实', decision: '决策' }
@@ -86,10 +110,11 @@ function setStatus(text, kind = '') {
   node.className = `pill ${kind}`.trim()
 }
 
-function notice(text) {
+function notice(text, kind = '') {
   const node = $('#unavailable')
   node.hidden = !text
   node.textContent = text || ''
+  node.className = kind ? `notice ${kind}` : 'notice'
 }
 
 function fmtDay(seconds) {
@@ -137,7 +162,7 @@ async function loadStatus() {
     setStatus(bits.join(' · '), 'ok')
     if (state.backend !== 'embedded') {
       notice('app 后端：记忆管理请在 MemorySQL 应用里操作；这里仍可查看项目与搜索。')
-      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel']) {
+      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel', '#appImportPanel']) {
         const node = $(sel)
         if (node) node.hidden = true
       }
@@ -145,7 +170,7 @@ async function loadStatus() {
       if (list) list.replaceChildren(el('div', 'mem-none', 'app 后端：请到 MemorySQL 应用里管理记忆。'))
     } else {
       notice('')
-      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel']) {
+      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel', '#appImportPanel']) {
         const node = $(sel)
         if (node) node.hidden = false
       }
@@ -171,6 +196,7 @@ function switchView(view) {
     void loadDistill()
     void loadMemory()
     void loadActivity()
+    void refreshAppPanel()
   }
   if (view === 'projects') void loadProjects()
   if (view === 'search') {
@@ -1052,8 +1078,6 @@ async function loadTab() {
       setGenerateVisible(false)
       const qs = new URLSearchParams({ project, limit: '30' })
       if (state.agent) qs.set('agent', state.agent)
-      await loadAppStatus()
-      await loadAppSessions()
       const data = await api(`api/sessions?${qs.toString()}`)
       renderSessions(data.sessions)
       return
@@ -1072,7 +1096,7 @@ async function loadTab() {
 
 // ----- 从 MemorySQL 应用导入 ------------------------------------------------
 // 桌面应用全量扫描各 agent 自己的存储；插件只能看到经过 magpie 网关的会话。
-// 页面列出应用库里当前项目的会话，勾选后合并进插件库（只读应用库，不写它）。
+// 记忆页里单独一块可折叠区：列出应用库会话，勾选后合并进插件库（只读应用库）。
 
 async function loadAppStatus() {
   if (state.backend !== 'embedded') {
@@ -1088,7 +1112,7 @@ async function loadAppStatus() {
 
 function appLine(app) {
   if (!app) return '读取应用状态…'
-  if (!app.enabled) return '未开启'
+  if (!app.enabled) return '未开启（打开后可浏览应用里的会话）'
   if (!app.available) return '已开启 · 未找到应用数据库'
   const bits = [`插件里 ${app.total ?? 0} 场会话`]
   if (app.dbPath) bits.push(app.dbPath)
@@ -1099,12 +1123,12 @@ async function loadAppSessions() {
   state.appList.sessions = []
   state.appList.error = ''
   state.appList.filteredBy = 'all'
+  // 记忆页没有「当前项目」，列表始终跨项目
+  state.appList.all = true
   if (!state.app?.enabled || !state.app?.available) return
   state.appList.loading = true
   try {
     const qs = new URLSearchParams({ limit: '50' })
-    const project = state.appList.all ? '' : projectArg()
-    if (project) qs.set('project', project)
     if (state.agent) qs.set('agent', state.agent)
     const data = await api(`api/app/sessions?${qs.toString()}`)
     state.appList.sessions = Array.isArray(data.sessions) ? data.sessions : []
@@ -1120,18 +1144,45 @@ async function loadAppSessions() {
   for (const id of [...state.appPicked]) if (!visible.has(id)) state.appPicked.delete(id)
 }
 
-function refreshAppSessions() {
-  void (async () => {
-    await loadAppSessions()
-    await loadTab()
-  })()
+// 记忆页打开/刷新时调用：状态总是重读；展开且可用时才读会话清单。
+async function refreshAppPanel() {
+  if (state.backend !== 'embedded') return
+  await loadAppStatus()
+  if (state.appOpen && state.app?.enabled && state.app?.available) await loadAppSessions()
+  renderAppPanel()
 }
 
-function renderAppImportPanel() {
-  const app = state.app
-  const box = el('section', 'app-sync')
-  const head = el('div', 'app-sync-head')
+function renderAppPanel() {
+  const panel = $('#appImportPanel')
+  if (!panel) return
+  const line = $('#appImportLine')
+  if (line) {
+    line.textContent = appLine(state.app)
+    line.title = state.app?.error || '应用全量扫描各 agent；勾选的会话会合并进插件库，不会改动应用库'
+  }
+  const open = state.backend === 'embedded' && state.appOpen
+  panel.classList.toggle('open', open)
+  const head = $('#appImportHead')
+  if (head) head.setAttribute('aria-expanded', String(open))
+  const more = $('#appImportMore')
+  if (more) more.textContent = open ? '收起' : '展开'
+  const body = $('#appImportBody')
+  if (!body) return
+  body.hidden = !open
+  if (open) body.replaceChildren(renderAppImportBody())
+  else body.replaceChildren()
+}
 
+async function toggleAppPanel() {
+  state.appOpen = !state.appOpen
+  await refreshAppPanel()
+}
+
+function renderAppImportBody() {
+  const app = state.app
+  const wrap = el('div', 'app-body')
+
+  const top = el('div', 'app-row-top')
   const switchLabel = el('label', 'switch')
   switchLabel.title = '打开后可以浏览应用里的会话，勾选导入到插件库'
   const toggle = document.createElement('input')
@@ -1142,18 +1193,13 @@ function renderAppImportPanel() {
   switchLabel.append(toggle, el('span'))
 
   const who = el('div', 'who')
-  who.append(el('strong', '', '从 MemorySQL 应用导入'))
-  const line = el('span', 'sub', appLine(app))
-  line.title = app?.error || '应用全量扫描各 agent；勾选的会话会合并进插件库，不会改动应用库'
-  who.append(line)
-  head.append(switchLabel, who)
-
+  who.append(el('span', 'sub', appLine(app)))
   const refresh = el('button', 'ghost', '刷新')
   refresh.type = 'button'
   refresh.disabled = !app?.enabled || !app?.available
-  refresh.addEventListener('click', () => refreshAppSessions())
-  head.append(refresh)
-  box.append(head)
+  refresh.addEventListener('click', () => void refreshAppPanel())
+  top.append(switchLabel, who, refresh)
+  wrap.append(top)
 
   const actions = el('div', 'app-sync-actions')
   const dir = el('input', 'field')
@@ -1175,76 +1221,45 @@ function renderAppImportPanel() {
   importBtn.disabled = !app?.enabled || !app?.available || state.appPicked.size === 0
   importBtn.addEventListener('click', () => void importPickedAppSessions(importBtn))
   actions.append(dir, save, importBtn)
-  box.append(actions)
+  wrap.append(actions)
 
   if (!app?.enabled) {
-    box.append(el('p', 'muted hint', '打开上面的开关后，列出应用里的会话。'))
-    return box
+    wrap.append(el('p', 'muted hint', '打开上面的开关后，这里会列出应用里的会话。'))
+    return wrap
   }
   if (!app?.available) {
-    box.append(
+    wrap.append(
       el('p', 'muted hint', app?.error || '没有找到 MemorySQL 应用数据库（应用还没打开过时不会建库）')
     )
-    return box
+    const retry = el('button', 'ghost', '重新检测')
+    retry.type = 'button'
+    retry.addEventListener('click', () => void refreshAppPanel())
+    wrap.append(retry)
+    return wrap
   }
   if (state.appList.loading) {
-    box.append(el('p', 'muted hint', '正在读取应用里的会话…'))
-    return box
+    wrap.append(el('p', 'muted hint', '正在读取应用里的会话…'))
+    return wrap
   }
   if (state.appList.error) {
-    box.append(el('p', 'muted hint err', state.appList.error))
-    return box
+    wrap.append(el('p', 'muted hint err', state.appList.error))
+    return wrap
   }
 
   const sessions = state.appList.sessions
   if (sessions.length === 0) {
-    box.append(
-      el(
-        'p',
-        'muted hint',
-        state.appList.all ? '应用里没有符合条件的会话。' : '这个项目在应用里没有匹配到会话。'
-      )
-    )
-    if (!state.appList.all) {
-      const allBtn = el('button', 'ghost', '看全部项目')
-      allBtn.type = 'button'
-      allBtn.addEventListener('click', () => {
-        state.appList.all = true
-        refreshAppSessions()
-      })
-      box.append(allBtn)
-    }
-    return box
+    wrap.append(el('p', 'muted hint', '应用里还没有可导入的会话。'))
+    return wrap
   }
 
   const list = el('div', 'app-list')
   for (const session of sessions) list.append(renderAppSessionRow(session))
-  box.append(list)
+  wrap.append(list)
 
   const foot = el('div', 'app-sync-foot')
-  foot.append(
-    el(
-      'span',
-      'muted',
-      state.appList.all
-        ? `最近 ${sessions.length} 场（全部项目）`
-        : `最近 ${sessions.length} 场（当前项目）`
-    )
-  )
-  if (!state.appList.all && state.appList.filteredBy === 'name-like') {
-    foot.append(el('span', 'muted', '按项目名近似匹配'))
-  }
-  if (!state.appList.all) {
-    const allBtn = el('button', 'link', '看全部项目')
-    allBtn.type = 'button'
-    allBtn.addEventListener('click', () => {
-      state.appList.all = true
-      refreshAppSessions()
-    })
-    foot.append(allBtn)
-  }
-  box.append(foot)
-  return box
+  foot.append(el('span', 'muted', `最近 ${sessions.length} 场（全部项目）`))
+  wrap.append(foot)
+  return wrap
 }
 
 function renderAppSessionRow(session) {
@@ -1284,12 +1299,11 @@ function renderAppSessionRow(session) {
 async function saveAppImport(body) {
   try {
     await api('api/app/config', { method: 'POST', body })
-    await loadAppStatus()
-    await loadTab()
     notice('')
   } catch (err) {
     notice(`应用导入设置失败：${err.message}`)
   }
+  await refreshAppPanel()
 }
 
 async function importPickedAppSessions(button) {
@@ -1310,9 +1324,10 @@ async function importPickedAppSessions(button) {
       notice(`已从应用导入 ${n} 场会话（已合并进插件库）。`)
     }
     state.appPicked.clear()
-    await loadAppStatus()
-    await loadTab()
+    await refreshAppPanel()
+    void loadStatus()
     void loadProjects()
+    void loadActivity()
   } catch (err) {
     notice(`导入失败：${err.message}`)
     if (button) {
@@ -1322,13 +1337,108 @@ async function importPickedAppSessions(button) {
   }
 }
 
+// ----- 给 agent 的使用指引 -------------------------------------------------
+
+function renderGuide() {
+  const pre = $('#guidePrompt')
+  if (!pre) return
+  if (pre.textContent !== GUIDE_PROMPT) pre.textContent = GUIDE_PROMPT
+  const open = state.guideOpen
+  const panel = $('#guidePanel')
+  if (panel) panel.classList.toggle('open', open)
+  const head = $('#guideHead')
+  if (head) head.setAttribute('aria-expanded', String(open))
+  const more = $('#guideMore')
+  if (more) more.textContent = open ? '收起' : '展开'
+  const body = $('#guideBody')
+  if (body) body.hidden = !open
+}
+
+// 沙箱 iframe 里 navigator.clipboard 常被拒：退回「选中 + execCommand」，
+// 都失败就把整段选中，提示用户自己按 Ctrl+C。
+async function copyGuide() {
+  const btn = $('#guideCopy')
+  const hint = $('#guideCopyHint')
+  let ok = false
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(GUIDE_PROMPT)
+      ok = true
+    }
+  } catch {
+    /* try the fallback below */
+  }
+  if (!ok) {
+    const pre = $('#guidePrompt')
+    try {
+      const range = document.createRange()
+      range.selectNodeContents(pre)
+      const sel = window.getSelection()
+      sel.removeAllRanges()
+      sel.addRange(range)
+      ok = document.execCommand('copy')
+    } catch {
+      ok = false
+    }
+  }
+  if (hint) {
+    hint.textContent = ok ? '已复制，粘贴到 agent 的规则文件即可。' : '已选中，请按 Ctrl+C 复制。'
+    hint.className = ok ? 'muted ok' : 'muted err'
+  }
+  if (btn) {
+    const old = '复制提示词'
+    btn.textContent = ok ? '已复制' : '已选中'
+    setTimeout(() => {
+      btn.textContent = old
+      if (hint) {
+        hint.textContent = ''
+        hint.className = 'muted'
+      }
+    }, 2500)
+  }
+}
+
 function renderSessions(sessions) {
   const body = $('#detailBody')
   const wrap = el('div', 'sessions')
   const list = Array.isArray(sessions) ? sessions : []
-  if (state.backend === 'embedded') wrap.append(renderAppImportPanel())
+  let focusInput = null
   for (const session of list) {
     const row = el('div', 'session-row')
+    if (state.sess.renaming === session.id) {
+      const input = el('input', 'field session-rename')
+      input.type = 'text'
+      input.maxLength = 200
+      input.value = session.title || ''
+      input.placeholder = '会话标题'
+      input.title = '回车保存，Esc 取消'
+      const save = () => void renameSession(session.id, input.value)
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault()
+          save()
+        } else if (event.key === 'Escape') {
+          state.sess.renaming = null
+          renderSessions(list)
+        }
+      })
+      row.append(
+        input,
+        button('保存', save, 'primary', '保存标题（回车也可以）'),
+        button(
+          '取消',
+          () => {
+            state.sess.renaming = null
+            renderSessions(list)
+          },
+          'session-del',
+          '放弃这次改名'
+        )
+      )
+      focusInput = input
+      wrap.append(row)
+      continue
+    }
     const btn = el('button', 'session')
     btn.type = 'button'
     btn.title = `打开会话 #${session.id}，看最近 200 条消息`
@@ -1344,6 +1454,19 @@ function renderSessions(sessions) {
     btn.addEventListener('click', () => void openSession(session.id, session.title))
     row.append(btn)
 
+    row.append(
+      button(
+        '改名',
+        () => {
+          state.sess.renaming = session.id
+          state.sess.removing = null
+          renderSessions(list)
+        },
+        'session-ren',
+        `重命名会话 #${session.id} 的标题（只改插件库，不影响 agent 自己的存储）`
+      )
+    )
+
     const sure = state.sess.removing === session.id
     row.append(
       button(
@@ -1351,6 +1474,7 @@ function renderSessions(sessions) {
         () => {
           if (!sure) {
             state.sess.removing = session.id
+            state.sess.renaming = null
             renderSessions(list)
             return
           }
@@ -1367,10 +1491,29 @@ function renderSessions(sessions) {
   }
   if (list.length === 0) {
     wrap.append(
-      el('p', 'muted', '这个项目还没有会话。agent 经 magpie 网关跑一轮后会自动回写；也可以从上面的「从 MemorySQL 应用导入」里勾选。')
+      el('p', 'muted', '这个项目还没有会话。agent 经 magpie 网关跑一轮后会自动回写；也可以到「记忆」页的「从 MemorySQL 应用导入」里勾选。')
     )
   }
   body.replaceChildren(wrap)
+  if (focusInput) focusInput.focus()
+}
+
+async function renameSession(id, title) {
+  const text = String(title ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+  if (!text) {
+    notice('标题不能为空。')
+    return
+  }
+  try {
+    await api('api/sessions/rename', { method: 'POST', body: { id, title: text } })
+    state.sess.renaming = null
+    notice(`会话 #${id} 已重命名为「${text}」。`, 'ok')
+    await loadTab()
+  } catch (err) {
+    notice(`重命名失败：${err.message}`)
+  }
 }
 
 async function removeSession(id) {
@@ -1603,11 +1746,21 @@ function wire() {
       await loadDistill()
       await loadMemory()
       await loadActivity()
+      await refreshAppPanel()
     } else if (state.view === 'projects') {
       await loadProjects()
       if (state.selected) await loadTab()
     }
   })
+
+  // memory 页的可折叠区：应用导入 / 使用指引
+  $('#appImportHead').addEventListener('click', () => void toggleAppPanel())
+  $('#guideHead').addEventListener('click', () => {
+    state.guideOpen = !state.guideOpen
+    renderGuide()
+  })
+  $('#guideCopy').addEventListener('click', () => void copyGuide())
+  renderGuide()
 
   // memory controls
   $('#digestOn').addEventListener('change', (event) => {

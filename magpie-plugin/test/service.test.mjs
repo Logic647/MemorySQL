@@ -32,6 +32,10 @@ test('页面服务：状态/项目/静态页/token/CORS/来源校验', async (t)
   assert.match(csp, /connect-src 'self' http:\/\/127\.0\.0\.1:/)
   const html = await page.text()
   assert.match(html, /MemorySQL/)
+  // 应用导入和应用指引都放在「记忆」页（不在项目/会话页），且默认折叠
+  assert.match(html, /id="appImportPanel"[^>]*class="panel extras"/)
+  assert.match(html, /id="appImportBody" class="extra-body" hidden/)
+  assert.match(html, /id="guidePrompt"/)
   const token = html.match(/name="memorysql-token" content="([^"]+)"/)?.[1]
   assert.ok(token && token.length >= 32)
   const auth = { 'x-memorysql-token': token }

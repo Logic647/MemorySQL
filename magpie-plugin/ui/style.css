@@ -133,6 +133,11 @@ h2 {
   color: var(--text);
 }
 
+.notice.ok {
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--line));
+  background: color-mix(in srgb, var(--ok) 8%, var(--panel));
+}
+
 .layout {
   display: grid;
   grid-template-columns: minmax(220px, 0.9fr) minmax(320px, 1.7fr);
@@ -749,6 +754,29 @@ button {
   background: var(--bad);
   color: #fff;
 }
+.session-ren {
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.session-ren:hover {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+  color: var(--accent);
+}
+.session-rename {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  font-weight: 600;
+}
+.session-row .primary {
+  padding: 0 14px;
+  font-size: 12px;
+}
 .session-detail-head {
   display: flex;
   align-items: baseline;
@@ -996,30 +1024,32 @@ button {
   overflow-wrap: anywhere;
 }
 
-/* --- 与应用同步 ---------------------------------------------------------- */
-.app-sync {
+/* --- 与应用导入（记忆页的折叠区） -------------------------------------- */
+.app-body {
   display: grid;
   gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: var(--panel-2);
+  padding-top: 10px;
 }
-.app-sync-head {
+.app-row-top {
   display: flex;
   align-items: center;
   gap: 10px;
 }
-.app-sync-head .who {
+.app-row-top .who {
   display: grid;
   gap: 1px;
+  flex: 1;
   min-width: 0;
 }
-.app-sync-head .sub {
+.app-row-top .who strong {
+  font-size: 13px;
+}
+.app-row-top .sub {
+  color: var(--muted);
+  font-size: 11.5px;
   overflow-wrap: anywhere;
 }
-.app-sync-head .ghost {
-  margin-left: auto;
+.app-row-top .ghost {
   padding: 4px 8px;
   font-size: 11.5px;
 }
@@ -1097,4 +1127,149 @@ button {
   font-size: 11px;
   text-decoration: underline;
   cursor: pointer;
+}
+
+/* --- 记忆页：可折叠的附加区（应用导入 / 使用指引） --------------------- */
+.extras {
+  padding: 0;
+  margin-bottom: 12px;
+  overflow: hidden;
+}
+.extra-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+.extra-head:hover {
+  background: var(--panel-2);
+}
+.extra-head .who {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.extra-head strong {
+  font-size: 13.5px;
+}
+.extra-head .sub {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.extra-more {
+  flex: none;
+  padding: 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.extras.open {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+}
+.extras.open .extra-more {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent);
+}
+.extra-body {
+  padding: 0 14px 12px;
+  border-top: 1px solid var(--line);
+}
+.extra-body > .hint:first-child {
+  margin-top: 10px;
+}
+.prompt {
+  margin: 10px 0 0;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: 11.5px/1.6 ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 340px;
+  overflow: auto;
+}
+.extra-body .acts {
+  margin-top: 9px;
+}
+.extra-body .hint.ok {
+  color: var(--ok);
+}
+.extra-body .hint.err {
+  color: var(--bad);
+}
+
+/* --- 页面撑满视口：项目页占满剩余高度，别在底部留大片空白 ------------- */
+html,
+body {
+  min-height: 100vh;
+}
+body {
+  display: flex;
+  flex-direction: column;
+}
+main.view {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+#view-projects {
+  display: flex;
+  flex-direction: column;
+}
+#view-projects .layout {
+  flex: 1 1 auto;
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 320px;
+}
+#view-projects .panel.projects,
+#view-projects .panel.detail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+#view-projects .project-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+}
+#view-projects .detail-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+}
+#view-projects .result {
+  max-height: none;
+  min-height: 100%;
+}
+
+@media (max-width: 760px) {
+  #view-projects {
+    display: block;
+  }
+  #view-projects .layout {
+    display: grid;
+  }
+  #view-projects .project-list {
+    flex: none;
+    max-height: 44vh;
+  }
+  #view-projects .detail-body {
+    flex: none;
+    min-height: 220px;
+    max-height: 52vh;
+  }
 }

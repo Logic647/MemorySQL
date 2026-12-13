@@ -908,3 +908,59 @@ test('并发：两个连接同时写同一个库不会互相覆盖', async (t) =
   assert.ok(candidates.some((memory) => memory.text.includes('并发进度 A')))
   assert.ok(candidates.some((memory) => memory.text.includes('并发进度 B')))
 })
+
+test('会话重命名：改标题、空标题拒绝、FTS 跟着更新', async (t) => {
+  const backend = await fresh()
+  t.after(() => backend.close())
+  const imported = JSON.parse(
+    await backend.call('memory_import_session', {
+      agent: 'codex',
+      externalId: 'rename-1',
+      cwd: workPath('rename-demo'),
+      title: '旧标题',
+      messages: [
+        { role: 'user', content: '随便写点' },
+        { role: 'assistant', content: '好' }
+      ]
+    })
+  )
+  assert.ok(imported.id > 0)
+
+  const empty = backend.ui.renameSession({ id: imported.id, title: '   ' })
+  assert.equal(empty.ok, false)
+  assert.match(empty.error, /不能为空/)
+  const tooLong = backend.ui.renameSession({ id: imported.id, title: 'x'.repeat(201) })
+  assert.equal(tooLong.ok, false)
+  const missing = backend.ui.renameSession({ id: 999999, title: '新的' })
+  assert.equal(missing.ok, false)
+
+  const ok = backend.ui.renameSession({ id: imported.id, title: '  重命名后的  标题 ' })
+  assert.equal(ok.ok, true)
+  assert.equal(ok.title, '重命名后的 标题')
+
+  const listed = JSON.parse(
+    await backend.call('memory_list_sessions', {
+      cwd: workPath('rename-demo'),
+      limit: 10,
+      format: 'json'
+    })
+  )
+  assert.equal(listed[0].title, '重命名后的 标题')
+
+  const found = JSON.parse(
+    await backend.call('memory_search', { query: '重命名', format: 'json' }, { internal: true })
+  )
+  assert.ok(
+    found.some(
+      (hit) => hit.kind === 'session' && hit.sessionId === imported.id && hit.title === '重命名后的 标题'
+    ),
+    '搜索应命中新标题'
+  )
+  const gone = JSON.parse(
+    await backend.call('memory_search', { query: '旧标题', format: 'json' }, { internal: true })
+  )
+  assert.ok(
+    !gone.some((hit) => hit.kind === 'session' && hit.sessionId === imported.id),
+    '旧标题不应再被搜索命中'
+  )
+})

@@ -138,6 +138,52 @@
         <div id="activityChart" class="activity-chart" hidden></div>
       </section>
 
+      <!-- 从 MemorySQL 应用导入：桌面应用全量扫描各 agent，插件只看得到经网关的对话。
+           单独放在记忆页并默认折叠，避免项目/会话页被这一大块撑臃肿。 -->
+      <section id="appImportPanel" class="panel extras">
+        <button
+          type="button"
+          class="extra-head"
+          id="appImportHead"
+          aria-expanded="false"
+          title="浏览 MemorySQL 应用里的会话，勾选后合并进插件库（只读应用库）"
+        >
+          <span class="who">
+            <strong>从 MemorySQL 应用导入</strong>
+            <span id="appImportLine" class="sub">未开启</span>
+          </span>
+          <span class="extra-more" id="appImportMore">展开</span>
+        </button>
+        <div id="appImportBody" class="extra-body" hidden></div>
+      </section>
+
+      <!-- 给 agent 的使用指引：一段可直接复制的系统提示词，让 agent 自己知道何时查/存记忆 -->
+      <section id="guidePanel" class="panel extras">
+        <button
+          type="button"
+          class="extra-head"
+          id="guideHead"
+          aria-expanded="false"
+          title="一段给 agent 的系统提示词：何时查记忆、何时记一条"
+        >
+          <span class="who">
+            <strong>给 agent 的使用指引</strong>
+            <span class="sub">复制这段提示词到 agent 的规则文件，它会自主查/存记忆</span>
+          </span>
+          <span class="extra-more" id="guideMore">展开</span>
+        </button>
+        <div id="guideBody" class="extra-body" hidden>
+          <p class="muted hint">
+            打开上面的「记忆注入」后，agent 的第一条消息会自动带上续接包；这段提示词让它自己知道什么时候调工具。
+          </p>
+          <pre id="guidePrompt" class="prompt"></pre>
+          <div class="acts">
+            <button id="guideCopy" class="primary" type="button" title="复制整段提示词">复制提示词</button>
+            <span class="muted" id="guideCopyHint"></span>
+          </div>
+        </div>
+      </section>
+
       <section class="panel">
         <div class="mem-bar">
           <input

@@ -211,6 +211,10 @@ async function api(req, res, url, options, backendPromise) {
       if (!requireUi()) return
       return json(res, 200, ui.deleteSessions(body))
     }
+    if (url.pathname === '/api/sessions/rename' && method === 'POST') {
+      if (!requireUi()) return
+      return json(res, 200, ui.renameSession(body))
+    }
     if (url.pathname === '/api/app/status') {
       if (!requireUi()) return
       return json(res, 200, await ui.appImportStatus())
