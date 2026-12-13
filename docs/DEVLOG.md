@@ -4,6 +4,35 @@
 
 ---
 
+## 2026-12-13 · v0.7.12 发版(审计修复批次)+ 发版流程两个修复
+
+tag `d159abb`(main CI run `49085872500` 6/6 绿),20 资产、三清单公网 200、mac 双架构合并后 817B。
+
+**发版说明**:`docs/releases/v0.7.12-notes.md` 只写用户可感知的本应用修复(按用户要求**没有写使用统计**那部分);
+已发布 Release body 与之同源。
+
+**tag run 的坑(已修流程)**
+
+1. **`gh release upload <tag>` 对草稿返回 404**:v0.7.12 首跑 Windows job 在
+   「Attach native runtime zips」稳定报 `release not found`(新版 gh 用 `/releases/tags/<tag>` 解析,
+   草稿不在该端点),失败又 fail-fast 把 Linux 连带取消。修复:新增 `scripts/attach-runtime-assets.mjs`
+   —— 列 releases 找到草稿 id,删同名资产后 `uploads.github.com` 直传;CI 步骤改为调它。
+2. **本次收尾手工补齐**:从 Actions artifact 下载 Windows 产物(115MB)取 `native-runtime-win32-x64.zip` 直传草稿;
+   `out/tmp/finish-mac-manifest.mjs` 的上传段同样改成「草稿 id + 直传」(原 `gh release upload` 会 404),
+   合并后的 `latest-mac.yml` 817B、双架构校验通过。
+
+**发布后收尾(全部完成)**
+
+- 官网 `website/releases.json` 重新生成;6 个安装包 `sync-downloads`(6/6,600MB)→ `push-downloads 0.7.12` scp 到
+  `/var/www/msql-downloads/`,服务器 `/health` 的 `dlCachedFiles` 18;
+- winget 升版 **PR #505183**(手动 Contents API:fork 分支 `winget-memorysql-0.7.12` + 3 个 yaml);
+- 服务器 `/updates/latest.yml` 已返回 **0.7.12**(公网验证),客户端升级后开始产生统计日志;
+- 统计相关测试产生的 2 条 curl 日志已清空。
+
+**统计口径**:现有 0.7.11 装机仍从 GitHub 检查更新,升级到 0.7.12 后才会打到 memorysql.top。
+
+---
+
 ## 2026-12-13 · 使用统计(方案 B):更新检查改走官网 + 匿名访问日志
 
 用户要在不破坏「本地优先/无内容遥测」的前提下估算使用人数,选定方案 B:**只有版本清单走官网,

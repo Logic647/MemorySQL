@@ -187,4 +187,7 @@ jobs:
           # 表达式直接插进 run 会被 bash 解析(tag 名里的 $(…) 会被执行);
           # 经 env 传入才是字面值
           REF_NAME: ${{ github.ref_name }}
-        run: gh release upload "$REF_NAME" dist/native-runtime-*.zip --clobber --repo Logic647/MemorySQL
+        # 不能用 `gh release upload <tag>`:新版 gh 按 /releases/tags/<tag>
+        # 解析,草稿在该端点 404 → 稳定报 "release not found"(v0.7.12 实测)。
+        # 脚本改为按 tag 找草稿 id + uploads.github.com 直传。
+        run: node scripts/attach-runtime-assets.mjs "$REF_NAME"
