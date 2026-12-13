@@ -216,3 +216,84 @@ describe('fallbackTitle (无 LLM 时的兜底标题)', () => {
     expect(get('noise-only').title).toBe('noise-only')
   })
 })
+
+/**
+ * 铁律 3「LLM 不可用时自动降级回规则」的完整含义:
+ * 过去只覆盖「没配置」(available()=false),「配置了但调用失败」会直接落到
+ * 最粗糙的 fallbackTitle,summary 为空串,而 content_hash 不变后也不再补总结 ——
+ * 一次网络故障就永久丢掉这批会话的摘要。
+ */
+describe('LLM 摘要调用失败 → 继续尝试下一个可用 provider', () => {
+  it('首个 provider 抛错时用规则摘要器,而不是空摘要 + 首行标题', async () => {
+    const svc = createIngestService({
+      sqlite: db,
+      getSummarizer: () => ({
+        id: 'llm',
+        available: () => true,
+        summarize: async () => {
+          throw new Error('connect ECONNREFUSED')
+        }
+      }),
+      getFallbackSummarizers: () => [
+        {
+          id: 'llm',
+          available: () => true,
+          summarize: async () => {
+            throw new Error('dup')
+          }
+        },
+        {
+          id: 'rules',
+          available: () => true,
+          summarize: () => ({ title: '规则标题', summary: '目标: 演示\n结果: 完成' })
+        }
+      ],
+      onIngest: () => {}
+    })
+
+    await svc.ingestSessions([session({ externalId: 'fb-1', title: undefined })])
+    const row = get('fb-1')
+    expect(row.title).toBe('规则标题')
+    expect(row.summary).toBe('目标: 演示\n结果: 完成')
+  })
+
+  it('所有 provider 都失败才回落 fallbackTitle(行为不变)', async () => {
+    const svc = createIngestService({
+      sqlite: db,
+      getSummarizer: () => ({
+        id: 'llm',
+        available: () => true,
+        summarize: () => null
+      }),
+      getFallbackSummarizers: () => [{ id: 'rules', available: () => true, summarize: () => null }],
+      onIngest: () => {}
+    })
+
+    await svc.ingestSessions([
+      session({ externalId: 'fb-2', title: undefined, messages: [{ role: 'user', content: '首行就是标题' }] })
+    ])
+    const row = get('fb-2')
+    expect(row.title).toBe('首行就是标题')
+    expect(row.summary).toBe('')
+  })
+})
+
+describe('device_id:不再恒为 local', () => {
+  it('入库的会话与消息都带真实设备 id(同步时能区分来源)', async () => {
+    const svc = createIngestService({
+      sqlite: db,
+      getSummarizer: () => null,
+      getDeviceId: () => 'dev-test123',
+      onIngest: () => {}
+    })
+    await svc.ingestSessions([session({ externalId: 'dev-1' })])
+    const s = get('dev-1') as { id: number; device_id: string }
+    expect(s.device_id).toBe('dev-test123')
+    const msgs = db
+      .prepare(`SELECT device_id, updated_at FROM session_messages WHERE session_id = ?`)
+      .all(s.id) as Array<{ device_id: string; updated_at: number }>
+    expect(msgs.length).toBeGreaterThan(0)
+    expect(msgs.every((m) => m.device_id === 'dev-test123')).toBe(true)
+    expect(msgs.every((m) => m.updated_at > 0)).toBe(true)
+  })
+})

@@ -1,6 +1,5 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import crypto from 'node:crypto'
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
 import { listWithin, withinRoot } from '../../main/core/safe-path'
 import { mergeBundle, type SyncBundle } from './sync-merge'
@@ -16,16 +15,16 @@ const plugin: MemorySQLPlugin = {
   manifest: {
     id: 'sync-folder',
     name: 'Sync: Folder (incremental)',
-    version: '0.1.0'
+    version: '0.1.0',
+    // 设备身份与库写入都依赖 core-schema 的服务;显式声明依赖也保证初始化顺序
+    requires: ['core-schema']
   },
 
   init(ctx) {
-    // stable per-install device identity
-    let deviceId = ctx.settings.get('deviceId', '')
-    if (!deviceId) {
-      deviceId = `dev-${crypto.randomBytes(4).toString('hex')}`
-      ctx.settings.set('deviceId', deviceId)
-    }
+    // 设备身份由 core-schema 统一生成并共享(业务表的 device_id 与同步目录
+    // 必须是同一个 id;过去两边各生成一个,devices 表里会出现两个身份)
+    const deviceId = ctx.services.use<{ get(): string }>('device-id').get()
+    if (ctx.settings.get('deviceId', '') !== deviceId) ctx.settings.set('deviceId', deviceId)
     ctx.db.sqlite
       .prepare('INSERT OR IGNORE INTO devices (id, name, created_at) VALUES (?, ?, ?)')
       .run(deviceId, process.env.COMPUTERNAME ?? 'unknown', Date.now())
@@ -65,9 +64,11 @@ const plugin: MemorySQLPlugin = {
       // ---- push ---------------------------------------------------------
       const sessions = ctx.db.sqlite
         .prepare(
-          `SELECT agent_type, external_id, cwd, started_at, ended_at, title, summary,
-                  content_hash, message_count, tool_call_count, updated_at
-           FROM sessions WHERE updated_at > ? AND deleted = 0`
+          `SELECT s.agent_type, s.external_id, s.cwd, s.started_at, s.ended_at, s.title, s.summary,
+                  s.content_hash, s.message_count, s.tool_call_count, s.updated_at,
+                  s.is_subagent, s.parent_external_id, p.path AS project_path
+             FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
+            WHERE s.updated_at > ? AND s.deleted = 0`
         )
         .all(since) as SyncBundle['sessions']
       const sessionIds = new Map(
@@ -82,7 +83,7 @@ const plugin: MemorySQLPlugin = {
       )
       const messages: SyncBundle['messages'] = []
       const msgStmt = ctx.db.sqlite.prepare(
-        'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? ORDER BY seq'
+        'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 ORDER BY seq'
       )
       for (const s of sessions) {
         const id = sessionIds.get(`${s.agent_type}\u0000${s.external_id}`)
@@ -166,7 +167,9 @@ const plugin: MemorySQLPlugin = {
       }
       // cap the ledger
       const ledger = [...importedSet]
-      // rolling ledger: keep the most recent 2000 so old bundles never replay
+      // 滚动账本只保留**最近** 2000 个标记(插入序);被丢掉的是最早的那些,
+      // 所以超限后对应旧 bundle 会在下一轮再合并一次 —— 合并按自然键 + LWW
+      // 且内容哈希相同即跳过,重放是幂等的(计数不会虚高),只是多读几个文件。
       ctx.settings.set('importedFiles', ledger.slice(-2000))
 
       ctx.settings.set('lastSyncAt', Date.now())

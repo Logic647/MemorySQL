@@ -184,12 +184,24 @@ function json(res, code, obj) {
 function readBody(req) {
   return new Promise((resolve) => {
     let b = ''
+    let done = false
+    const finish = (v) => {
+      if (done) return
+      done = true
+      resolve(v)
+    }
     req.on('data', (c) => {
       b += c
-      if (b.length > 4096) req.destroy() // 防垃圾大包
+      if (b.length > 4096) {
+        // 防垃圾大包。req.destroy() 不带 error 只触发 'close'(不触发 end/error);
+        // 过去只监听 end/error,这个 promise 永远不 settle,请求一直吊到客户端超时。
+        req.destroy()
+        finish(b)
+      }
     })
-    req.on('end', () => resolve(b))
-    req.on('error', () => resolve(b))
+    req.on('end', () => finish(b))
+    req.on('error', () => finish(b))
+    req.on('close', () => finish(b))
   })
 }
 

@@ -505,11 +505,13 @@ describe('memory_write attribution + dedup', () => {
     })
     expect(out).toContain('已写入记忆')
     const row = db
-      .prepare(`SELECT agent_type, project_id, tags, scope FROM memories WHERE content = '偏好中文注释'`)
-      .get() as { agent_type: string | null; project_id: number | null; tags: string | null; scope: string }
+      .prepare(`SELECT agent_type, project_id, tags, scope, locked FROM memories WHERE content = '偏好中文注释'`)
+      .get() as { agent_type: string | null; project_id: number | null; tags: string | null; scope: string; locked: number }
     expect(row.agent_type).toBe('codex')
     expect(row.project_id).toBe(1)
     expect(JSON.parse(row.tags ?? '[]')).toEqual(['风格', '注释'])
+    // 经 MCP 明确写下的结论默认锁定:auto-curator 只能改未锁定的行
+    expect(row.locked).toBe(1)
 
     const dup = await call('memory_write', { kind: 'fact', content: '偏好中文注释' })
     expect(dup).toContain('已存在相同内容的记忆')

@@ -252,7 +252,9 @@ textarea:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
 const $ = (s) => document.querySelector(s);
 const tok = new URLSearchParams(location.search).get('token') ?? localStorage.getItem('msql_token') ?? '';
 const H = tok ? { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
-const U = (p) => p + (tok ? '?token=' + encodeURIComponent(tok) : '');
+/* token 只走 Authorization 头:拼进 query 会留在 nginx access log 里(明文、长期留存)。
+   ?token= 仍被服务端接受,只用于「书签分享」这一条人工入口。 */
+const U = (p) => p;
 
 let STATE = { results: [], probe: null };
 let FILTER = 'all';
@@ -266,7 +268,9 @@ const VERDICT = {
   blackbox_only: ['b-bb','仅黑盒'],
   stale:         ['b-medium','数据过期']
 };
-const esc = (t) => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+/* 单引号必须一起转义:下面的 onclick="showDetail('…')" 是用单引号包的 JS 字符串字面量,
+   只转 & < > " 时,上报的 source 名 x');alert(1)// 会闭合字符串并注入语句。 */
+const esc = (t) => String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 async function load() {
   try {
@@ -351,7 +355,7 @@ function probeBar(id) {
     : '';
   return `<div class="probe">
     <span class="tag">${srcLabel}</span>
-    <span class="badge ${cls}">${label}</span>
+    <span class="badge ${esc(cls)}">${esc(label)}</span>
     ${gapBadge}
     ${meta ? `<span class="txt">${esc(meta)}</span>` : ''}
     <span class="txt">${esc(p.detail)}</span>
@@ -505,9 +509,9 @@ function card(r) {
   const warnish = r.risk === 'medium' || (p && p.verdict === 'checker_error');
 
   const cls = attention ? 'attention' : warnish ? 'warnish' : (r.risk === 'unknown' ? 'dimmed' : '');
-  const riskBadge = `<span class="badge b-${r.risk}">白盒 ${RISK_LABEL[r.risk] ?? r.risk}</span>`;
+  const riskBadge = `<span class="badge b-${esc(r.risk)}">白盒 ${esc(RISK_LABEL[r.risk] ?? r.risk)}</span>`;
   const bbBadge = bb ? `<span class="badge b-bb">闭源</span>` : '';
-  const pbBadge = pb ? `<span class="badge ${pb[0]}">黑盒 ${pb[1]}</span>` : '';
+  const pbBadge = pb ? `<span class="badge ${esc(pb[0])}">黑盒 ${esc(pb[1])}</span>` : '';
   // LLM 徽章:只在真有结论或有异常时出现,「未调用/未启用」不占头部
   const llmBadge = (ls.kind === 'hit' || ls.kind === 'clear' || ls.kind === 'err')
     ? `<span class="badge ${ls.kind === 'hit' ? 'b-llmhit' : ls.kind === 'err' ? 'b-err' : 'b-llmok'}">${ls.label}</span>`
@@ -527,9 +531,10 @@ function card(r) {
   const reason = r.risk === 'unknown' ? `<div class="act"><span class="hint">${esc(r.reason || '')}</span></div>` : '';
 
   const manual = r.risk === 'unknown' ? `
-    <textarea id="m-${r.agentId}" style="display:none" placeholder="粘贴该 agent 的更新日志…"></textarea>
+    <textarea id="m-${esc(r.agentId)}" style="display:none" placeholder="粘贴该 agent 的更新日志…"></textarea>
     <div class="act" style="margin-top:0;padding-top:0">
-      <button onclick="showManual('${r.agentId}')">手动粘贴 changelog</button>
+      <button onclick="showManual('${esc(r.agentId)}')">手动粘贴 changelog</button>
+      <button onclick="submitManual('${esc(r.agentId)}')">提交评估</button>
     </div>` : '';
 
   // 「使用规则」层:该 agent 认哪个规则文件 + 证据等级。数据来自台账 rules 字段

@@ -115,6 +115,27 @@ describe('parserVersion:解析器升版后全量回填一次', () => {
     expect(h.calls).toMatchObject({ full: 1, since: 1 })
   })
 
+  it('全量读到 0 条(库被锁/布局不认识)不消耗回填窗口,下次仍全量重试', async () => {
+    let fullCalls = 0
+    const h = harness({
+      collect: () => {
+        fullCalls++
+        return []
+      }
+    })
+    h.settings.set('fullScanDone', true)
+    h.settings.set('scanWatermark', 1_700_000_000_000)
+    h.settings.set('parserVersion', 0)
+
+    await h.scan()
+    expect(fullCalls).toBe(1)
+    // 源暂时读不出内容 ≠ 回填成功:版本号必须留在旧值
+    expect(h.settings.get('parserVersion', 0)).toBe(0)
+
+    await h.scan()
+    expect(fullCalls).toBe(2)
+  })
+
   it('回填失败不落版本号(下次还会重试全量)', async () => {
     const h = harness()
     h.settings.set('fullScanDone', true)

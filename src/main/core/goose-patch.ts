@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { backupOnce } from './backup'
 
 /**
  * Goose 的 MCP 配置写入。
@@ -114,7 +115,7 @@ export function upsertGooseExtension(lines: string[], url: string): string[] {
 export function upsertGooseConfig(configPath: string, mcpUrl: string): string {
   const raw = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf-8') : ''
   const hadFile = raw !== ''
-  if (hadFile) fs.copyFileSync(configPath, `${configPath}.bak-memorysql`)
+  if (hadFile) backupOnce(configPath)
   const eol = raw.includes('\r\n') ? '\r\n' : '\n'
   const lines = raw === '' ? [] : raw.split(/\r?\n/)
   // 尾随空行先去掉(append 场景避免双空行),写出时补回一个

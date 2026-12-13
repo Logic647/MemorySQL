@@ -105,9 +105,13 @@ describe('任何改动 results / probe 的路径都要重算摘要', () => {
     expect(reIdx).toBeGreaterThan(setIdx)
   })
 
-  it('/api/manual 改完 results 后重算', () => {
+  it('/api/manual 改完 results 后重算(走队列,回执不等 LLM)', () => {
     const h = serverSrc.slice(serverSrc.indexOf("url.pathname === '/api/manual'"))
-    expect(h.slice(0, 2000)).toMatch(/recomputeSummary\(\)/)
+    const seg = h.slice(0, 2500)
+    // 与 /api/probe 同一条教训:先落盘回执,摘要经 refreshSummarySoon 串行追,
+    // 不能再直接 recomputeSummary().finally(回执等 LLM → 504)
+    expect(seg).toMatch(/refreshSummarySoon\(\)/)
+    expect(seg.indexOf('json(res, 200')).toBeLessThan(seg.indexOf('refreshSummarySoon()'))
   })
 
   it('runOnce 也会重算摘要(定时刷新的主路径)', () => {

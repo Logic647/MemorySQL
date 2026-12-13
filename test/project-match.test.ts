@@ -53,6 +53,23 @@ describe('matchProjects', () => {
     const m = matchProjects(rows, 'db-course')!
     expect(m.tier).toBe('path')
     expect(m.rows.map((r) => r.id)).toEqual([9])
+
+    // 完整路径也按末段比较
+    expect(matchProjects(rows, 'H:/桌面/MemorySQL/src')!.rows.map((r) => r.id)).toEqual([3])
+  })
+
+  /**
+   * 事故回归(2026-12-11 审计):路径段匹配过去比**任意一段**,关键词只要是
+   * 父目录名,该目录下所有项目就被一次性合并(「桌面」一次并掉 4 个无关项目),
+   * 项目记忆/总结/会话全部串台。现在只比末段。
+   */
+  it('父目录名不再合并该目录下的所有项目', () => {
+    const m = matchProjects(rows, '桌面')
+    expect(m?.tier).not.toBe('path')
+    // 没有项目叫「桌面」→ 落到子串兜底,只取最近活跃的一个并列出候选
+    expect(m?.tier).toBe('substring')
+    expect(m!.rows).toHaveLength(1)
+    expect(m!.others.length).toBeGreaterThan(0)
   })
 
   it('没有精确命中才退回子串:只取最近活跃的一个,其余列为候选', () => {

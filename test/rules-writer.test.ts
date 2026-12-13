@@ -3,7 +3,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AGENTS, AGENT_BY_ID } from '../src/shared/upstream-agents'
-import { buildRulesBlock, resolveRulesTargets, writeRules, MARKER_BEGIN, MARKER_END } from '../src/main/core/rules-writer'
+import {
+  buildRulesBlock,
+  removeRules,
+  resolveRulesTargets,
+  writeRules,
+  MARKER_BEGIN,
+  MARKER_END
+} from '../src/main/core/rules-writer'
 
 /**
  * 「写入使用规则」第二层。目标路径全部来自台账 rules 字段 ——
@@ -102,6 +109,26 @@ describe('写入器', () => {
     expect(fs.readFileSync(file, 'utf-8')).toBe(`${MARKER_BEGIN}\n半截块\n`)
   })
 
+  it('end 标记残留在 begin 之前时按 begin 之后找 end,不会每写一次多一份块', () => {
+    const projectDir = path.join(tmp, 'proj')
+    fs.mkdirSync(projectDir)
+    const file = path.join(projectDir, 'CODEBUDDY.md')
+    // 用户手删了块首行,留下一个位于 begin 之前的 end 标记
+    const seed = `${MARKER_END}\n\n# 用户规则\n\n${MARKER_BEGIN}\n旧块\n${MARKER_END}\n`
+    fs.writeFileSync(file, seed, 'utf-8')
+
+    writeRules('codebuddy', rulesOf('codebuddy'), { projectDir })
+    const once = fs.readFileSync(file, 'utf-8')
+    writeRules('codebuddy', rulesOf('codebuddy'), { projectDir })
+    const twice = fs.readFileSync(file, 'utf-8')
+
+    expect(once.split(MARKER_BEGIN).length - 1).toBe(1)
+    expect(twice.split(MARKER_BEGIN).length - 1).toBe(1)
+    // 旧实现每写一次多一份完整块(约 +1KB),这里必须稳定
+    expect(twice.length).toBe(once.length)
+    expect(twice).toContain('# 用户规则')
+  })
+
   it('qoder 是规则目录:写 <dir>/memorysql.md,不覆盖用户已有规则文件', () => {
     const projectDir = path.join(tmp, 'proj')
     fs.mkdirSync(path.join(projectDir, '.qoder', 'rules'), { recursive: true })
@@ -180,5 +207,49 @@ describe('块内容', () => {
     expect(content.split(MARKER_BEGIN).length - 1).toBe(1)
     expect(content).toContain('/mcp connect memorysql')
     expect(content).toContain('# 我的项目')
+  })
+})
+
+describe('removeRules:写入的对称入口', () => {
+  it('删除带标记的块后文件回到写入前的样子,不碰用户自己的规则', () => {
+    const projectDir = path.join(tmp, 'proj')
+    fs.mkdirSync(projectDir)
+    const file = path.join(projectDir, 'CODEBUDDY.md')
+    const seed = '# 我的项目规则\n\n- 不要乱动目录结构\n'
+    fs.writeFileSync(file, seed, 'utf-8')
+
+    writeRules('codebuddy', rulesOf('codebuddy'), { projectDir })
+    expect(fs.readFileSync(file, 'utf-8')).toContain(MARKER_BEGIN)
+
+    const r = removeRules('codebuddy', rulesOf('codebuddy'), { projectDir })
+    expect(r.ok).toBe(true)
+    expect(r.removed).toContain(file)
+    const after = fs.readFileSync(file, 'utf-8')
+    expect(after).not.toContain(MARKER_BEGIN)
+    expect(after).toContain('# 我的项目规则')
+    expect(after).toContain('不要乱动目录结构')
+  })
+
+  it('文件里没有标记块 → 不改动,返回 skipped', () => {
+    const projectDir = path.join(tmp, 'proj')
+    fs.mkdirSync(projectDir)
+    const file = path.join(projectDir, 'CODEBUDDY.md')
+    fs.writeFileSync(file, '# 只有我自己的规则\n', 'utf-8')
+    const r = removeRules('codebuddy', rulesOf('codebuddy'), { projectDir })
+    expect(r.ok).toBe(true)
+    expect(r.removed).toEqual([])
+    expect(r.skipped).toContain(file)
+    expect(fs.readFileSync(file, 'utf-8')).toBe('# 只有我自己的规则\n')
+  })
+
+  it('标记不配对时拒绝移除,不碰坏文件', () => {
+    const projectDir = path.join(tmp, 'proj')
+    fs.mkdirSync(projectDir)
+    const file = path.join(projectDir, 'CODEBUDDY.md')
+    const seed = `${MARKER_BEGIN}\n半截块\n`
+    fs.writeFileSync(file, seed, 'utf-8')
+    const r = removeRules('codebuddy', rulesOf('codebuddy'), { projectDir })
+    expect(r.ok).toBe(false)
+    expect(fs.readFileSync(file, 'utf-8')).toBe(seed)
   })
 })

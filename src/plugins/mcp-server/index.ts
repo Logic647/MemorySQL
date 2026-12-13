@@ -131,7 +131,8 @@ function startServer(): void {
     server.on('error', (e: NodeJS.ErrnoException) => {
       if (e.code === 'EADDRINUSE' && attempts < 10) {
         attempts++
-        portNote = `端口 ${port} 被占用,已自动改用 ${port + 1}(可在设置中固定)`
+        // 端口一变,agent 配置里写的旧 URL 就连不上了:提示必须给出恢复动作
+        portNote = `端口 ${port} 被占用,已自动顺延到 ${port + 1};agent 配置里的旧端口需在「连接向导」重跑「一键连接」才会更新(也可在设置中固定端口后重启)`
         ctx.log.warn(portNote)
         port += 1
         server?.close()

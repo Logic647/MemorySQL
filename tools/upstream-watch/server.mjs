@@ -15,6 +15,7 @@
  * 状态持久化到 state.json(零依赖,原子写)。
  */
 import http from 'node:http'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -213,10 +214,18 @@ async function runOnce() {
     // 是零散的 llmError,面板上看起来像"LLM 判断不出影响",很容易被当成结论忽略。
     // 这是本项目最在意的一类故障:看起来有结论,其实那个结论是缺失造成的。
     const upstreams = await mapLimit(agents, 4, (a) => fetchUpstream(a), note('抓取'))
+    // 闭源 agent 的结论只能来自用户手动粘贴的 changelog;定时抓取/重启过去会把
+    // 它整体覆盖回 unknown,手动评估活不过 24 小时。手动结论优先于本轮抓取结果。
+    const evaluateOne = (agent, upstream) => {
+      const manual = state.manualNotes?.[agent.id]
+      return manual?.notes
+        ? evaluate(agent, { notes: manual.notes, version: manual.version ?? '手动提供', notesProvided: true })
+        : evaluate(agent, upstream)
+    }
     const out = await mapLimit(
       agents,
       2,
-      async (agent, i) => llmEnhance(evaluate(agent, upstreams[i]), agent),
+      async (agent, i) => llmEnhance(evaluateOne(agent, upstreams[i]), agent),
       note('评估')
     )
     // 评估失败的槽位没有结果,补一条占位,保证 results 与台账**逐项对齐** ——
@@ -250,11 +259,19 @@ async function runOnce() {
   }
 }
 
+/** 定长比较:字符串 === 会在第一个不同字节短路,耗时随公共前缀长度变化 */
+function safeEqual(a, b) {
+  const ab = Buffer.from(String(a ?? ''))
+  const bb = Buffer.from(String(b ?? ''))
+  if (ab.length !== bb.length) return false
+  return crypto.timingSafeEqual(ab, bb)
+}
+
 function auth(req, res) {
   if (!TOKEN) return true
   const h = req.headers.authorization ?? ''
   const q = req.url.includes('token=') ? new URL(req.url, 'http://x').searchParams.get('token') : ''
-  if (h === `Bearer ${TOKEN}` || q === TOKEN) return true
+  if (safeEqual(h, `Bearer ${TOKEN}`) || safeEqual(q, TOKEN)) return true
   res.writeHead(401, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify({ error: 'unauthorized' }))
   return false
@@ -474,11 +491,14 @@ const server = http.createServer((req, res) => {
         if (!agent) return json(res, 400, { error: 'unknown agent' })
         const r = evaluate(agent, { notes, version: '手动提供', notesProvided: true })
         state.results = state.results.filter((x) => x.agentId !== agentId).concat(r)
-        // 手动补的 changelog 会改变该 agent 的判定 → 摘要同样要重算,理由同 /api/probe
-        void recomputeSummary().finally(() => {
-          saveState()
-          json(res, 200, state)
-        })
+        // 手动结论要单独存档:runOnce 下次定时抓取用它代替空 notes(否则又变回 unknown)
+        state.manualNotes = state.manualNotes ?? {}
+        state.manualNotes[agentId] = { notes: String(notes ?? ''), version: '手动提供', at: new Date().toISOString() }
+        // 先落盘先回执,摘要走队列异步追(与 /api/probe 同一条教训:
+        // 写端点的回执不得等 LLM,且 state.summary 只能有一个写入者)
+        saveState()
+        json(res, 200, { ok: true, agentId, accepted: true, summary: 'pending' })
+        void refreshSummarySoon()
       } catch (e) {
         json(res, 400, { error: String(e?.message ?? e) })
       }

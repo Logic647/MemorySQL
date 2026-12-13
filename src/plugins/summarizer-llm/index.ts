@@ -137,7 +137,9 @@ export function isLlmReady(cfg: LlmConfig): boolean {
 async function callLlm(
   cfg: LlmConfig,
   transcript: string,
-  maxTokens = 300,
+  // 默认 800:会话摘要(标题+几行摘要)在 300 下对推理型模型(MiMo/DeepSeek
+  // reasoner 类)会被思考 token 吃光而截断 → 解析失败 → 摘要静默退化成空串。
+  maxTokens = 800,
   system?: string,
   timeoutMs = 45_000
 ): Promise<string> {
@@ -176,7 +178,7 @@ async function callLlm(
           { role: 'system', content: system ?? SYSTEM_PROMPT },
           { role: 'user', content: transcript }
         ],
-        options: { temperature: 0.2 }
+        options: { temperature: 0.2, num_predict: maxTokens }
       }
     }
     const res = await fetch(url, {

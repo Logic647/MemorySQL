@@ -49,18 +49,26 @@ export default function MemoriesView() {
   const [projectFilter, setProjectFilter] = useState<number | null>(null)
   const [showRetired, setShowRetired] = useState(false)
   const [detecting, setDetecting] = useState(false)
+  /** 读取失败不能渲染成「暂无记忆」(库里有数据,界面却说没有) */
+  const [loadErr, setLoadErr] = useState<string | null>(null)
   const [conflicts, setConflicts] = useState<
     Array<{ aId: number; bId: number; reason: string; aExcerpt: string; bExcerpt: string }>
   >([])
 
   const load = useCallback(async (): Promise<void> => {
     const scope = scopeFilter === 'all' ? undefined : scopeFilter
-    const first = (await api.memories({
-      scope,
-      projectId: projectFilter ?? undefined
-    })) as unknown as MemoryRow[]
-    setRows(first)
-    setHasMore(first.length >= PAGE)
+    try {
+      const first = (await api.memories({
+        scope,
+        projectId: projectFilter ?? undefined
+      })) as unknown as MemoryRow[]
+      setRows(first)
+      setHasMore(first.length >= PAGE)
+      setLoadErr(null)
+    } catch (err) {
+      setLoadErr(err instanceof Error ? err.message : String(err))
+      return
+    }
     try {
       setProjects(await api.memoriesProjects())
     } catch {
@@ -70,13 +78,17 @@ export default function MemoriesView() {
 
   const loadMore = useCallback(async (): Promise<void> => {
     const scope = scopeFilter === 'all' ? undefined : scopeFilter
-    const more = (await api.memories({
-      offset: rows.length,
-      scope,
-      projectId: projectFilter ?? undefined
-    })) as unknown as MemoryRow[]
-    setRows((cur) => [...cur, ...more])
-    setHasMore(more.length >= PAGE)
+    try {
+      const more = (await api.memories({
+        offset: rows.length,
+        scope,
+        projectId: projectFilter ?? undefined
+      })) as unknown as MemoryRow[]
+      setRows((cur) => [...cur, ...more])
+      setHasMore(more.length >= PAGE)
+    } catch (err) {
+      setMsg(`加载更多失败: ${String(err)}`)
+    }
   }, [rows.length, scopeFilter, projectFilter])
 
   useEffect(() => {
@@ -464,7 +476,8 @@ export default function MemoriesView() {
       )}
 
       <div className="mem-list">
-        {filteredCount === 0 && (
+        {loadErr && <div className="empty">记忆读取失败:{loadErr}</div>}
+        {!loadErr && filteredCount === 0 && (
           <div className="empty">
             {kindFilter !== 'all'
               ? '该分类暂无记忆'

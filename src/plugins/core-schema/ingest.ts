@@ -75,6 +75,14 @@ export interface IngestService {
 export interface IngestDeps {
   sqlite: Database.Database
   getSummarizer: () => SummarizerProvider | null
+  /** 本机设备 id(同步用);缺省 'local' 保留单机语义与测试替身 */
+  getDeviceId?: () => string
+  /**
+   * 其余可用 provider(按注册顺序)。首个 provider(通常是 LLM)调用失败时
+   * 继续尝试下一个(规则摘要器)—— 铁律 3 的「LLM 不可用时自动降级回规则」
+   * 过去只覆盖「未配置」,「配置了但调用失败」会直接落到最粗糙的 fallbackTitle。
+   */
+  getFallbackSummarizers?: () => SummarizerProvider[]
   onIngest: (sessionIds: number[]) => void
 }
 
@@ -111,12 +119,20 @@ function firstLine(text: string): string {
 }
 
 export function createIngestService(deps: IngestDeps): IngestService {
-  const { sqlite, getSummarizer, onIngest } = deps
+  const { sqlite, getSummarizer, getFallbackSummarizers, onIngest } = deps
+  const deviceIdOf = (): string => deps.getDeviceId?.() ?? 'local'
   const now = () => Date.now()
   // serializes concurrent ingest invocations across their await boundaries
   let ingestRunning: Promise<void> | null = null
 
-  const stmtProjectFind = sqlite.prepare('SELECT id FROM projects WHERE path = ?')
+  // Windows 路径大小写不敏感:写侧与 projectPathKey 的比较口径必须一致,
+  // 否则同一目录 H:\Desktop\X 与 h:\desktop\x 会各插一行(projects.path 是
+  // BINARY collation,UNIQUE 挡不住),项目列表/会话归属/项目总结裂成两条。
+  const stmtProjectFind = sqlite.prepare(
+    process.platform === 'win32'
+      ? 'SELECT id FROM projects WHERE path = ? COLLATE NOCASE'
+      : 'SELECT id FROM projects WHERE path = ?'
+  )
   const stmtProjectIns = sqlite.prepare(
     'INSERT INTO projects (path, name, updated_at, device_id) VALUES (?, ?, ?, ?)'
   )
@@ -187,8 +203,8 @@ export function createIngestService(deps: IngestDeps): IngestService {
     'DELETE FROM session_messages WHERE session_id = ? AND seq >= ?'
   )
   const stmtMsgIns = sqlite.prepare(`
-    INSERT INTO session_messages (session_id, seq, role, content, ts, tool_name, meta)
-    VALUES (@session_id, @seq, @role, @content, @ts, @tool_name, @meta)
+    INSERT INTO session_messages (session_id, seq, role, content, ts, tool_name, meta, updated_at, device_id)
+    VALUES (@session_id, @seq, @role, @content, @ts, @tool_name, @meta, @updated_at, @device_id)
   `)
   const stmtFtsSessionDel = sqlite.prepare('DELETE FROM sessions_fts WHERE rowid = ?')
   const stmtFtsSessionIns = sqlite.prepare(
@@ -237,7 +253,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
       return adopt.id
     }
     return Number(
-      (stmtProjectIns.run(canonical, name, now(), 'local') as { lastInsertRowid: number | bigint })
+      (stmtProjectIns.run(canonical, name, now(), deviceIdOf()) as { lastInsertRowid: number | bigint })
         .lastInsertRowid
     )
   }
@@ -280,8 +296,16 @@ export function createIngestService(deps: IngestDeps): IngestService {
     if (existing?.title && existing.content_hash === hashSession(s)) {
       return { title: existing.title, summary: existing.summary ?? '' }
     }
-    const provider = getSummarizer()
-    if (provider) {
+    // 逐个可用 provider 尝试:LLM 配置了但调用失败/超时,继续用规则摘要器。
+    // 只试第一个会让「LLM 端点连不上」这种最常见的故障形态退化成空摘要
+    // (content_hash 不变后也不再补总结,损失是永久的)。
+    const candidates: SummarizerProvider[] = []
+    const primary = getSummarizer()
+    if (primary) candidates.push(primary)
+    for (const p of getFallbackSummarizers?.() ?? []) {
+      if (!candidates.includes(p)) candidates.push(p)
+    }
+    for (const provider of candidates) {
       try {
         const out = await withinBudget(
           provider.summarize({
@@ -293,9 +317,9 @@ export function createIngestService(deps: IngestDeps): IngestService {
           SUMMARY_BUDGET_MS
         )
         if (out) return out
-        console.warn('[core-schema] summarizer timed out, using fallback title')
+        console.warn(`[core-schema] summarizer "${provider.id}" 超时或无结果,尝试下一个`)
       } catch (err) {
-        console.error('[core-schema] summarizer failed, using fallback', err)
+        console.error(`[core-schema] summarizer "${provider.id}" 失败,尝试下一个`, err)
       }
     }
     return { title: s.title ?? fallbackTitle(s), summary: '' }
@@ -440,7 +464,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
           content_hash: contentHash,
           ...counts,
           updated_at: now(),
-          device_id: 'local',
+          device_id: deviceIdOf(),
           is_subagent: isSubagent,
           parent_external_id: parentExternalId,
           archived
@@ -512,7 +536,9 @@ export function createIngestService(deps: IngestDeps): IngestService {
         content: cap(m.content),
         ts: m.ts ?? null,
         tool_name: m.toolName ?? null,
-        meta: m.meta ? JSON.stringify(m.meta) : null
+        meta: m.meta ? JSON.stringify(m.meta) : null,
+        updated_at: now(),
+        device_id: deviceIdOf()
       }) as { lastInsertRowid: number | bigint }
       // index meaningful content only; skip empty/tool-argument noise bodies
       if (m.content.trim().length > 0) {
@@ -554,6 +580,37 @@ export function createIngestService(deps: IngestDeps): IngestService {
     'UPDATE memories SET kind = ?, content = ?, agent_type = ?, updated_at = ? WHERE id = ?'
   )
 
+  function insertMemoryRow(input: {
+    kind: string
+    content: string
+    source: string
+    agentType?: string
+    status?: string
+    tags?: string[]
+    projectId?: number | null
+    scope?: string
+    locked?: boolean
+  }): number {
+    const scope = input.scope ?? (input.projectId != null ? 'project' : 'global')
+    return Number(
+      (memoryIns.run(
+        input.kind,
+        input.content,
+        input.source,
+        now(),
+        deviceIdOf(),
+        input.agentType ?? null,
+        input.status ?? 'active',
+        input.tags && input.tags.length > 0 ? JSON.stringify(input.tags.slice(0, 10)) : null,
+        input.projectId ?? null,
+        scope,
+        input.locked ? 1 : 0
+      ) as {
+        lastInsertRowid: number | bigint
+      }).lastInsertRowid
+    )
+  }
+
   return {
     // summarization happens OUTSIDE the transaction — an LLM call must not
     // hold the write lock (sync providers just resolve immediately).
@@ -576,32 +633,24 @@ export function createIngestService(deps: IngestDeps): IngestService {
     },
 
     upsertMemory(input): { id: number; changed: boolean } {
-      const existing = memoryFind.get(input.source) as { id: number; content: string; deleted: number } | undefined
-      if (existing?.deleted) return { id: existing.id, changed: false } // tombstone wins
-      if (existing) {
+      // source 不是天然唯一的(规则提炼的一个会话会产出多条候选)。只有该
+      // source 恰好对应一行时才原地更新;多行时按新行插入,否则后一条会把
+      // 前一条原地改写掉,「每会话最多 3 条候选」实际只剩最后一条。
+      const rows = memoryFind.all(input.source) as Array<{ id: number; content: string; deleted: number }>
+      const live = rows.filter((r) => !r.deleted)
+      if (live.length === 0) {
+        if (rows.length > 0) return { id: rows[0].id, changed: false } // tombstone wins
+        return { id: insertMemoryRow(input), changed: true }
+      }
+      if (live.length === 1) {
+        const existing = live[0]
         if (existing.content === input.content) return { id: existing.id, changed: false }
         memoryUpdate.run(input.kind, input.content, input.agentType ?? null, now(), existing.id)
         return { id: existing.id, changed: true }
       }
-      const scope = input.scope ?? (input.projectId != null ? 'project' : 'global')
-      const id = Number(
-        (memoryIns.run(
-          input.kind,
-          input.content,
-          input.source,
-          now(),
-          'local',
-          input.agentType ?? null,
-          input.status ?? 'active',
-          input.tags && input.tags.length > 0 ? JSON.stringify(input.tags.slice(0, 10)) : null,
-          input.projectId ?? null,
-          scope,
-          input.locked ? 1 : 0
-        ) as {
-          lastInsertRowid: number | bigint
-        }).lastInsertRowid
-      )
-      return { id, changed: true }
+      const same = live.find((r) => r.content === input.content)
+      if (same) return { id: same.id, changed: false }
+      return { id: insertMemoryRow(input), changed: true }
     },
 
     // agent-written memories are individual facts — insert always, never
@@ -630,7 +679,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
             content,
             input.source,
             now(),
-            'local',
+            deviceIdOf(),
             input.agentType ?? null,
             input.status ?? 'active',
             input.tags && input.tags.length > 0 ? JSON.stringify(input.tags.slice(0, 10)) : null,

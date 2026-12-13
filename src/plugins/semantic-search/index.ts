@@ -158,10 +158,15 @@ const plugin: MemorySQLPlugin = {
           const sameTitle = ctx.db.sqlite
             .prepare(
               `SELECT id FROM sessions
-               WHERE title = ? AND id != ? AND deleted = 0 AND started_at < (SELECT started_at FROM sessions WHERE id = ?)
+               WHERE title = ? AND id != ? AND deleted = 0
+                 AND started_at < (SELECT started_at FROM sessions WHERE id = ?)
+                 -- 与余弦路径同一条项目隔离:harness 注入的占位标题
+                 -- (「>>> TRANSCRIPT START」等)会被多个项目共用,不加这条件
+                 -- 会把不同项目的会话标成「续接」,拖一个会话就整棵子树搬走
+                 AND (? IS NULL OR project_id IS NULL OR project_id = ?)
                ORDER BY started_at DESC LIMIT 1`
             )
-            .get(self.title, sid, sid) as { id: number } | undefined
+            .get(self.title, sid, sid, self.project_id, self.project_id) as { id: number } | undefined
           if (sameTitle) {
             ctx.db.sqlite.prepare(`UPDATE sessions SET similar_to = ? WHERE id = ?`).run(sameTitle.id, sid)
             continue

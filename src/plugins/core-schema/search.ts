@@ -55,7 +55,7 @@ export function createSearchService(sqlite: Database.Database): SearchService {
         if (sinceSec != null) {
           // "last N days" is about when the session last spoke, not when it
           // began — the same semantics memory_list_sessions uses
-          where.push('COALESCE(s.last_message_at, s.started_at, s.updated_at) >= ?')
+          where.push('COALESCE(s.last_message_at, s.started_at, s.updated_at / 1000) >= ?')
           params.push(sinceSec)
         }
         if (query.length >= 3) {
@@ -86,7 +86,7 @@ export function createSearchService(sqlite: Database.Database): SearchService {
             .prepare(
               `SELECT s.id, s.agent_type, s.title, s.summary FROM sessions s
                WHERE ${where.join(' AND ')} AND (s.title LIKE ? OR s.summary LIKE ?)
-               ORDER BY COALESCE(s.started_at, s.updated_at) DESC LIMIT ?`
+               ORDER BY COALESCE(s.started_at, s.updated_at / 1000) DESC LIMIT ?`
             )
             .all(...params, like, like, limit) as Array<Record<string, unknown>>
           for (const r of rows) {
@@ -151,7 +151,7 @@ export function createSearchService(sqlite: Database.Database): SearchService {
           const rows = sqlite
             .prepare(
               `SELECT m.id, m.session_id, s.agent_type, s.title, substr(m.content, 1, 120) AS snip
-               FROM session_messages m JOIN sessions s ON s.id = m.session_id
+               FROM session_messages m JOIN sessions s ON s.id = m.session_id AND m.deleted = 0
                WHERE ${where.join(' AND ')} AND m.content LIKE ?
                ORDER BY m.id DESC LIMIT ?`
             )
@@ -176,7 +176,9 @@ export function createSearchService(sqlite: Database.Database): SearchService {
         const params: unknown[] = []
         let skipMemories = false
         if (agent) {
-          where.push('(m.agent_type IS NULL OR m.agent_type = ?)')
+          // 与 memory_get_context / brief 的 loadMemories 同口径:persona 是
+          // 用户画像,不随 agent 过滤丢失(否则 context 看得到、search 搜不到)
+          where.push("(m.kind = 'persona' OR m.agent_type IS NULL OR m.agent_type = ?)")
           params.push(agent)
         }
         if (sinceSec != null) {

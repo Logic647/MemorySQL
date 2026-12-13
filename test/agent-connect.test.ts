@@ -382,6 +382,20 @@ describe('hermes connector', () => {
     hermes().apply('', URL, BRIDGE)
     expect(fs.existsSync(path.join(hermesHome, 'config.yaml.bak-memorysql'))).toBe(true)
   })
+
+  it('重跑连接向导不覆盖已有备份(一键回滚要回到用户最初的配置)', () => {
+    const configPath = path.join(hermesHome, 'config.yaml')
+    const original = fs.readFileSync(configPath, 'utf-8')
+    hermes().apply('', URL, BRIDGE)
+    const backupPath = `${configPath}.bak-memorysql`
+    const first = fs.readFileSync(backupPath, 'utf-8')
+    expect(first).toBe(original)
+    expect(first).not.toContain('memorysql')
+
+    hermes().apply('', URL, BRIDGE) // 用户又点了一次「一键连接」
+    expect(fs.readFileSync(backupPath, 'utf-8')).toBe(first)
+    expect(first).not.toContain('memorysql')
+  })
 })
 
 describe('hermesConfigInRoots(hermes-home 里挑 ACTIVE profile 的 config.yaml)', () => {

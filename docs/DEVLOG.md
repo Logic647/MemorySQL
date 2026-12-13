@@ -4,6 +4,67 @@
 
 ---
 
+## 2026-12-11 · 全仓审计报告修复批次(P1 全清 + P2 大部分 + P3 快赢)
+
+另一会话对全仓做了 95 条发现的审计(`out/review-2026-12-11/`,已被 gitignore,0 P0 / 16 P1 / 42 P2 / 37 P3)。
+本条目记录**已修部分**与**刻意不修的理由**。修复原则:先修「静默失效」与「隐私承诺落空」两类。
+
+### P1(16 条,报告建议「下一个版本就应修」)——全部修完
+
+| 问题 | 修法 |
+|---|---|
+| 插件依赖成环 → `app.exit(1)` | `topoSort` 不再抛错:环上插件记一条 load error 后跳过,依赖方级联跳过,其余插件照常 init(与 init/start 逐插件隔离一致) |
+| `upsertMemory` 同 source 互相覆盖(每会话 3 条候选只剩 1 条) | 只在「该 source 恰好一行」时原地更新;多行时按新行插入。规则提炼改 `distill:<agent>:<session>:<序号>` 独立 source |
+| `assignProject` 递归 CTE 遇 similar_to 成环死循环 | `UNION ALL`→`UNION`;`setRelay` 增加「目标已在续接链上」检测(A→B/B→A 直接拒) |
+| opencode 双布局并存按「消息多」去重会选中冻结旧表 | 改按 `time_updated`(endedAt)选活表,同时间才比条数 |
+| 全量扫描读到 0 条也落 `parserVersion`,升版回填窗口被空扫描吞掉 | `sessions.length > 0` 才落版本号(capture-factory + capture-zcode 两处) |
+| 路径段匹配比「任意一段」,关键词是父目录名就合并整个目录 | 只比路径末段(关键词本身可以是完整路径) |
+| 停用 summarizer-llm 后设置页永久「加载中…」 | `load()` 的 `llmGetConfig` 单独 try/catch,失败给 `provider:'none'` 降级态并提示 |
+| 同标题续接标记不按项目隔离(真库 72/329 条跨项目) | 与余弦路径同一条 `project_id` 约束 |
+| 冲突检测复用会话摘要器 SYSTEM_PROMPT → 假阴性 | 专用 `CONFLICT_SYSTEM` 并显式传 `opts.system` |
+| 归档导入到新机器写入 `[REDACTED]` 字面量 → `isLlmReady=true` 但每次 401 | 打码值且本机无值 → **丢弃该键**(不再写回);导入失败分支保留标记并返回 error |
+| digest 覆盖水位只按秒 `>`,同秒会话永久漏总结 | 新增 `project_digest_state.last_covered_id`(迁移 v4),谓词 `ts > wm OR (ts = wm AND id > wm_id)`;三处计数同步 |
+| LLM 摘要失败直接落空摘要,不回落规则 | `IngestDeps.getFallbackSummarizers`,逐个 provider 尝试;host 增 `summarizer.activeProviders()`;摘要 maxTokens 300→800、ollama 透传 `num_predict` |
+| 经 MCP 写入的记忆未锁定,会被 curator 改写 | `memory_write` 默认 `locked: true` |
+| `publish-release.mjs` 不查 `res.ok`、先删草稿再转正、不验资产 | 统一 `gh()` 检查状态并非零退出;**先 PATCH 转正、成功后才删重复草稿**;转正前断言 Windows 三件套 / Linux 清单 / mac 双架构 + 合并清单 |
+| EventBus 一个 listener 抛错导致后续订阅者不执行(主审独立发现) | `emit` 逐个 try/catch,async rejection 也接住 |
+
+### P2(42 条)——隐私 / 捕获 / 边界 / 数据 / 渲染 / 脚本 六组
+
+- **出口脱敏**:`redact` 引号感知(整段引号口令)、`Bearer` 头、`github_pat_`/`AIza`、邮箱;curator/conflict 提示词改**逐字段脱敏**(对整段 JSON redact 会破坏 JSON);`memory-dispatch` 分发文件过 redact。归档(.msqlv)明确为**明文整库备份**:manifest 带 `plaintext:true`,PRIVACY.md 第 6 节补充例外说明,导出提示写明。
+- **捕获健壮性**:watcher `unlink`/ENOENT 不再计入连续失败(opencode 系原子替换会发 unlink);opencode/pi 系读取改 `lstat` 并跳过符号链接;`openForeignDb` 区分 `missing`/`unopenable`(后者抛出 → 扫描失败转健康度),快照 `quick_check` + 重拷一次。
+- **写入边界**:`openPath` 改 `withinRoot`;数据目录迁移补 `plugins/`+`native-runtime/`;`settings.json` 改 read-modify-write(只覆盖本进程写过的键,tmp 名带 pid),新增并发测试;rules 块 `end` 只在 `begin` 之后找(残留 end 不再每次膨胀 1KB);五处 `.bak-memorysql` 改「已存在不覆盖」,Codex TOML 补备份。
+- **数据层**:Windows 项目路径查找 `COLLATE NOCASE`;三处分页补 `id` tiebreaker;`sessions:subagents` 与列表同口径(末消息时间、新在前);`stats:overview` 排除归档会话;`COALESCE` 的毫秒回退统一 `/1000`;digest 的 `per_session`/`todos` 各自容错解析;`memory_search`/语义召回在 agent 过滤时保留 persona;规则提炼的记忆跟随会话项目归属(不再永久停在 global);同步包 v3 带 `project_path/is_subagent/parent_external_id` 并在合并后按 external_id 关联父子;项目路径归一 + 拒绝相对路径;语义索引维度变更回写 `semantic_meta.dims`(否则每次启动全量重嵌)。
+- **渲染层**:列表读取失败显示错误(不再假报「暂无会话」);`openSession` 请求序号;`loadEarlier` 移出 setState 更新函数 + 防重入;`enabledCaptures` 按值保留引用(不再一次扫描打上千次 captureStatus);digest 弹窗跟随 `push:digest`;记忆页失败分支;「不可用」红点;首帧主题取主进程 `api.theme().effective`;LLM 保存/获取模型失败给提示;MCP `portNote` 在壳横幅与设置页显示。
+- **脚本/看板**:`/api/manual` 先落盘回执、摘要走 `refreshSummarySoon`,手动结论存 `state.manualNotes` 并由 `runOnce` 优先采用;补回「提交评估」按钮;看板 `esc()` 补单引号、verdict/cls 全部转义(修 probe 上报 XSS);token 只走请求头;`sync-downloads` 用 GitHub `digest` 校验 sha256;NAS 版本探测失败不再清空水位;本机探针子进程 120s 超时、上报前剥掉本机绝对路径与会话文件名;`setup-watch.sh` 不再从 argv 取 token(环境变量/文件/stdin);`readBody` 超限 `close` 也 resolve;CI 顶层 `permissions: contents: read`、`ref_name` 经 env 传递、三个 action 钉 commit SHA;`summarize` 的「12 家」改为 `brief.total`。
+- **文档/清理**:README winget 版本 0.5.6→0.7.11;PRIVACY dataDir 补 `plugins/`/`native-runtime/`;删除 3 个漂移的遗留 `manifest.json` 与 0 字节 `deploy.py`。
+
+### P3 快赢(顺手修的)
+
+spotlight 默认主题 `dark`→`system`(与主窗口一致);curator 改写不再覆盖记忆 `source`;上限淘汰 `break`→`continue`(锁定行 ≥ cap 时上限失效);vault digest 用累积的 `recent` 与累计覆盖数;harness 噪声判定不再因子串 `<system-reminder>` 吞掉用户粘贴的日志(改为剥标签块后为空才算);窗口 `loadURL/loadFile` 失败留日志 + `did-fail-load`;`run-upstream-probe.ps1` 启动时检查 `upstream-probe.env` ACL 过宽并记警告(文档承诺与实际不符时不静默)。
+
+### 验证
+
+`npm run typecheck` 0 错;`npx vitest run` **839 passed / 7 skipped**(新增 `plugin-host-lifecycle`、`event-bus`、`settings-concurrency`、`memory-distill-sources` 4 个文件及若干回归用例);`npm run build` 通过。
+
+### 第二轮:报告里「刻意未修」的四类已补修
+
+- **`session_messages` 同步字段(迁移 v10)**:补 `updated_at / device_id / deleted`,并用所属会话的 `updated_at` 回填旧行(97,247 条真库副本实测 456ms,回填率 100%),加 `idx_messages_updated`;ingest 写入带上字段,sync-merge 按 bundle 的 device/exportedAt 写入,主要读路径(sessions:get / MCP get_session / 项目总结素材 / 规则提炼 / 全文检索 / 同步导出)统一 `deleted = 0`。
+- **`device_id` 不再恒为 `'local'`**:core-schema 成为设备身份的唯一所有者 —— 优先沿用 `devices` 表已有身份(真机 `dev-b678dc73`,与现有同步目录一致),再退设置,最后新生成;通过 `device-id` 服务共享给 sync-folder(manifest 补 `requires: ['core-schema']`),ingest/projects/sessions/memories/messages/curator/digest 全部写真实 id。
+- **rules 的对称入口**:`removeRules()`(只删带标记的块,保留用户自己的规则,标记不配对拒绝操作)+ `memorysql:host:rulesRemove` + 设置页「移除规则」按钮;与「写入规则」同一套目标解析。
+- **LLM 回包也过出口脱敏**:curator 的 add/update 内容与 project-digest 候选记忆写库前调 `redact()`(提示词已脱敏,但模型可能复述原文;这些内容会随记忆分发/导出再次离开机器)。
+- **`upstream-probe.env` ACL 真正收紧**:新增 `scripts/fix-probe-env-acl.ps1`(拒绝继承 + 移除除当前用户外的显式 ACE + 校验);本机已执行,现只剩 `LOGIC\Logic:(R,W)`。过程中发现只写 `Logic` 会被 icacls 当成域名、生成一条少了用户 RID 的「域 SID」无效 ACE —— 脚本已改用 `WindowsIdentity::GetCurrent().Name` 全名,并会清掉历史误配项。`run-upstream-probe.ps1` 的警告文案指向该脚本。
+- **端口顺延链路补全**:`agentConnect` / `agentSnippet` 改用 `mcp-server:status` 的**实际监听端口**(不再是配置端口),端口被占顺延后重跑「一键连接」写出的是 8643 而不是 8642;portNote 文案补上恢复动作,PRIVACY §5 同步说明。
+- **脱敏补两处**:redact 的关键字规则允许「键与冒号之间的引号」(`"token":"…"` 过去完全漏网,且脱敏后仍是合法 JSON);本机探针的 Markdown 报告也过 `scrubPath`(home → `~`、其它盘符 → `<path>`),并回洗了已生成的 12-01~12-13 报告。
+- **文档一致性**:HANDOFF 顶部标明「历史快照」并把「16 个插件 / Obsidian 笔记库」改为当前口径;architecture 数据模型补 `session_messages` 的三个同步字段与 `device_id` 的生成/共享说明;`.gitignore` 里「vault 是个人笔记」的过时注释改为「生成文件目录」。
+- **同步账本截断方向(审计 P3)**:`slice(-2000)` 保留插入序最后 2000 个 = 最新的;被丢掉的是最早标记 → 超限后旧 bundle 会重放,原注释「so old bundles never replay」自相矛盾。按报告第二个方案改注释写明「重放幂等(自然键+LWW+哈希相同即跳过),只多读几个文件」;不改成保留最早 —— 那会让新包每次都重放,更糟。
+
+### 验证(第二轮)
+
+`typecheck` 0;vitest **849 passed / 7 skipped**(新增迁移 v10、device_id、`removeRules` 三组用例);`npm run build` 通过;v10 在真库副本上实测 456ms / 97,247 行全部回填。
+
+---
+
 ## 2026-12-11 · 页脚补公安联网备案(滇公网安备53010202002510号)
 
 用户给了公安备案号与警徽图标(36×40,1.4KB)。页脚在原 ICP 备案旁并排加一条:

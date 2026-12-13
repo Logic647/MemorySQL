@@ -137,10 +137,14 @@ button.primary:hover{background:#1d4ed8;color:#fff}
 <script>
 const $ = (s) => document.querySelector(s);
 const tok = new URLSearchParams(location.search).get('token') ?? localStorage.getItem('msql_token') ?? '';
-const U = (p) => p + (tok ? '?token=' + encodeURIComponent(tok) : '');
+/* token 只走 Authorization 头:拼进 query 会留在 nginx access log 里(明文、长期留存)。
+   ?token= 仍被服务端接受,只用于「书签分享」这一条人工入口。 */
+const U = (p) => p;
 const H = tok ? { Authorization: 'Bearer ' + tok } : {};
 
-const esc = (t) => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+/* 单引号必须一起转义:下面的 onclick="showDetail('…')" 是用单引号包的 JS 字符串字面量,
+   只转 & < > " 时,上报的 source 名 x');alert(1)// 会闭合字符串并注入语句。 */
+const esc = (t) => String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 /* 统一登录:与主看板同一 localStorage 键。URL 带 token 时优先 URL(便于书签分享),
    输入框登录则写入 localStorage 并剥掉 query,避免错 URL token 反复覆盖正确值。 */
@@ -257,7 +261,7 @@ function renderMatrix() {
         .filter(Boolean).join(' · ');
       html += `<td><span class="cell" onclick="showDetail('${esc(c)}','${esc(id)}')" style="cursor:pointer"
         title="${esc(r.detail ?? '')}">
-        <span class="badge ${cls}">${label}</span>${meta ? `<span class="v">${meta}</span>` : ''}</span></td>`;
+        <span class="badge ${esc(cls)}">${esc(label)}</span>${meta ? `<span class="v">${meta}</span>` : ''}</span></td>`;
     }
     html += '</tr>';
   }

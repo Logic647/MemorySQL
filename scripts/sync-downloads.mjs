@@ -15,6 +15,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import { pickAssets } from '../tools/website/releases.mjs'
@@ -69,6 +70,22 @@ async function download(asset, url, label) {
   if (size !== asset.size) {
     fs.rmSync(tmp, { force: true })
     throw new Error(`大小不符 ${size} != ${asset.size}`)
+  }
+  // sha256 逐字节校验:这个文件随后会被官网 /dl 直接发给用户,镜像链路回源
+  // 还走第三方代理,长度一致不能证明内容没被替换。
+  if (asset.digest && /^sha256:[0-9a-f]{64}$/i.test(asset.digest)) {
+    const hash = await new Promise((resolve, reject) => {
+      const h = crypto.createHash('sha256')
+      fs.createReadStream(tmp)
+        .on('data', (c) => h.update(c))
+        .on('end', () => resolve(h.digest('hex')))
+        .on('error', reject)
+    })
+    const want = asset.digest.slice(7).toLowerCase()
+    if (hash !== want) {
+      fs.rmSync(tmp, { force: true })
+      throw new Error(`sha256 不符 ${hash} != ${want}`)
+    }
   }
   fs.renameSync(tmp, dest)
   return size

@@ -41,18 +41,20 @@ const NOISE_PREFIX: RegExp[] = [
   /^<(?:task-notification|system-reminder|local-command-stdout|total_tokens|environment_context|user_instructions|env)[>\s]/
 ]
 
-/** 嵌入式标签:即使前面还有别的文本也算(用户真实输入不会包含这些标签) */
-const NOISE_INCLUDES: string[] = [
-  '<system-reminder>',
-  '<task-notification>',
-  '<local-command-stdout>'
-]
+/**
+ * 完整标签块。**不能只做子串匹配**:用户把带 `<system-reminder>` 的一整段日志
+ * 粘贴进来时,`includes` 会把整条真实输入判成噪声直接吞掉。现在把标签块剥掉,
+ * 只有「剥完什么都不剩」才算纯噪声注入。
+ */
+const TAG_BLOCK =
+  /<(system-reminder|task-notification|local-command-stdout|total_tokens|environment_context|user_instructions|env)\b[\s\S]*?<\/\1>/gi
 
 export function isHarnessNoiseUserMessage(content: string): boolean {
   const s = (content ?? '').trim()
   if (!s) return false
-  if (NOISE_INCLUDES.some((p) => s.includes(p))) return true
-  return NOISE_PREFIX.some((re) => re.test(s))
+  if (NOISE_PREFIX.some((re) => re.test(s))) return true
+  const rest = s.replace(TAG_BLOCK, ' ').replace(/\s+/g, ' ').trim()
+  return rest.length === 0
 }
 
 /**

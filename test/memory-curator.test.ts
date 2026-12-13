@@ -8,7 +8,9 @@ import {
   buildProjectCurationPrompt,
   heatScore,
   parseGlobalOps,
+  parseGlobalOpsDetailed,
   parseProjectOps,
+  parseProjectOpsDetailed,
   projectSystemPrompt,
   type CuratorMemoryRow
 } from '../src/plugins/memory-curator/curate'
@@ -79,6 +81,26 @@ describe('heatScore', () => {
 })
 
 describe('parseProjectOps / parseGlobalOps', () => {
+  it('数组非空但条目全被校验丢弃时 rawCount 仍 > 0(调用方据此按失败重问)', () => {
+    const dropped = parseProjectOpsDetailed(
+      JSON.stringify({ project: [{ op: 'add', kind: 'note', content: 'kind 非法' }] }),
+      new Set()
+    )
+    expect(dropped.ops).toEqual([])
+    expect(dropped.rawCount).toBe(1)
+
+    const empty = parseProjectOpsDetailed(JSON.stringify({ project: [] }), new Set())
+    expect(empty.ops).toEqual([])
+    expect(empty.rawCount).toBe(0)
+
+    const globalDropped = parseGlobalOpsDetailed(
+      JSON.stringify({ global: [{ op: 'update', id: 999, kind: 'fact', content: 'x' }] }),
+      new Set([1])
+    )
+    expect(globalDropped.rawCount).toBe(1)
+    expect(globalDropped.ops).toEqual([])
+  })
+
   it('解析 fenced JSON,只接受合法 kind/id,并按上限截断 add', () => {
     const allowed = new Set([1, 2])
     const text =

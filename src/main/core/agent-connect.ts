@@ -6,6 +6,7 @@ import { resolveHermesHome } from '../../plugins/capture-hermes/resolve-home'
 import { app } from 'electron'
 import { upsertDshPatch } from './dsh-patch'
 import { upsertGooseConfig } from './goose-patch'
+import { backupOnce } from './backup'
 
 /**
  * 连接向导:为检测到的 agent 一键写入 MemorySQL 的 MCP 配置。
@@ -94,7 +95,7 @@ function mergeJson(
 ): string {
   let root: Record<string, unknown> = {}
   if (fs.existsSync(configPath)) {
-    fs.copyFileSync(configPath, `${configPath}.bak-memorysql`)
+    backupOnce(configPath)
     try {
       root = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>
     } catch {
@@ -118,7 +119,11 @@ function setNested(root: Record<string, unknown>, keys: string[], value: unknown
 
 function upsertTomlBlock(configPath: string, block: string, header: string): string {
   fs.mkdirSync(path.dirname(configPath), { recursive: true })
-  let content = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf-8') : ''
+  const existed = fs.existsSync(configPath)
+  let content = existed ? fs.readFileSync(configPath, 'utf-8') : ''
+  // 五个写入器里唯一不备份的一个:它是对用户 TOML 的正则手术,
+  // 改坏就没有可回滚的副本。
+  if (existed) backupOnce(configPath)
   const re = new RegExp(
     `\\[mcp_servers\\.${header}\\][\\s\\S]*?(?=\\n\\[|$)`
   )
@@ -213,8 +218,9 @@ const HTTP_ENTRY = (url: string) => ({ type: 'http', url })
  */
 function upsertHermesYaml(configPath: string, mcpUrl: string): string {
   fs.mkdirSync(path.dirname(configPath), { recursive: true })
-  let content = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf-8') : ''
-  fs.copyFileSync(configPath, `${configPath}.bak-memorysql`)
+  const existed = fs.existsSync(configPath)
+  let content = existed ? fs.readFileSync(configPath, 'utf-8') : ''
+  if (existed) backupOnce(configPath)
   const block = [
     '  memorysql:',
     `    url: "${mcpUrl}"`,

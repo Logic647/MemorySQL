@@ -174,6 +174,32 @@ describe('project-digest 触发逻辑', () => {
     expect(rows.every((r) => r.model === 'rules')).toBe(true)
   })
 
+  it('同一秒入库的多条会话不会因 LIMIT 截断而永久漏总结', async () => {
+    addProject(1, 'demo')
+    // 25 条会话 last_message_at 完全相同(批量导入/扫描入库的常态)。
+    // 旧实现水位只记 ts、比较用严格大于 → 第二批 5 条永远选不中,
+    // 也不计入「未覆盖」。现在水位带 id 兜底,必须全部覆盖。
+    const sameTs = nowSec() - 7200
+    for (let i = 1; i <= 25; i++) addSession(i, 1, sameTs)
+    initPlugin()
+
+    await runNow(1)
+
+    const rows = db
+      .prepare(`SELECT sessions_covered FROM project_digests WHERE project_id = 1 ORDER BY id`)
+      .all() as Array<{ sessions_covered: number }>
+    expect(rows.map((r) => r.sessions_covered)).toEqual([20, 5])
+    const covered = (db
+      .prepare(`SELECT COALESCE(SUM(sessions_covered), 0) AS n FROM project_digests WHERE project_id = 1`)
+      .get() as { n: number }).n
+    expect(covered).toBe(25)
+    const state = db
+      .prepare(`SELECT last_covered_ts, last_covered_id FROM project_digest_state WHERE project_id = 1`)
+      .get() as { last_covered_ts: number; last_covered_id: number }
+    expect(state.last_covered_ts).toBe(sameTs)
+    expect(state.last_covered_id).toBe(25)
+  })
+
   it('启动补跑跳过还在写入的项目', async () => {
     addProject(1, 'demo')
     addSession(2, 1, nowSec() - 30)

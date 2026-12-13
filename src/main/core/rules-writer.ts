@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { RuleFileExpect } from '../../shared/upstream-agents'
+import { backupOnce } from './backup'
 
 /**
  * 「写入使用规则」的执行端:往 agent 认的规则文件里追加一段**带标记**的工作协议。
@@ -125,7 +126,10 @@ function upsertBlock(file: string, block: string, makeBackup: boolean): 'written
   }
 
   const begin = content.indexOf(MARKER_BEGIN)
-  const end = content.indexOf(MARKER_END)
+  // 只在 begin **之后**找 end。全文找最早 end 时,一个位于 begin 之前的残留
+  // end 会让 end < begin,替换公式把上一轮写进去的整块原样保留、再插一份新块
+  // → 每写一次膨胀约 1KB(实测 48 → 1090 → 2132 字节)。
+  const end = begin >= 0 ? content.indexOf(MARKER_END, begin) : -1
   if (begin >= 0 && end < 0) return 'corrupt' // 有头没尾:让用户手工处理,别把文件写坏
 
   const next = (() => {
@@ -140,18 +144,71 @@ function upsertBlock(file: string, block: string, makeBackup: boolean): 'written
 
   if (existed && next === content) return 'unchanged'
 
-  if (existed && makeBackup) {
-    const backup = `${file}.bak-memorysql`
-    try {
-      fs.copyFileSync(file, backup)
-    } catch {
-      /* 备份失败不阻塞写入(文件内容已在内存里,写入是原子的足够程度) */
-    }
-  }
+  if (existed && makeBackup) backupOnce(file)
 
   fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(file, next, 'utf-8')
   return existed ? 'written' : 'written'
+}
+
+/**
+ * 从单个文件里删掉带标记的块(「写入规则」的对称入口)。
+ * 只认成对的标记:有 begin 没 end → corrupt(交给用户手工处理)。
+ */
+function removeBlock(file: string, makeBackup: boolean): 'removed' | 'absent' | 'corrupt' {
+  let content = ''
+  try {
+    content = fs.readFileSync(file, 'utf-8')
+  } catch {
+    return 'absent'
+  }
+  const begin = content.indexOf(MARKER_BEGIN)
+  if (begin < 0) return 'absent'
+  const end = content.indexOf(MARKER_END, begin)
+  if (end < 0) return 'corrupt'
+  if (makeBackup) backupOnce(file)
+  // 连同块后面的空行一起吃掉,避免删完留下三连空行
+  let endAt = end + MARKER_END.length
+  while (content[endAt] === '\n' || content[endAt] === '\r') endAt++
+  const next = content.slice(0, begin) + content.slice(endAt)
+  fs.writeFileSync(file, next, 'utf-8')
+  return 'removed'
+}
+
+export interface RulesRemoveOutcome {
+  ok: boolean
+  removed: string[]
+  skipped: string[]
+  error?: string
+}
+
+/** 解析 + 移除。与 writeRules 对称:project/user 各自独立。 */
+export function removeRules(
+  agentId: string,
+  rules: RuleFileExpect,
+  opts: { projectDir?: string; makeBackup?: boolean }
+): RulesRemoveOutcome {
+  const target = resolveRulesTargets(agentId, rules, opts)
+  if (target.error && !target.project && !target.user) {
+    return { ok: false, removed: [], skipped: [], error: target.error }
+  }
+  const outcome: RulesRemoveOutcome = { ok: true, removed: [], skipped: [] }
+  for (const t of [target.project, target.user]) {
+    if (!t) continue
+    const r = removeBlock(t.file, opts.makeBackup !== false)
+    if (r === 'corrupt') {
+      outcome.ok = false
+      outcome.error = `${t.file} 里有没配对的 memorysql 标记,请手工处理后重试`
+      continue
+    }
+    if (r === 'removed') outcome.removed.push(t.file)
+    else outcome.skipped.push(t.file)
+  }
+  if (outcome.removed.length === 0 && outcome.skipped.length === 0 && !outcome.error) {
+    outcome.ok = false
+    outcome.error = target.error ?? '没有可移除的目标'
+  }
+  return outcome
 }
 
 /** 解析 + 写入。project/user 两个目标都写(各自独立,一个失败不影响另一个)。 */

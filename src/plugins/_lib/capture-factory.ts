@@ -145,8 +145,12 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
           const { sessions, next, full } = collectWithWatermark()
           const res = await ctx.services.use<IngestService>('ingest').ingestSessions(sessions)
           commitWatermark(next)
-          // 完整读过一遍才允许进入纯增量模式(见 collectWithWatermark 注释)
-          if (full) markParserVersion()
+          // 完整读过一遍才允许进入纯增量模式(见 collectWithWatermark 注释)。
+          // 但「全量」只说明这次没走水位 —— 源读不出内容(库被锁/布局不认识时
+          // 解析器返回 [] 而不抛错)时读到 0 条,此时落版本号会把升版回填的
+          // 一次性窗口白白消耗掉:残缺会话的 time_updated 不会再变,增量永远
+          // 等不到它。读到会话才落盘,否则下次扫描继续全量重试。
+          if (full && sessions.length > 0) markParserVersion()
           lastStatus = {
             ...lastStatus,
             available: true,
@@ -165,7 +169,17 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
           )
           return lastStatus
         } catch (err) {
-          lastStatus = { ...lastStatus, lastError: String(err) }
+          // 库文件在但打不开也走这里(agent-db-parser 只把「不存在」当空结果):
+          // 不能只记 lastError,健康度必须转 suspect/failing,否则用户以为在捕获
+          const n = lastStatus.consecutiveFailures + 1
+          lastStatus = {
+            ...lastStatus,
+            lastError: String(err),
+            health: healthFrom(n, lastStatus.lastSuccessAt !== null),
+            consecutiveFailures: n,
+            lastFailureAt: Date.now(),
+            lastFailureDetail: failureDetail(err, sourceRoot)
+          }
           ctx.log.error('scan failed:', err)
           return lastStatus
         }
@@ -225,7 +239,7 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
               if (sessions.length === 0) return
               const res = await ctx.services.use<IngestService>('ingest').ingestSessions(sessions)
               commitWatermark(next)
-              if (full) markParserVersion()
+              if (full && sessions.length > 0) markParserVersion()
               if (res.imported + res.updated > 0) {
                 ctx.log.info(`incremental import from ${path.basename(changed)}`)
               }
@@ -237,6 +251,13 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
                 lastSuccessAt: Date.now()
               }
             } catch (err) {
+              // 文件已被上游删除/原子替换(chokidar 在 rename 覆盖时也会发
+              // unlink)→ 这不是「格式变了」。过去它照样计入 consecutiveFailures,
+              // 连续 3 次就升级成「格式可能已变更」告警,把维护者引向错误方向。
+              if (!rescan && !fs.existsSync(changed)) {
+                ctx.log.info(`watched file disappeared (rotation/cleanup): ${path.basename(changed)}`)
+                return
+              }
               // 增量失败必须落到状态里:过去这里只写日志,导致上游改格式后
               // 每条新会话都解析失败,而 UI 始终显示「N 条会话 / M 扫描」——
               // 静默失效的根因。

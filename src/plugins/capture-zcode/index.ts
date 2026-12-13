@@ -92,7 +92,9 @@ const plugin: MemorySQLPlugin = {
         const res = await ingest().ingestSessions(sessions)
         // 入库成功才推进水位(失败则下次重读这批)
         if (nextWatermark !== null) ctx.settings.set('scanWatermark', nextWatermark)
-        ctx.settings.set('parserVersion', PARSER_VERSION)
+        // 与 capture-factory 同一条口径:读到 0 条(库被锁/布局不认识)不算
+        // 「回填完成」,否则一次性升版重扫窗口会被空扫描消耗掉。
+        if (sessions.length > 0) ctx.settings.set('parserVersion', PARSER_VERSION)
         // 有 rollout 解析失败时不算完全健康,但只有「全军覆没」才升级为连续失败
         const allFailed = parseFailures.length > 0 && sessions.length === 0
         const n = lastStatus.consecutiveFailures + (allFailed ? 1 : 0)
@@ -123,7 +125,17 @@ const plugin: MemorySQLPlugin = {
         )
         return lastStatus
       } catch (err) {
-        lastStatus = { ...lastStatus, lastError: String(err) }
+        // 库在但打不开(被锁/写坏)必须转健康度,不能只记 lastError ——
+        // 否则「读不到」与「没有会话」在界面上长得一样
+        const n = lastStatus.consecutiveFailures + 1
+        lastStatus = {
+          ...lastStatus,
+          lastError: String(err),
+          health: healthFrom(n, lastStatus.lastSuccessAt !== null),
+          consecutiveFailures: n,
+          lastFailureAt: Date.now(),
+          lastFailureDetail: failureDetail(err, lastStatus.sourceRoot || rolloutRoot)
+        }
         ctx.log.error('scan failed:', err)
         return lastStatus
       }

@@ -66,11 +66,14 @@ export function createSemanticCore(deps: {
     // the watermark is meaningless without the refs table it was built against
     sqlite.exec(`DELETE FROM semantic_meta WHERE key LIKE 'wm_%'`)
   }
-  if (storedDims == null) {
-    sqlite
-      .prepare(`INSERT INTO semantic_meta (key, value) VALUES ('dims', ?)`)
-      .run(String(dims))
-  }
+  // 必须回写当前 dims:只写「首次没有」时,换嵌入模型后 meta 永远停在旧值,
+  // 每次启动都判定「维度不匹配」→ 再 DROP 一次刚建好的索引,整库反复重嵌。
+  sqlite
+    .prepare(
+      `INSERT INTO semantic_meta (key, value) VALUES ('dims', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+    )
+    .run(String(dims))
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS semantic_refs (
       id           INTEGER PRIMARY KEY,

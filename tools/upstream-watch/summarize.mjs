@@ -209,7 +209,7 @@ function renderBrief(brief) {
     }
   } else {
     L.push('')
-    L.push('需要处理:无 —— 12 家均无高/中风险,无黑盒漂移,LLM 未判出影响。')
+    L.push(`需要处理:无 —— 全部 ${brief.total} 家均无高/中风险,无黑盒漂移,LLM 未判出影响。`)
   }
   if (brief.closedSource.length) {
     L.push('')

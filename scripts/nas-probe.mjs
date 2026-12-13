@@ -119,7 +119,16 @@ function updateAndSession(ledgerRoots, nasState) {
     const fact = processAgent(a, ledgerRoots[a.id], nasState.versions?.[a.id])
     sponsored[a.id] = fact
     nasState.versions ??= {}
-    nasState.versions[a.id] = { version: fact.version, updatedAt: fact.updatedAt }
+    // 版本探测失败且重装也没恢复时 fact 里是 null/null —— 不能把上一轮的水位
+    // 覆盖掉:decideUpgrade 的 prevUpdatedAt 变 null 后 ageDays=Infinity,
+    // 安装器类下一轮就判「满 7 天」强制重装(omp 一次 300MB / 40 分钟)。
+    const prev = nasState.versions[a.id]
+    if (fact.version != null || fact.updatedAt != null) {
+      nasState.versions[a.id] = {
+        version: fact.version ?? prev?.version ?? null,
+        updatedAt: fact.updatedAt ?? prev?.updatedAt ?? null
+      }
+    }
     if (!dryRun) saveNasState({ ...nasState, lastError: null })
   }
   return sponsored

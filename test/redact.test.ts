@@ -45,3 +45,39 @@ describe('redact (出口脱敏)', () => {
     expect(r.hits).toBe(0)
   })
 })
+
+describe('redact:引号值 / JSON / 新增规则', () => {
+  it('带空格的引号口令整段遮蔽', () => {
+    const r = redactWithCount('password: "correct horse battery staple" done')
+    expect(r.text).toContain('[REDACTED:credential]')
+    expect(r.text).not.toContain('horse')
+    expect(r.text).toContain('done')
+  })
+
+  it('JSON 形态的凭据(键与冒号之间隔着引号)也能遮蔽且仍是合法 JSON', () => {
+    const input = '{"token":"abc-123","user":"x"}'
+    const r = redactWithCount(input)
+    expect(r.text).not.toContain('abc-123')
+    expect(() => JSON.parse(r.text)).not.toThrow()
+  })
+
+  it('Authorization: Bearer 头遮蔽真正的口令', () => {
+    const r = redactWithCount('Authorization: Bearer opaque-token-value-123456')
+    expect(r.text).not.toContain('opaque-token-value-123456')
+    expect(r.text).toMatch(/REDACTED/)
+  })
+
+  it('GitHub 细粒度 PAT 与 Google API key', () => {
+    const gh = 'github_pat_' + 'a'.repeat(40)
+    const google = 'AIza' + 'B'.repeat(35)
+    const r = redactWithCount(`x ${gh} y ${google} z`)
+    expect(r.text).not.toContain(gh)
+    expect(r.text).not.toContain(google)
+  })
+
+  it('邮箱地址(PRIVACY 承诺)', () => {
+    const r = redactWithCount('联系 zhang.san@example.com 处理')
+    expect(r.text).toContain('[REDACTED:email]')
+    expect(r.text).not.toContain('zhang.san@example.com')
+  })
+})

@@ -17,7 +17,9 @@ export function pickAssets(rel) {
     else if (/\.deb$/i.test(a.name)) kind = 'deb'
     else if (/\.tar\.gz$/i.test(a.name)) kind = 'targz'
     if (!kind) continue
-    out.push({ name: a.name, size: a.size, url: a.browser_download_url, kind, arch })
+    // GitHub API 对每个资产返回 digest(sha256:…):镜像缓存必须逐字节校验,
+    // 只比长度挡不住「体积恰好相同的替换包」(回源还会走第三方代理)
+    out.push({ name: a.name, size: a.size, url: a.browser_download_url, kind, arch, digest: a.digest ?? null })
   }
   return out
 }

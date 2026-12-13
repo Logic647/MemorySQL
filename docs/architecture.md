@@ -51,7 +51,8 @@
 sessions        id PK · external_id · agent_type · project_id? · cwd
                 · started_at · ended_at? · title · summary
                 · raw_path? · content_hash(去重) · updated_at · device_id · deleted
-session_messages id PK · session_id FK · seq · role · content · ts? · meta(JSON)
+session_messages id PK · session_id FK · seq · role · content · ts? · tool_name? · meta(JSON)
+                · updated_at · device_id · deleted(v10 起,与其余业务表一致)
 memories        id PK · kind(fact|preference|persona|decision) · content
                 · source_session_id? · confidence · status(candidate|active|retired)
                 · agent_type? · tags? · project_id? · scope(global|project)
@@ -67,7 +68,7 @@ devices         id PK · name · created_at
 FTS: sessions_fts(title, summary) · messages_fts(content)  — contentless + 外部 rowid 映射
 ```
 
-- 所有业务表带 `updated_at / device_id / deleted`(tombstone),为 sync-folder 增量同步预留;会话原始数据 append-only 天然免冲突,记忆 LWW 合并
+- 所有业务表带 `updated_at / device_id / deleted`(tombstone),为 sync-folder 增量同步预留;会话原始数据 append-only 天然免冲突,记忆 LWW 合并。`device_id` 由 core-schema 统一生成(优先沿用 `devices` 表已有身份)并通过 `device-id` 服务共享给 sync-folder,不再恒为 `'local'`
 - DB 文件:`<dataDir>/memory.db`;数据目录自包含(vault/ + memory.db + settings.json)→ 整夹拷贝即迁移
 - **时间单位(混用,勿误判为时间戳损坏)**:`sessions.started_at / ended_at` 与 `session_messages.ts` 存 **Unix 秒**(写侧各 parser `Math.floor(t/1000)`,如 `_lib/agent-db-parser.ts` 的 `epoch()`;读侧 `App.tsx fmtTime` 统一 `new Date(ts*1000)`);各表 `updated_at` 存 **毫秒**。直查库时按秒解读 `started_at`,否则全显示 1970
 

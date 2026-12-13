@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3'
+import { canonicalProjectPath } from '../../shared/project-path'
 
 /**
  * Merge logic for sync-folder. Cross-device rows never share ids
@@ -24,6 +25,10 @@ export interface BundleSession {
   message_count: number
   tool_call_count: number
   updated_at: number
+  // v3 fields(老包缺省 → 合并按旧行为:project 由 cwd 反查、非子代理)
+  project_path?: string | null
+  is_subagent?: number | null
+  parent_external_id?: string | null
 }
 
 export interface BundleMessage {
@@ -78,6 +83,9 @@ export interface MergeReport {
   projectsUpdated: number
 }
 
+const isAbsolutePath = (q: string): boolean =>
+  /^[A-Za-z]:[\\/]/.test(q) || /^\\\\/.test(q) || q.startsWith('/')
+
 export function mergeBundle(db: Database.Database, bundle: SyncBundle): MergeReport {
   const report: MergeReport = {
     sessionsAdded: 0,
@@ -97,9 +105,13 @@ export function mergeBundle(db: Database.Database, bundle: SyncBundle): MergeRep
       'UPDATE projects SET name = ?, tech_stack = ?, updated_at = ?, device_id = ? WHERE id = ?'
     )
     for (const p of bundle.projects) {
-      const local = projFind.get(p.path) as { id: number; updated_at: number } | undefined
+      // 先归一:同一目录在另一台机器上可能是 H:/x 或 H:\x,尾斜杠也会裂成两条;
+      // 相对路径(..\..\x)不是真实项目目录,别往项目表里写。
+      const path = canonicalProjectPath(p.path)
+      if (!isAbsolutePath(path)) continue
+      const local = projFind.get(path) as { id: number; updated_at: number } | undefined
       if (!local) {
-        projIns.run(p.path, p.name, p.tech_stack, p.updated_at, bundle.device)
+        projIns.run(path, p.name, p.tech_stack, p.updated_at, bundle.device)
         report.projectsAdded++
       } else if (p.updated_at > local.updated_at) {
         projUpd.run(p.name, p.tech_stack, p.updated_at, bundle.device, local.id)
@@ -114,9 +126,11 @@ export function mergeBundle(db: Database.Database, bundle: SyncBundle): MergeRep
     const sessIns = db.prepare(`
       INSERT INTO sessions (agent_type, external_id, cwd, started_at, ended_at, last_message_at,
                             title, summary, content_hash, message_count, tool_call_count,
-                            updated_at, device_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            updated_at, device_id, project_id, is_subagent, parent_external_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
+    // 同步来的会话要落回本地项目(路径可能是 project_path,老包只有 cwd)
+    const projByPath = db.prepare('SELECT id FROM projects WHERE path = ? AND deleted = 0')
     const sessUpd = db.prepare(`
       UPDATE sessions SET cwd = ?, started_at = ?, ended_at = ?, last_message_at = ?,
         title = ?, summary = ?, content_hash = ?, message_count = ?, tool_call_count = ?, updated_at = ?
@@ -125,8 +139,8 @@ export function mergeBundle(db: Database.Database, bundle: SyncBundle): MergeRep
     const msgIds = db.prepare('SELECT id FROM session_messages WHERE session_id = ?')
     const msgDel = db.prepare('DELETE FROM session_messages WHERE session_id = ?')
     const msgIns = db.prepare(`
-      INSERT INTO session_messages (session_id, seq, role, content, ts, tool_name)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO session_messages (session_id, seq, role, content, ts, tool_name, updated_at, device_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `)
     const ftsSessionDel = db.prepare('DELETE FROM sessions_fts WHERE rowid = ?')
     const ftsSessionIns = db.prepare('INSERT INTO sessions_fts (rowid, title, summary) VALUES (?, ?, ?)')
@@ -157,6 +171,12 @@ export function mergeBundle(db: Database.Database, bundle: SyncBundle): MergeRep
         ) ?? s.ended_at ?? null
 
       if (!local) {
+        const projPath = s.project_path ? canonicalProjectPath(s.project_path) : null
+        const cwdPath = s.cwd ? canonicalProjectPath(s.cwd) : null
+        const projectId =
+          (projPath ? (projByPath.get(projPath) as { id: number } | undefined)?.id : undefined) ??
+          (cwdPath ? (projByPath.get(cwdPath) as { id: number } | undefined)?.id : undefined) ??
+          null
         let sessionId = 0
         sessionId = Number(
           (sessIns.run(
@@ -172,7 +192,10 @@ export function mergeBundle(db: Database.Database, bundle: SyncBundle): MergeRep
             s.message_count,
             s.tool_call_count,
             s.updated_at,
-            bundle.device
+            bundle.device,
+            projectId,
+            s.is_subagent ?? 0,
+            s.parent_external_id ?? null
           ) as { lastInsertRowid: number | bigint }).lastInsertRowid
         )
         replaceMessages(sessionId, msgs)
@@ -229,9 +252,29 @@ export function mergeBundle(db: Database.Database, bundle: SyncBundle): MergeRep
       }
     }
 
+    // 子代理父子关系:会话在包里可能乱序,循环结束后按 external_id 统一建立
+    // 本地 id 关联 —— 否则源机器上的子代理会话同步过来会变成顶层会话。
+    const sessIdByKey = db.prepare('SELECT id FROM sessions WHERE agent_type = ? AND external_id = ?')
+    const linkParent = db.prepare('UPDATE sessions SET parent_session_id = ?, is_subagent = 1 WHERE id = ?')
+    for (const s of bundle.sessions) {
+      if (!s.parent_external_id) continue
+      const child = sessIdByKey.get(s.agent_type, s.external_id) as { id: number } | undefined
+      const parent = sessIdByKey.get(s.agent_type, s.parent_external_id) as { id: number } | undefined
+      if (child && parent) linkParent.run(parent.id, child.id)
+    }
+
     function replaceMessages(sessionId: number, msgs: BundleMessage[]): void {
       for (const m of msgs) {
-        const res = msgIns.run(sessionId, m.seq, m.role, m.content, m.ts, m.tool_name) as {
+        const res = msgIns.run(
+          sessionId,
+          m.seq,
+          m.role,
+          m.content,
+          m.ts,
+          m.tool_name,
+          bundle.exportedAt,
+          bundle.device
+        ) as {
           lastInsertRowid: number | bigint
         }
         if (m.content.trim().length > 0) ftsMsgIns.run(Number(res.lastInsertRowid), m.content)

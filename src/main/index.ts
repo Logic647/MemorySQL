@@ -16,7 +16,7 @@ import {
   SYNC_FOLDER
 } from './core/cli-args'
 import { connectAgent, agentSnippet } from './core/agent-connect'
-import { resolveRulesTargets, writeRules } from './core/rules-writer'
+import { removeRules, resolveRulesTargets, writeRules } from './core/rules-writer'
 import { AGENT_BY_ID } from '../shared/upstream-agents'
 import {
   THEME_KEY,
@@ -550,14 +550,37 @@ function registerHostChannels(
     if (!entry?.rules) throw new Error(`agent 不支持或未登记规则文件: ${agent}`)
     return writeRules(entry.id, entry.rules, { projectDir })
   })
+  // 对称入口:整块移除(只删带标记的那段,用户自己的规则不动)
+  hostChannels.set('memorysql:host:rulesRemove', (payload) => {
+    const { agent, projectDir } = (payload ?? {}) as { agent?: string; projectDir?: string }
+    const entry = agent ? AGENT_BY_ID.get(String(agent)) : undefined
+    if (!entry?.rules) throw new Error(`agent 不支持或未登记规则文件: ${agent}`)
+    return removeRules(entry.id, entry.rules, { projectDir })
+  })
   // 连接向导:一键为检测到的 agent 写入 MCP 配置(幂等,写入前备份)
-  hostChannels.set('memorysql:host:agentConnect', (payload) => {    const { agent } = (payload ?? {}) as { agent?: string }
-    const port = Number(settings.get('mcp-server:port', 8642)) || 8642
+  /**
+   * agent 配置必须写**实际监听端口**,不是配置端口:8642 被别的进程占用时
+   * MCP 会顺延到 8643,写 8642 的 agent 会静默连不上(表现为「没有 memorysql
+   * 工具」)。服务没在跑/插件被停用时退回配置端口。
+   */
+  const actualMcpPort = async (): Promise<number> => {
+    const configured = Number(settings.get('mcp-server:port', 8642)) || 8642
+    try {
+      const st = (await host.invoke('mcp-server:status')) as { port?: number }
+      return typeof st?.port === 'number' && st.port > 0 ? st.port : configured
+    } catch {
+      return configured
+    }
+  }
+
+  hostChannels.set('memorysql:host:agentConnect', async (payload) => {
+    const { agent } = (payload ?? {}) as { agent?: string }
+    const port = await actualMcpPort()
     return connectAgent(String(agent ?? ''), port, process.env.APPDATA, process.env.LOCALAPPDATA)
   })
-  hostChannels.set('memorysql:host:agentSnippet', (payload) => {
+  hostChannels.set('memorysql:host:agentSnippet', async (payload) => {
     const { agent } = (payload ?? {}) as { agent?: string }
-    const port = Number(settings.get('mcp-server:port', 8642)) || 8642
+    const port = await actualMcpPort()
     return agentSnippet(String(agent ?? ''), port, process.env.APPDATA, process.env.LOCALAPPDATA)
   })
   hostChannels.set('memorysql:host:openPluginsDir', () => {
@@ -578,11 +601,12 @@ function registerHostChannels(
   })
   hostChannels.set('memorysql:host:openPath', (payload) => {
     const p = String((payload as { path?: string })?.path ?? '')
-    if (!p.startsWith(env.dataDir) && !p.startsWith(env.vaultDir)) {
-      throw new Error('只允许打开数据目录内的路径')
-    }
-    if (!fs.existsSync(p)) throw new Error(`目录不存在: ${p}`)
-    void shell.openPath(p)
+    // 字符串前缀不认路径分隔符:`<dataDir>\..\..\Windows` 与 `<dataDir>-evil`
+    // 都能通过。统一走 withinRoot(等于 root 或以 root+sep 开头)。
+    // vaultDir 本来就在 dataDir 内,无需单列。
+    const target = withinRoot(env.dataDir, p, '打开路径')
+    if (!fs.existsSync(target)) throw new Error(`目录不存在: ${target}`)
+    void shell.openPath(target)
     return { ok: true }
   })
   hostChannels.set('memorysql:host:openExternal', (payload) => {
@@ -723,6 +747,13 @@ function registerHostChannels(
     db.sqlite.exec(`VACUUM INTO '${path.join(target, 'memory.db').replace(/'/g, "''")}'`)
     fs.cpSync(env.vaultDir, path.join(target, 'vault'), { recursive: true })
     if (fs.existsSync(env.settingsPath)) fs.copyFileSync(env.settingsPath, path.join(target, 'settings.json'))
+    // 数据目录后来多了两项,迁移清单必须跟着走:外部插件(用户自装)与
+    // 语义组件缓存(约 100MB,不搬就要重新下载)。漏搬的表现是「迁移后
+    // 自装插件全消失」,而 settings 里的开关还留着。
+    for (const sub of ['plugins', 'native-runtime']) {
+      const src = path.join(env.dataDir, sub)
+      if (fs.existsSync(src)) fs.cpSync(src, path.join(target, sub), { recursive: true })
+    }
     fs.writeFileSync(
       path.join(defaultDir, '.datadir-pending'),
       JSON.stringify({ target }),
@@ -789,10 +820,18 @@ function createWindow(host: PluginHost, events: EventBus, settings: SettingsStor
   ipcMain.handle('memorysql:channels', () => host.listChannels())
   ipcMain.handle('memorysql:mcp-tools', () => host.mcpToolDefs().map((t) => t.name))
 
-  if (process.env.ELECTRON_RENDERER_URL) {
-    void win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  // 加载失败必须留痕:过去 `void win.loadURL(...)` 把 rejection 丢掉,
+  // 产物缺失/URL 配错时用户只看到一个空白窗口,主进程里也没有任何提示。
+  const rendererUrl = process.env.ELECTRON_RENDERER_URL
+  win.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    console.error(`[window] 页面加载失败 ${code} ${desc} ${url}`)
+  })
+  if (rendererUrl) {
+    win.loadURL(rendererUrl).catch((err) => console.error('[window] loadURL 失败:', err))
   } else {
-    void win.loadFile(path.join(import.meta.dirname, '../renderer/index.html'))
+    win.loadFile(path.join(import.meta.dirname, '../renderer/index.html')).catch((err) => {
+      console.error('[window] loadFile 失败(渲染层产物缺失?):', err)
+    })
   }
   return win
 }

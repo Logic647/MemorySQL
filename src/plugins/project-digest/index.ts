@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
+import { redact } from '../../main/core/redact'
 import { isHarnessNoiseUserMessage } from '../../shared/harness-noise'
 import {
   describeProjectMatch,
@@ -48,6 +49,13 @@ const plugin: MemorySQLPlugin = {
   init(ctx) {
     ctx.db.migrate(DIGEST_MIGRATIONS)
     const sqlite = ctx.db.sqlite
+    const deviceId = (() => {
+      try {
+        return ctx.services.use<{ get(): string }>('device-id').get()
+      } catch {
+        return 'local'
+      }
+    })()
     const enabled = (): boolean => ctx.settings.get<boolean>('enabled', false)
     const quietMinutes = (): number => Math.max(1, Number(ctx.settings.get<number>('quietMinutes', 30)) || 30)
 
@@ -55,12 +63,13 @@ const plugin: MemorySQLPlugin = {
     const stmtProject = sqlite.prepare('SELECT id, name FROM projects WHERE id = ? AND deleted = 0')
     const stmtState = sqlite.prepare('SELECT * FROM project_digest_state WHERE project_id = ?')
     const stmtUpsertState = sqlite.prepare(`
-      INSERT INTO project_digest_state (project_id, status, last_digest_at, last_covered_ts, last_error, updated_at)
-      VALUES (@project_id, @status, @last_digest_at, @last_covered_ts, @last_error, @updated_at)
+      INSERT INTO project_digest_state (project_id, status, last_digest_at, last_covered_ts, last_covered_id, last_error, updated_at)
+      VALUES (@project_id, @status, @last_digest_at, @last_covered_ts, @last_covered_id, @last_error, @updated_at)
       ON CONFLICT(project_id) DO UPDATE SET
         status = excluded.status,
         last_digest_at = COALESCE(excluded.last_digest_at, project_digest_state.last_digest_at),
         last_covered_ts = COALESCE(excluded.last_covered_ts, project_digest_state.last_covered_ts),
+        last_covered_id = COALESCE(excluded.last_covered_id, project_digest_state.last_covered_id),
         last_error = excluded.last_error,
         updated_at = excluded.updated_at
     `)
@@ -78,7 +87,7 @@ const plugin: MemorySQLPlugin = {
         (project_id, period_start, period_end, summary, recent, per_session, todos, decisions, model, sessions_covered,
          created_at, updated_at, device_id)
       VALUES (@project_id, @period_start, @period_end, @summary, @recent, @per_session, @todos, @decisions, @model, @sessions_covered,
-              @created_at, @updated_at, 'local')
+              @created_at, @updated_at, @device_id)
     `)
     // 会话素材的公共 SELECT。两条时间约束:
     //   > coveredBefore  —— 只看上次总结之后的部分
@@ -89,19 +98,22 @@ const plugin: MemorySQLPlugin = {
       SELECT s.id, s.agent_type AS agentType, s.title, s.summary,
              s.message_count AS messageCount, s.tool_call_count AS toolCallCount,
              COALESCE(s.last_message_at, s.started_at) AS ts,
-             (SELECT m.content FROM session_messages m WHERE m.session_id = s.id AND m.role = 'user' ORDER BY m.seq LIMIT 1) AS firstUser,
-             (SELECT m.content FROM session_messages m WHERE m.session_id = s.id AND m.role = 'assistant' ORDER BY m.seq DESC LIMIT 1) AS lastAssistant
+             (SELECT m.content FROM session_messages m WHERE m.session_id = s.id AND m.role = 'user' AND m.deleted = 0 ORDER BY m.seq LIMIT 1) AS firstUser,
+             (SELECT m.content FROM session_messages m WHERE m.session_id = s.id AND m.role = 'assistant' AND m.deleted = 0 ORDER BY m.seq DESC LIMIT 1) AS lastAssistant
       FROM sessions s
       WHERE s.deleted = 0 AND s.project_id = ?
         -- 子代理会话不进总结素材:它们是父会话的内部过程,数量和体量都会
         -- 把真正的项目进展挤掉(真机 100 条 zcode 里 37 条是子代理)
         AND s.is_subagent = 0
         AND COALESCE(s.last_message_at, s.started_at) IS NOT NULL
-        AND COALESCE(s.last_message_at, s.started_at) > ?
+        -- 水位比较带 id 兜底:ts 是秒级,同一秒的多个会话不能因为 LIMIT 截断
+        -- 而永远落在水位之外(只写 > 会让它们既不进下一批、也不计「未覆盖」)
+        AND (COALESCE(s.last_message_at, s.started_at) > ?
+             OR (COALESCE(s.last_message_at, s.started_at) = ? AND s.id > ?))
         AND COALESCE(s.last_message_at, s.started_at) <= ?
     `
     const stmtSessions = sqlite.prepare(
-      `${SESSION_SELECT} ORDER BY ts ASC LIMIT ${DIGEST_MAX_SESSIONS_PER_RUN}`
+      `${SESSION_SELECT} ORDER BY ts ASC, s.id ASC LIMIT ${DIGEST_MAX_SESSIONS_PER_RUN}`
     )
     // 同一轮触发里已经消化过的会话不再回读(即使期间又追加了新消息)——
     // 多轮循环只负责「消化更多不同会话」,不追着活会话跑。
@@ -109,7 +121,7 @@ const plugin: MemorySQLPlugin = {
     // 首条 user 是 harness 注入(# Environment 等,见 shared/harness-noise.ts)时,
     // 往后多看几条找真实输入;全噪声就留空 —— 「用户: # Environment…」比缺失更误导
     const stmtFirstUserCandidates = sqlite.prepare(
-      'SELECT content FROM session_messages WHERE session_id = ? AND role = ? ORDER BY seq LIMIT 12'
+      'SELECT content FROM session_messages WHERE session_id = ? AND role = ? AND deleted = 0 ORDER BY seq LIMIT 12'
     )
     const fixFirstUser = (sessions: DigestSessionInput[]): void => {
       for (const s of sessions) {
@@ -122,22 +134,23 @@ const plugin: MemorySQLPlugin = {
     const loadSessions = (
       projectId: number,
       coveredBefore: number,
+      coveredBeforeId: number,
       cutoffSec: number,
       exclude: number[]
     ): DigestSessionInput[] => {
       if (exclude.length === 0) {
-        const rows = stmtSessions.all(projectId, coveredBefore, cutoffSec) as DigestSessionInput[]
+        const rows = stmtSessions.all(projectId, coveredBefore, coveredBefore, coveredBeforeId, cutoffSec) as DigestSessionInput[]
         fixFirstUser(rows)
         return rows
       }
       let stmt = stmtSessionsExcluding.get(exclude.length)
       if (!stmt) {
         stmt = sqlite.prepare(
-          `${SESSION_SELECT} AND s.id NOT IN (${exclude.map(() => '?').join(',')}) ORDER BY ts ASC LIMIT ${DIGEST_MAX_SESSIONS_PER_RUN}`
+          `${SESSION_SELECT} AND s.id NOT IN (${exclude.map(() => '?').join(',')}) ORDER BY ts ASC, s.id ASC LIMIT ${DIGEST_MAX_SESSIONS_PER_RUN}`
         ) as unknown as { all: (...params: unknown[]) => unknown[] }
         stmtSessionsExcluding.set(exclude.length, stmt)
       }
-      const rows = stmt.all(projectId, coveredBefore, cutoffSec, ...exclude) as DigestSessionInput[]
+      const rows = stmt.all(projectId, coveredBefore, coveredBefore, coveredBeforeId, cutoffSec, ...exclude) as DigestSessionInput[]
       fixFirstUser(rows)
       return rows
     }
@@ -151,7 +164,7 @@ const plugin: MemorySQLPlugin = {
     `)
     const stmtInsertCandidate = sqlite.prepare(`
       INSERT INTO memories (kind, content, source, updated_at, device_id, status, project_id, scope)
-      VALUES (?, ?, ?, ?, 'local', 'candidate', ?, 'project')
+      VALUES (?, ?, ?, ?, ?, 'candidate', ?, 'project')
     `)
     const stmtCandidateDup = sqlite.prepare(
       `SELECT 1 FROM memories WHERE deleted = 0 AND source = ? AND content = ?`
@@ -195,13 +208,20 @@ const plugin: MemorySQLPlugin = {
 
     const setState = (
       projectId: number,
-      patch: { status: string; last_digest_at?: number | null; last_covered_ts?: number | null; last_error?: string | null }
+      patch: {
+        status: string
+        last_digest_at?: number | null
+        last_covered_ts?: number | null
+        last_covered_id?: number | null
+        last_error?: string | null
+      }
     ): void => {
       stmtUpsertState.run({
         project_id: projectId,
         status: patch.status,
         last_digest_at: patch.last_digest_at ?? null,
         last_covered_ts: patch.last_covered_ts ?? null,
+        last_covered_id: patch.last_covered_id ?? null,
         last_error: patch.last_error ?? null,
         updated_at: Date.now()
       })
@@ -243,10 +263,11 @@ const plugin: MemorySQLPlugin = {
         const cutoffSec = digestCutoffSec({ manual: opts.manual, quietMinutes: quietMinutes() })
         for (; rounds < DIGEST_MAX_ROUNDS_PER_TRIGGER; rounds++) {
           const state = stmtState.get(projectId) as
-            | { last_digest_at: number | null; last_covered_ts: number | null }
+            | { last_digest_at: number | null; last_covered_ts: number | null; last_covered_id: number | null }
             | undefined
           const coveredBefore = state?.last_covered_ts ?? 0
-          const sessions = loadSessions(projectId, coveredBefore, cutoffSec, [...processed])
+          const coveredBeforeId = state?.last_covered_id ?? 0
+          const sessions = loadSessions(projectId, coveredBefore, coveredBeforeId, cutoffSec, [...processed])
           if (sessions.length === 0) break
           for (const s of sessions) processed.add(s.id)
           const prevRow = stmtLatestDigest.get(projectId) as
@@ -322,7 +343,8 @@ const plugin: MemorySQLPlugin = {
             model,
             sessions_covered: sessions.length,
             created_at: now,
-            updated_at: now
+            updated_at: now,
+            device_id: deviceId
           })
           lastDigestId = Number(inserted.lastInsertRowid)
           // 候选记忆:同源同内容去重后进入现有「候选 → 用户确认」链路
@@ -331,21 +353,25 @@ const plugin: MemorySQLPlugin = {
             const content = c.content.trim()
             if (!content || stmtCandidateDup.get(source, content)) continue
             const kind = ['fact', 'preference', 'decision'].includes(c.kind) ? c.kind : 'fact'
-            stmtInsertCandidate.run(kind, content.slice(0, 1000), source, now, projectId)
+            stmtInsertCandidate.run(kind, redact(content.slice(0, 1000)), source, now, deviceId, projectId)
           }
           // 每轮推进水位(而非只在整个触发结束):中途失败/退出也已消化完的部分不重复处理
           setState(projectId, {
             status: 'idle',
             last_digest_at: now,
             last_covered_ts: periodEnd,
+            // 与 ts 一起记批末的会话 id:同秒的其余会话下一轮靠它继续被选中
+            last_covered_id: sessions[sessions.length - 1].id,
             last_error: llmError
           })
-          writeVaultMd(project.name, result, {
+          // 文件要与库里的行一致:recent 是**累积**的、覆盖条数是本触发累计,
+          // 只传最后一轮的 result 会让 vault 里的「最近进展」只剩最后 20 条。
+          writeVaultMd(project.name, { ...result, recent: recentCarry }, {
             projectName: project.name,
             periodStart,
             periodEnd,
             model,
-            sessionsCovered: sessions.length,
+            sessionsCovered: coveredTotal + sessions.length,
             generatedAt: new Date(now)
           })
           coveredTotal += sessions.length
@@ -473,17 +499,22 @@ const plugin: MemorySQLPlugin = {
             .get(id, cutoffSec) as { n: number }
         ).n
         if (hot > 0) continue
-        const state = stmtState.get(id) as { last_digest_at: number | null; last_covered_ts: number | null } | undefined
+        const state = stmtState.get(id) as
+          | { last_digest_at: number | null; last_covered_ts: number | null; last_covered_id: number | null }
+          | undefined
+        const coveredBefore = state?.last_covered_ts ?? 0
+        const coveredBeforeId = state?.last_covered_id ?? 0
         const uncovered = (
           sqlite
             .prepare(
               `SELECT COUNT(*) AS n FROM sessions WHERE deleted = 0 AND project_id = ?
                  AND is_subagent = 0
                  AND COALESCE(last_message_at, started_at) IS NOT NULL
-                 AND COALESCE(last_message_at, started_at) > ?
+                 AND (COALESCE(last_message_at, started_at) > ?
+                      OR (COALESCE(last_message_at, started_at) = ? AND id > ?))
                  AND COALESCE(last_message_at, started_at) <= ?`
             )
-            .get(id, state?.last_covered_ts ?? 0, cutoffSec) as { n: number }
+            .get(id, coveredBefore, coveredBefore, coveredBeforeId, cutoffSec) as { n: number }
         ).n
         if (shouldRunCatchup(state, uncovered, now)) enqueue(id)
       }
@@ -501,7 +532,9 @@ const plugin: MemorySQLPlugin = {
                      WHERE s.deleted = 0 AND s.project_id = p.id
                        AND s.is_subagent = 0
                        AND COALESCE(s.last_message_at, s.started_at) IS NOT NULL
-                       AND COALESCE(s.last_message_at, s.started_at) > COALESCE(st.last_covered_ts, 0)) AS uncovered
+                       AND (COALESCE(s.last_message_at, s.started_at) > COALESCE(st.last_covered_ts, 0)
+                            OR (COALESCE(s.last_message_at, s.started_at) = COALESCE(st.last_covered_ts, 0)
+                                AND s.id > COALESCE(st.last_covered_id, 0)))) AS uncovered
              FROM projects p
              LEFT JOIN project_digest_state st ON st.project_id = p.id
              WHERE p.deleted = 0 AND EXISTS (SELECT 1 FROM sessions s WHERE s.deleted = 0 AND s.project_id = p.id)`
@@ -578,7 +611,9 @@ const plugin: MemorySQLPlugin = {
             WHERE p.deleted = 0
               AND EXISTS (SELECT 1 FROM sessions s WHERE s.deleted = 0 AND s.project_id = p.id
                             AND COALESCE(s.last_message_at, s.started_at) IS NOT NULL
-                            AND COALESCE(s.last_message_at, s.started_at) > COALESCE(st.last_covered_ts, 0)
+                            AND (COALESCE(s.last_message_at, s.started_at) > COALESCE(st.last_covered_ts, 0)
+                                 OR (COALESCE(s.last_message_at, s.started_at) = COALESCE(st.last_covered_ts, 0)
+                                     AND s.id > COALESCE(st.last_covered_id, 0)))
                             AND COALESCE(s.last_message_at, s.started_at) <= ?)`
         )
         .all(cutoff) as Array<{ id: number }>) {

@@ -190,5 +190,23 @@ UPDATE memories SET scope = 'project' WHERE project_id IS NOT NULL;
 CREATE INDEX idx_memories_scope ON memories(scope, project_id, kind, status);
 CREATE INDEX idx_memories_access ON memories(last_access_at);
 `
+  },
+  {
+    version: 10,
+    up: `
+-- v10: session_messages 补同步字段(铁律 6:业务表必须带 updated_at/device_id/deleted)。
+-- 消息是最大的表,却是唯一一张没有这三个字段的 —— 增量同步与 tombstone 都无从下手。
+-- deleted 默认 0(当前删除仍是物理删除,字段为后续同步预留);updated_at 用所属
+-- 会话的 updated_at 回填,避免 20 万行老数据全变 0 而在同步里被当成「最旧」。
+ALTER TABLE session_messages ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session_messages ADD COLUMN device_id TEXT;
+ALTER TABLE session_messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
+
+UPDATE session_messages
+   SET updated_at = COALESCE((SELECT s.updated_at FROM sessions s WHERE s.id = session_messages.session_id), 0)
+ WHERE updated_at = 0;
+
+CREATE INDEX idx_messages_updated ON session_messages(updated_at);
+`
   }
 ]

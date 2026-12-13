@@ -23,6 +23,11 @@ on:
 #   tag 推送    cancel-in-progress: false —— **发版构建绝不能取消**,四个平台(含 mac
 #               两个架构)必须全部跑完才能打 release
 # tag 的 group 单独用 tag 名,否则 v0.5.6 的构建会被下一次 main 推送连带取消。
+# 显式最小权限:ci job 会执行 PR 分支带来的 npm ci / npm test(含依赖的
+# install 脚本),不能继承仓库默认的写权限;package job 单独声明 contents: write。
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref_type }}-${{ github.ref_name }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
@@ -35,8 +40,8 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
@@ -92,8 +97,8 @@ jobs:
             arch: x64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
@@ -134,7 +139,7 @@ jobs:
         run: node scripts/gen-native-runtime.ts --out dist
 
       - name: Upload installer artifact (Windows)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.platform == 'win'
         with:
           name: MemorySQL-Windows-${{ github.sha }}
@@ -146,7 +151,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload installer artifact (Linux)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.platform == 'linux'
         with:
           name: MemorySQL-Linux-${{ github.sha }}
@@ -162,7 +167,7 @@ jobs:
       # on macOS. latest-mac.yml is the update index; without it mac users get
       # no automatic updates at all even though everything else works.
       - name: Upload installer artifact (macOS)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.platform == 'mac'
         with:
           name: MemorySQL-macOS-${{ matrix.arch }}-${{ github.sha }}
@@ -179,4 +184,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.ref_name }}" dist/native-runtime-*.zip --clobber --repo Logic647/MemorySQL
+          # 表达式直接插进 run 会被 bash 解析(tag 名里的 $(…) 会被执行);
+          # 经 env 传入才是字面值
+          REF_NAME: ${{ github.ref_name }}
+        run: gh release upload "$REF_NAME" dist/native-runtime-*.zip --clobber --repo Logic647/MemorySQL

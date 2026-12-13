@@ -59,7 +59,14 @@ function runBlackbox() {
     out = execFileSync(
       process.execPath,
       ['--experimental-strip-types', path.join(REPO, 'upstream', 'check.ts'), '--json'],
-      { cwd: REPO, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] }
+      {
+        cwd: REPO,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        // 检查器要打开各家 SQLite / 扫 jsonl 目录;某个库被独占时不能无限期挂住
+        // (本机探针由每日 10:07 的计划任务触发,挂住会让当天报告与上报全部缺席)
+        timeout: 120_000
+      }
     )
   } catch (e) {
     // 退出码 1/2 是 check.ts 的**设计行为**(1=发现漂移 2=检查器故障),stdout
@@ -98,6 +105,15 @@ function attachDataAt(blackbox) {
   return blackbox
 }
 
+/** 报告要进 git(public 仓库):本机绝对路径必须脱敏,只留 `~` 起的相对位置 */
+function scrubPath(text) {
+  const t = String(text ?? '').replaceAll(os.homedir(), '~')
+  // 整条就是本机绝对路径(G 盘的 Hermes 路径还带空格)→ 整体替换,不能按
+  // 「遇到空格停」切,否则后半截路径照样落进 public 报告
+  if (/^[A-Za-z]:[\\/]/.test(t)) return '<path>'
+  return t.replace(/[A-Za-z]:[\\/][^\s"'`|,;)]*/g, '<path>')
+}
+
 /** 生成 Markdown 报告(进 git,供 review 与追溯) */
 function renderReport(data) {
   const now = new Date()
@@ -124,8 +140,8 @@ function renderReport(data) {
       L.push(`### ${r.id} (${r.name})`)
       L.push('')
       L.push(`- 结论:**上游格式漂移,现有适配器已读不懂**`)
-      L.push(`- 源:\`${r.source}\``)
-      L.push(`- 详情:${r.detail}`)
+      L.push(`- 源:\`${scrubPath(r.source)}\``)
+      L.push(`- 详情:${scrubPath(r.detail)}`)
       if (r.missingTables?.length) L.push(`- 缺失表:${r.missingTables.join(', ')}`)
       if (r.missingColumns) {
         for (const [t, ms] of Object.entries(r.missingColumns)) L.push(`- \`${t}\` 缺失列:${ms.join(', ')}`)
@@ -140,7 +156,7 @@ function renderReport(data) {
     L.push('')
     L.push('以下失败源自检查工具本身(模块加载/导入错误),**不要照着去适配上游**。')
     L.push('')
-    for (const r of broken) L.push(`- **${r.id}**: ${r.detail}`)
+    for (const r of broken) L.push(`- **${r.id}**: ${scrubPath(r.detail)}`)
     L.push('')
   }
 
@@ -150,8 +166,8 @@ function renderReport(data) {
   L.push('|---|---|---|---|---|')
   const ICON = { ok: '🟢', drift: '🔴', checker_error: '🟣', absent: '🟡', blackbox_only: '⚪' }
   for (const r of data.results) {
-    const detail = String(r.detail).replace(/\|/g, '\\|').slice(0, 120)
-    L.push(`| ${r.id} | ${r.monitor} | ${ICON[r.verdict]} ${r.verdict} | \`${r.source}\` | ${detail} |`)
+    const detail = scrubPath(String(r.detail)).replace(/\|/g, '\\|').slice(0, 120)
+    L.push(`| ${r.id} | ${r.monitor} | ${ICON[r.verdict]} ${r.verdict} | \`${scrubPath(r.source)}\` | ${detail} |`)
   }
   L.push('')
   L.push('---')
@@ -186,7 +202,17 @@ async function report(blackbox) {
     }
     // source:'dev' —— 云端按 agent 合并多源(dev/nas),见 merge-probes.mjs。
     // 旧版服务端忽略未知字段,向后兼容。
-    const payload = { ...blackbox, ledgerHash: hash, source: 'dev' }
+    // 只上传判定需要的字段:本机绝对路径与会话文件名不出机器
+    // (source 是本机目录,detail 带会话文件名;公开仓库 + 公网看板,
+    //  隐私铁律要求只传 verdict / 版本 / mtime)
+    const scrubbed = (blackbox.results ?? []).slice(0, 64).map((r) => ({
+      id: r.id,
+      verdict: r.verdict,
+      version: r.version ?? null,
+      dataAt: r.dataAt ?? null,
+      ...(Array.isArray(r.hits) ? { hits: r.hits.slice(0, 10) } : {})
+    }))
+    const payload = { ...blackbox, results: scrubbed, ledgerHash: hash, source: 'dev' }
 
     // ── 分类型重试(分类逻辑在 tools/upstream-watch/retry.mjs,可单测)──
     // 为什么要重试:本机到云端的链路**实测约一半的时候会 `fetch failed`**

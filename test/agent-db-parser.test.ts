@@ -304,6 +304,45 @@ describe('opencode ≥2.4 split layout (session_part)', () => {
     fs.rmSync(file, { force: true })
   })
 
+  it('同一 id 两张表都有:按 time_updated 选活表,不按消息条数(旧表冻结后条数反而更多)', () => {
+    const file = buildSplitFixture('ses_dual')
+    const db = new Database(file)
+    db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+    `)
+    // 旧表:升级那一刻冻结(2026-10-15),但有 4 条消息(含 compaction 行,v2 侧被跳过)
+    db.prepare('INSERT INTO session VALUES (?,?,?,?,?)').run(
+      'ses_dual',
+      'F:/legacy',
+      '旧标题',
+      1790000000000,
+      1792040142723
+    )
+    for (let i = 0; i < 4; i++) {
+      db.prepare('INSERT INTO message VALUES (?,?,?)').run(
+        `old_m${i}`,
+        'ses_dual',
+        JSON.stringify({ role: i === 0 ? 'user' : 'assistant', time: { created: 1790000000000 + i } })
+      )
+      db.prepare('INSERT INTO part VALUES (?,?,?,?)').run(
+        `old_p${i}`,
+        `old_m${i}`,
+        'ses_dual',
+        JSON.stringify({ type: 'text', text: `旧表消息 ${i}` })
+      )
+    }
+    db.close()
+
+    const s = parseAgentSqliteSessions(file, 'opencode').find((x) => x.externalId === 'ses_dual')!
+    // v2 是活表(2026-12-09 更新):必须选它,否则升级后写进 session_message 的新消息永远读不到
+    expect(s.endedAt).toBe(1796000100)
+    expect(s.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool'])
+    expect(s.messages.map((m) => m.content).join('|')).not.toContain('旧表消息')
+    fs.rmSync(file, { force: true })
+  })
+
   it('没有 session_part 表的旧 v2 库不受影响(parts 仍在 data.content)', () => {
     const file = buildV2Fixture()
     expect(parseAgentSqliteSessions(file, 'opencode')[0].messages).toHaveLength(3)

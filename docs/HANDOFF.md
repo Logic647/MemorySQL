@@ -1,10 +1,13 @@
 # MemorySQL 交接文档(快照:2026-09-17 · v0.5.1 发版后)
 
+> **这是历史快照,不是当前状态。** 版本、渠道、插件清单与待办均已过时;
+> 当前进度一律以 `AGENTS.md` 顶部「当前状态」与 `docs/DEVLOG.md` 最新一条为准。
+
 > 这是一份**时点快照**,供新会话/新接手者快速进入状态。长期维护的入口仍是 `AGENTS.md`(唯一入口)与 `docs/DEVLOG.md`(追加式日志);两者与本文冲突时以它们为准。
 
 ## 一、项目定位
 
-本地优先的 Electron 桌面应用:存储个人记忆(人物画像)、AI agent 会话记录、开发过程,通过本地 MCP server 让任意 agent "连接即续接"。除 LLM API 外零服务器依赖。核心资产是 `data/memory.db`(SQLite+FTS5)、`data/vault/`(Obsidian 兼容笔记库)与 16 个能力插件。
+本地优先的 Electron 桌面应用:存储个人记忆(人物画像)、AI agent 会话记录、开发过程,通过本地 MCP server 让任意 agent "连接即续接"。除 LLM API 外零服务器依赖。核心资产是 `data/memory.db`(SQLite+FTS5)、`data/vault/`(生成文件目录:项目日志/记忆分发;笔记库已下线)与内置插件系统(当前清单见 `src/shared/builtin-plugins.ts`)。
 
 ## 二、发布与渠道现状(截至本快照)
 

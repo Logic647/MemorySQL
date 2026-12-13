@@ -54,6 +54,18 @@ describe('isHarnessNoiseUserMessage', () => {
     for (const s of real) expect(isHarnessNoiseUserMessage(s), JSON.stringify(s.slice(0, 40))).toBe(false)
   })
 
+  it('用户粘贴含标签的日志不算噪声(旧实现是子串匹配,会把整条输入吞掉)', () => {
+    const pasted = [
+      '帮我看看这段日志:\n<system-reminder>\nThe TodoWrite tool hasn\'t been used recently\n</system-reminder>\n为什么它会出现?',
+      '报错如下 <task-notification><status>failed</status></task-notification> 怎么修'
+    ]
+    for (const s of pasted) expect(isHarnessNoiseUserMessage(s), JSON.stringify(s.slice(0, 40))).toBe(false)
+    // 纯标签块(可多段)仍判噪声
+    expect(
+      isHarnessNoiseUserMessage('<system-reminder>a</system-reminder>\n<task-notification>b</task-notification>')
+    ).toBe(true)
+  })
+
   it('空消息不算噪声(由调用方另行处理)', () => {
     expect(isHarnessNoiseUserMessage('')).toBe(false)
     expect(isHarnessNoiseUserMessage('   \n  ')).toBe(false)

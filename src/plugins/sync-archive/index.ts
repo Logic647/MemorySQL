@@ -40,7 +40,17 @@ const plugin: MemorySQLPlugin = {
         zip.addFile(
           'manifest.json',
           JSON.stringify(
-            { format: 'msqlv', version: 1, app: 'memorysql', exportedAt: new Date().toISOString(), includesSettings: true },
+            {
+              format: 'msqlv',
+              version: 1,
+              app: 'memorysql',
+              exportedAt: new Date().toISOString(),
+              includesSettings: true,
+              // 整库备份的语义就是「原样带走」:会话与记忆是明文,redact 会把库
+              // 改坏(导入后数据就不是备份时的样子了)。API key 已单独打码。
+              plaintext: true,
+              note: '归档包含完整会话与记忆明文(整库备份/迁移用);settings 里的 API key 已打码。分享给他人前请自行评估。'
+            },
             null,
             2
           )

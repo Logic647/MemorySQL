@@ -282,12 +282,18 @@ export default function App() {
    * 进程表(见 shared/agent-processes.ts)。放壳横幅是因为用户不知道该去设置里找。
    */
   const [mcpHint, setMcpHint] = useState<string | null>(null)
+  /** 端口被占用自动顺延时的提示 —— 否则 agent 配置里的旧端口会连不上 */
+  const [mcpPortNote, setMcpPortNote] = useState<string | null>(null)
   useEffect(() => {
     void api
       .mcpStatus()
-      .then((m) => setMcpHint(describeEarlyAgents(m)))
+      .then((m) => {
+        setMcpHint(describeEarlyAgents(m))
+        setMcpPortNote(m.portNote ?? null)
+      })
       .catch(() => {})
   }, [])
+  const mcpBanner = [mcpPortNote, mcpHint].filter(Boolean).join(' · ')
   // "later" dismissal of the ready-to-install dialog, keyed by version so a
   // NEWLY downloaded version re-asks instead of staying silenced
   const [updateAskDismissed, setUpdateAskDismissed] = useState<string | null>(null)
@@ -318,6 +324,17 @@ export default function App() {
   const [listLimit, setListLimit] = useState(200)
   // 首帧 sessions 恒为空数组,不加这个标记会把「加载中」渲染成「暂无会话」
   const [listLoaded, setListLoaded] = useState(false)
+  /** 列表读取失败:不能把失败渲染成「暂无会话」(用户会去反复点「立即扫描」) */
+  const [listError, setListError] = useState<string | null>(null)
+
+  // 首帧图标要与 <html data-theme> 同源:localStorage 缓存可能落后于
+  // 主进程解析出的真实值(跟随系统 + 系统在应用没运行期间换过主题)
+  useEffect(() => {
+    void api
+      .theme()
+      .then((t) => setTheme(t.effective))
+      .catch(() => {})
+  }, [])
 
   // 主进程切换主题后同步按钮图标(实际配色由 main.tsx 的桥接改 data-theme)
   useEffect(() => {
@@ -337,11 +354,20 @@ export default function App() {
       ])
       setSessions(rows)
       setOverview(ov)
+      setListError(null)
       if (hp) {
         const map: Record<string, boolean> = {}
         for (const p of hp.plugins) if (p.id.startsWith('capture-')) map[p.id] = p.enabled
-        setEnabledCaptures(map)
+        // 内容相同就保留旧对象引用:否则 loadCaptureStatuses 的 useCallback
+        // 每次 refresh 都变 → 挂载 effect 被拆掉重挂 → 24 个 captureStatus
+        // 被反复重拉(一次扫描可打出上千次 IPC)
+        setEnabledCaptures((prev) => {
+          const keys = Object.keys(map)
+          return keys.length === Object.keys(prev).length && keys.every((k) => prev[k] === map[k]) ? prev : map
+        })
       }
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : String(err))
     } finally {
       // even on failure stop claiming "loading" — otherwise the empty state
       // stays hidden forever
@@ -401,7 +427,11 @@ export default function App() {
       setDigestInfo(await api.digestStatus())
       setDigestErr(null)
       // 展开中的卡片同步刷新内容(总结刚完成时能看到新产物)
-      for (const pid of openDigestRef.current) {
+      const pids = new Set(openDigestRef.current)
+      // 弹窗里选中的项目也要刷新:它不在 openDigestRef 里,过去点「立即总结」
+      // 后卡片永远停在「还没生成」(表现为「点了没反应」)
+      if (digestModalSel != null) pids.add(digestModalSel)
+      for (const pid of pids) {
         void api
           .digestLatest(pid)
           .then((d) => setDigestCards((prev) => ({ ...prev, [pid]: d })))
@@ -413,7 +443,7 @@ export default function App() {
       setDigestInfo(null)
       setDigestErr(err instanceof Error ? err.message : String(err))
     }
-  }, [])
+  }, [digestModalSel])
 
   // 总结开始/完成都会推 digest:changed —— 徽标与卡片跟着刷新
   useEffect(() => {
@@ -462,29 +492,37 @@ export default function App() {
     return api.onUpdateStatus(show)
   }, [])
 
+  /** 会话详情请求序号:慢响应不能覆盖用户后点的会话 */
+  const openSeq = useRef(0)
   const openSession = useCallback(async (id: number) => {
-    setSelected(await api.getSession(id))
+    const seq = ++openSeq.current
+    const detail = await api.getSession(id)
+    if (seq !== openSeq.current) return // 用户已点开别的会话,丢弃过期响应
+    setSelected(detail)
   }, [])
+
+  /** 「加载更早的消息」防重入(过去按钮在请求返回前一直可点,同一页会拼两遍) */
+  const loadingEarlier = useRef(false)
 
   // walk back one page of messages (tail-first paging keeps big sessions out
   // of the renderer until the user asks for them)
   const loadEarlier = useCallback(async () => {
-    setSelected((cur) => {
-      if (!cur || !cur.hasMore || cur.firstSeq == null) return cur
-      const sid = cur.session.id
-      void api
-        .getSession(sid, { beforeSeq: cur.firstSeq })
-        .then((prev) => {
-          setSelected((c) =>
-            c && c.session.id === sid
-              ? { ...prev, messages: [...prev.messages, ...c.messages] }
-              : c
-          )
-        })
-        .catch((err) => setKbMsg(`加载更早消息失败: ${String(err)}`))
-      return cur
-    })
-  }, [])
+    // 请求不能再放进 setSelected 的更新函数里:更新函数必须是纯函数,
+    // StrictMode 会双调用它 → 同一页消息被追加两次(P+P+M)。
+    const cur = selected
+    if (!cur || !cur.hasMore || cur.firstSeq == null || loadingEarlier.current) return
+    loadingEarlier.current = true
+    try {
+      const prev = await api.getSession(cur.session.id, { beforeSeq: cur.firstSeq })
+      setSelected((c) =>
+        c && c.session.id === cur.session.id ? { ...prev, messages: [...prev.messages, ...c.messages] } : c
+      )
+    } catch (err) {
+      setKbMsg(`加载更早消息失败: ${String(err)}`)
+    } finally {
+      loadingEarlier.current = false
+    }
+  }, [selected])
 
   // Ctrl+1..3 switch views (command-driven navigation)
   useEffect(() => {
@@ -971,13 +1009,19 @@ export default function App() {
         </div>
       )}
 
-      {mcpHint && (
+      {mcpBanner && (
         <div className="update-banner mcp-early-banner" role="status">
-          <span className="mcp-early-text">{mcpHint}</span>
+          <span className="mcp-early-text">{mcpBanner}</span>
           <button className="btn btn-small" style={{ marginLeft: 10 }} onClick={() => setView('settings')}>
             查看
           </button>
-          <button className="btn btn-ghost btn-small" onClick={() => setMcpHint(null)}>
+          <button
+            className="btn btn-ghost btn-small"
+            onClick={() => {
+              setMcpHint(null)
+              setMcpPortNote(null)
+            }}
+          >
             知道了
           </button>
         </div>
@@ -1030,7 +1074,11 @@ export default function App() {
                   const n = counts.get(id.replace('capture-', '')) ?? 0
                   return (
                     <div key={id} className={`capture-status ${n === 0 ? 'dim' : ''}`}>
-                      <span className={`dot ${statuses[id]?.startsWith('错误') ? 'err' : 'ok'}`} />
+                      <span
+                        className={`dot ${
+                          statuses[id]?.startsWith('错误') || statuses[id] === '不可用' ? 'err' : 'ok'
+                        }`}
+                      />
                       <div>
                         <div className="capture-name">{label}</div>
                         <div className="capture-detail">{statuses[id] ?? '…'}</div>
@@ -1051,7 +1099,9 @@ export default function App() {
                 onClick={() => {
                   void api.exportArchive().then(
                     (r) => {
-                      setKbMsg(`已导出 ${(r.bytes / 1024 / 1024).toFixed(1)} MB,已打开备份文件夹`)
+                      setKbMsg(
+                        `已导出 ${(r.bytes / 1024 / 1024).toFixed(1)} MB(整库备份含会话/记忆明文,API key 已打码),已打开备份文件夹`
+                      )
                       void api
                         .paths()
                         .then((pp) => api.openPath(pp.backupsDir))
@@ -1420,7 +1470,10 @@ export default function App() {
                   </div>
                 )}
                 {!listLoaded && <div className="empty">正在加载会话…</div>}
-                {listLoaded && sessions.length === 0 && (
+                {listLoaded && listError && (
+                  <div className="empty">会话列表读取失败:{listError}</div>
+                )}
+                {listLoaded && !listError && sessions.length === 0 && (
                   <div className="empty">暂无会话 — 点击右上角「立即扫描」导入 agent 会话</div>
                 )}
               </div>

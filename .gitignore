@@ -5,7 +5,7 @@ dist/
 .vite/
 
 # local knowledge base data — memory.db holds PRIVATE agent sessions and
-# vault/ holds personal notes; this is user data, never publish to GitHub
+# vault/ 是生成文件目录(项目日志/记忆分发/digest);连同 memory.db 属本机数据,不发布
 data/
 
 # editor / agent workspace metadata

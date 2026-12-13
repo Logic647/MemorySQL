@@ -39,8 +39,15 @@ export function mergeSettingsKeepSecrets(
       continue
     }
     const masked = typeof v === 'string' && (v === REDACTED || v.trim() === '')
-    if (masked && typeof mine === 'string' && mine.trim() !== '') {
-      out[k] = mine
+    if (masked) {
+      if (typeof mine === 'string' && mine.trim() !== '') {
+        out[k] = mine
+        continue
+      }
+      // 本机没有这个键(归档迁移到新机器的典型场景):**丢掉**,不要写回
+      // `[REDACTED]` 字面量。写进去会让 isLlmReady 只看「非空字符串」的判定
+      // 认为 LLM 已配置,之后每次调用都拿字面量当 Bearer token → 401,
+      // 整个 AI 层静默失效(界面不报错,直到用户手动重填 key)。
       continue
     }
     out[k] = v
@@ -85,7 +92,20 @@ export function applyPendingImport(opts: {
     const { stagingDir } = JSON.parse(fs.readFileSync(markerPath, 'utf-8')) as { stagingDir: string }
     const stagedDb = path.join(stagingDir, 'memory.db')
     const result: PendingImportResult = { applied: false }
-    if (fs.existsSync(stagedDb)) {
+    if (!fs.existsSync(stagedDb)) {
+      // 暂存库不在 = 这次导入什么都不能换(库/vault/settings 一起不导入)。
+      // 过去直接删标记、只返回 applied:false 且无 error —— 调用方不打日志,
+      // 用户看不到任何提示、也没有下次重试的机会,而旧数据仍原样留着。
+      const retryable = fs.existsSync(stagingDir)
+      if (!retryable) fs.rmSync(markerPath, { force: true })
+      return {
+        applied: false,
+        error: retryable
+          ? `归档导入未完成:暂存库缺失(${stagedDb}),已保留标记,下次启动重试`
+          : `归档导入未完成:暂存目录已不存在(${stagingDir}),本次导入已放弃`
+      }
+    }
+    {
       // WAL/SHM 必须跟着旧库一起走,否则新库会读到旧库的尾部日志
       for (const suffix of ['-wal', '-shm']) {
         if (fs.existsSync(dbPath + suffix)) fs.rmSync(dbPath + suffix)

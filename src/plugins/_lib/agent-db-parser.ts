@@ -1,5 +1,5 @@
 import type { RawMessage, RawSession } from '../../shared/types'
-import { openForeignDb } from '../../main/core/sqlite-ro.ts'
+import { openForeignDb, ForeignDbOpenError } from '../../main/core/sqlite-ro.ts'
 
 /**
  * opencode-lineage agents (opencode itself and its forks — ZCode CLI among
@@ -238,8 +238,12 @@ export function parseAgentSqliteSessions(
   let cleanup: () => void
   try {
     ;({ db, cleanup } = openForeignDb(dbPath))
-  } catch {
-    return [] // missing/unopenable store — nothing to import
+  } catch (err) {
+    // 文件不存在 = 该 agent 没装/没数据,返回空数组是正确答案;
+    // 文件在但打不开(被锁/写坏/快照撕裂)必须抛出去 —— 过去两者一起吞成
+    // 「没有会话」,捕获静默失效而健康度还是绿的。
+    if (err instanceof ForeignDbOpenError && err.reason === 'missing') return []
+    throw err
   }
   try {
     const layouts = detectLayouts(db)
@@ -250,8 +254,20 @@ export function parseAgentSqliteSessions(
     const add = (list: RawSession[]): void => {
       for (const s of list) {
         const prev = byId.get(s.externalId)
-        // 同一 id 两张表都有(历史被复制进新表):留消息多的那份,别让空壳盖掉有内容的
-        if (!prev || s.messages.length > prev.messages.length) byId.set(s.externalId, s)
+        if (!prev) {
+          byId.set(s.externalId, s)
+          continue
+        }
+        // 同一 id 两张表都有(opencode ≤1.x 升级到 ≥2.x 时旧三表原地保留)。
+        // 不能按「消息多」选:旧表在升级那一刻冻结,而 v2 侧 compaction 行被
+        // 跳过 → 旧表条数反而更多,按条数去重会永久选中旧表,升级后写进
+        // session_message 的新消息在「升版回填」全量重扫里全部丢失。
+        // 判定活表的依据是 time_updated(→ endedAt):v2 继续增长,legacy 不动。
+        const sTs = s.endedAt ?? 0
+        const pTs = prev.endedAt ?? 0
+        if (sTs > pTs || (sTs === pTs && s.messages.length > prev.messages.length)) {
+          byId.set(s.externalId, s)
+        }
       }
     }
 

@@ -1,15 +1,15 @@
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
-import { redactWithCount } from '../../main/core/redact'
 import {
   applyCuration,
   buildGlobalCurationPrompt,
   buildProjectCurationPrompt,
   globalSystemPrompt,
-  parseGlobalOps,
-  parseProjectOps,
+  parseGlobalOpsDetailed,
+  parseProjectOpsDetailed,
   projectSystemPrompt,
   type CuratorMemoryRow,
   type CuratorOp,
+  type ParsedOps,
   type ProjectInput
 } from './curate'
 import { CURATOR_MIGRATIONS } from './migrations'
@@ -57,6 +57,15 @@ const plugin: MemorySQLPlugin = {
   init(ctx) {
     ctx.db.migrate(CURATOR_MIGRATIONS)
     const sqlite = ctx.db.sqlite
+    // 自动整理产出的记忆也要带真实设备 id(同步时区分来源)。宿主的服务可能
+    // 不存在(单测/精简宿主)—— 退回 'local' 保持旧语义,不因取 id 失败而禁用插件。
+    const deviceId = (() => {
+      try {
+        return ctx.services.use<{ get(): string }>('device-id').get()
+      } catch {
+        return 'local'
+      }
+    })()
     // 上次进程被杀时可能留下 running 状态;状态表只是展示用,启动时归位
     sqlite.prepare("UPDATE memory_curation_state SET status = 'idle' WHERE status = 'running'").run()
 
@@ -100,11 +109,13 @@ const plugin: MemorySQLPlugin = {
       system: string,
       maxTokens: number,
       key: 'project' | 'global',
-      parse: (text: string) => CuratorOp[]
+      parse: (text: string) => ParsedOps
     ): Promise<CuratorOp[]> => {
       const call = async (sys: string): Promise<string> => {
         const run = (): Promise<string> =>
-          refine.refine(redactWithCount(prompt).text, {
+          // 提示词里的用户文本已在 curate.ts 里**逐字段**脱敏;不再对整段
+          // JSON 做 redact —— 那会把 `token: \"…\"` 连同 JSON 结构一起吃掉
+          refine.refine(prompt, {
             system: sys,
             maxTokens,
             timeoutMs: CURATOR_TIMEOUT_MS
@@ -122,20 +133,33 @@ const plugin: MemorySQLPlugin = {
       const strict =
         system +
         '\n\n上一次输出无法解析。请只输出一个 JSON 对象,第一个字符必须是 {,最后一个必须是 },不要任何解释或代码块。'
+      /**
+       * 三种「ops 为空」必须区分:
+       *  - `{"project":[]}`            → 真的没有需要变更的记忆 ✔
+       *  - 数组非空但条目全被校验丢弃(kind 写成 profile/note、id 不在允许集)
+       *    → 解析失败,要重问;过去当成「无变更」还记成成功,顺手 retire 掉旧候选,
+       *    项目记忆净减少
+       *  - 不是 JSON / 是「没有需要变更」话术 → 后者按成功
+       */
+      const evaluate = (t: string): { ok: boolean; ops: CuratorOp[] } => {
+        const r = parse(t)
+        if (r.ops.length > 0) return { ok: true, ops: r.ops }
+        if (r.rawCount > 0) return { ok: false, ops: [] }
+        if (hasKey(t) || looksLikeNoChange(t)) return { ok: true, ops: [] }
+        return { ok: false, ops: [] }
+      }
       let text = await call(system)
-      let ops = parse(text)
-      if (ops.length === 0 && !hasKey(text)) {
-        if (looksLikeNoChange(text)) return []
+      let res = evaluate(text)
+      if (!res.ok) {
         text = await call(strict)
-        ops = parse(text)
-        if (ops.length === 0 && !hasKey(text)) {
-          if (looksLikeNoChange(text)) return []
+        res = evaluate(text)
+        if (!res.ok) {
           throw new Error(
             `LLM 输出无法解析为${key === 'project' ? '项目' : '全局'}记忆 JSON(${text.replace(/\s+/g, ' ').slice(0, 80) || '空输出'})`
           )
         }
       }
-      return ops
+      return res.ops
     }
 
     const stmtProject = sqlite.prepare(
@@ -326,7 +350,7 @@ const plugin: MemorySQLPlugin = {
         })
         const allowed = new Set(projectMemories.map((r) => r.id))
         const ops = await requestOps(refine, prompt, projectSystemPrompt(), 5000, 'project', (t) =>
-          parseProjectOps(t, allowed)
+          parseProjectOpsDetailed(t, allowed)
         )
         if (ops.length === 0) {
           setState(projectId, {
@@ -340,6 +364,7 @@ const plugin: MemorySQLPlugin = {
           return { ok: true, message: '没有需要变更的记忆' }
         }
         const res = applyCuration(sqlite, {
+          deviceId,
           scope: 'project',
           projectId,
           ops,
@@ -394,7 +419,7 @@ const plugin: MemorySQLPlugin = {
         const prompt = buildGlobalCurationPrompt({ projectMemories, globalMemories })
         const allowed = new Set(globalMemories.map((r) => r.id))
         const ops = await requestOps(refine, prompt, globalSystemPrompt(), 3500, 'global', (t) =>
-          parseGlobalOps(t, allowed)
+          parseGlobalOpsDetailed(t, allowed)
         )
         if (ops.length === 0) {
           setState(GLOBAL_STATE_ID, { status: 'idle', last_run_at: Date.now(), last_error: null })
@@ -402,6 +427,7 @@ const plugin: MemorySQLPlugin = {
           return { ok: true, message: '没有需要变更的全局记忆' }
         }
         const res = applyCuration(sqlite, {
+          deviceId,
           scope: 'global',
           projectId: null,
           ops,

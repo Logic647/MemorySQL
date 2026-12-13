@@ -8,9 +8,11 @@
 #  error anywhere). It also had no GITHUB_TOKEN, so GitHub's anonymous 60/hour
 #  limit silently degraded 11 of 12 agents to "unknown".
 #
-#  Usage:
-#    ./setup-watch.sh <github_token>          apply
-#    ./setup-watch.sh <github_token> --refresh   apply, then trigger a fetch
+#  Usage (token 不走命令行参数 —— 会留在 shell 历史与 ps aux):
+#    GITHUB_TOKEN=... ./setup-watch.sh          apply
+#    ./setup-watch.sh                           apply,读 $TOKENFILE(~/.msql-watch-token)
+#    printf '%s' "$TOKEN" | ./setup-watch.sh    apply,从 stdin 读
+#    ./setup-watch.sh --refresh                 apply,然后触发一轮抓取
 #    ./setup-watch.sh --verify               re-verify only, change nothing
 #    ./setup-watch.sh --show                 print current config (masked)
 #    ./setup-watch.sh --reset                remove GITHUB_TOKEN, keep the rest
@@ -150,13 +152,27 @@ case "${1:-}" in
     green "Done. GITHUB_TOKEN removed; expect 60/hour limit again."
     exit 0 ;;
   "")
-    die "no arguments. Try:  ./setup-watch.sh <github_token>" ;;
+    : ;; # 无参数也合法:token 从环境变量 / $TOKENFILE / stdin 取
 esac
 
 # ---------------------------------------------------------------- apply mode
-GITHUB_TOKEN_NEW="$1"; shift || true
 DO_REFRESH=0
-for a in "$@"; do [ "$a" = "--refresh" ] && DO_REFRESH=1; done
+for a in "$@"; do
+  case "$a" in
+    --refresh) DO_REFRESH=1 ;;
+    --*) die "unknown option: $a" ;;
+    *) die "不要把 token 放在命令行参数里(会留在 shell 历史与 ps aux)。改用: GITHUB_TOKEN=… ./setup-watch.sh,或写进 $TOKENFILE 后直接运行,或从 stdin 传入" ;;
+  esac
+done
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  GITHUB_TOKEN_NEW="$GITHUB_TOKEN"
+elif [ -r "$TOKENFILE" ]; then
+  GITHUB_TOKEN_NEW="$(tr -d '\r\n' < "$TOKENFILE")"
+elif [ ! -t 0 ]; then
+  GITHUB_TOKEN_NEW="$(tr -d '\r\n')"
+else
+  die "没有 token:设置 GITHUB_TOKEN、把 token 写入 $TOKENFILE,或从 stdin 传入"
+fi
 
 bold "=== preflight ==="
 [ "$(id -u)" = "0" ] || die "must run as root (pm2 is a root process here)"

@@ -424,6 +424,16 @@ export const api = {
       note?: string
       error?: string
     }>,
+  rulesRemove: (
+    agent: string,
+    projectDir?: string
+  ): Promise<{ ok: boolean; removed: string[]; skipped: string[]; error?: string }> =>
+    window.memorysql.invoke('memorysql:host:rulesRemove', { agent, projectDir }) as Promise<{
+      ok: boolean
+      removed: string[]
+      skipped: string[]
+      error?: string
+    }>,
   rulesWrite: (
     agent: string,
     projectDir?: string

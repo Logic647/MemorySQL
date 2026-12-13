@@ -104,6 +104,8 @@ export default function SettingsView() {
   const [mcpOn, setMcpOn] = useState(true)
   /** 有 agent 比 MemorySQL 先启动 → 那之前打开的会话里没有 memorysql 工具(见 shared/agent-processes.ts) */
   const [mcpHint, setMcpHint] = useState<string | null>(null)
+  /** 端口被占用自动顺延的说明(agent 配置里的旧端口会连不上) */
+  const [mcpPortNote, setMcpPortNote] = useState<string | null>(null)
   /** sync-folder:status 读取失败(通道不可用)时,别把「按钮灰」误报成「没确认明文」 */
   const [syncError, setSyncError] = useState<string | null>(null)
   const [dataDir, setDataDir] = useState('')
@@ -125,7 +127,16 @@ export default function SettingsView() {
   const [llmTest, setLlmTest] = useState<{ ok: boolean; message: string } | null>(null)
 
   const load = useCallback(async () => {
-    setCfg(await api.llmGetConfig())
+    // 这一句过去没有 try/catch:summarizer-llm 被停用或 init 抛错时
+    // `summarizer-llm:getConfig` 通道不存在,异常发生在第一个 await,
+    // cfg 永远是 null → 整页永久停在「加载中…」,连「插件」分类(唯一能
+    // 重新打开摘要引擎的地方)都进不去。降级成 provider:'none' 的可用状态。
+    try {
+      setCfg(await api.llmGetConfig())
+    } catch (e) {
+      setCfg({ provider: 'none' })
+      push('llm', `读取 LLM 引擎配置失败(摘要引擎插件可能被停用):${String(e)}`)
+    }
     try {
       const s = await api.syncStatus()
       setFolder(s.folder)
@@ -150,6 +161,7 @@ export default function SettingsView() {
       setMcpOn(m.enabled !== false)
       setMcpToolCount(typeof m.toolCount === 'number' ? m.toolCount : null)
       setMcpHint(describeEarlyAgents(m))
+      setMcpPortNote(m.portNote ?? null)
     } catch {
       // 注意:这里捕的是 **host 通道不可用**(如开发环境下部分通道未注册),
       // 不是"MCP 被禁用"。旧注释写成后者会误导排查方向。
@@ -194,10 +206,28 @@ export default function SettingsView() {
 
   const saveLlm = useCallback(async () => {
     if (!cfg) return
-    await api.llmSetConfig(cfg)
-    setCfg(await api.llmGetConfig())
-    push('llm', `LLM 引擎已保存(${String(cfg.provider)})`)
+    try {
+      await api.llmSetConfig(cfg)
+      setCfg(await api.llmGetConfig())
+      push('llm', `LLM 引擎已保存(${String(cfg.provider)})`)
+    } catch (err) {
+      // 失败时保留用户草稿,不要回读覆盖;以前这里没有任何提示(「点了保存没反应」)
+      push('llm', `保存失败: ${String(err)}`)
+    }
   }, [cfg, push])
+
+  /** 获取模型列表:三处 ModelField 共用,失败必须给提示(区分「没配好」与「网络失败」) */
+  const fetchModels = useCallback((): void => {
+    api
+      .llmListModels()
+      .then((r) => {
+        if (r.ok && r.models) {
+          setCfg((c) => (c ? { ...c, _models: r.models } : c))
+          push('llm', `已获取 ${r.models.length} 个模型`)
+        } else push('llm', r.message ?? '获取失败')
+      })
+      .catch((err) => push('llm', `获取模型列表失败: ${String(err)}`))
+  }, [push])
 
   const testConn = useCallback(async () => {
     if (!cfg) return
@@ -353,6 +383,7 @@ export default function SettingsView() {
                 <span className="mono-tag">{mcpOn ? '已开启 · agent 可连' : '已关闭 · 本机进程也读不到'}</span>
               </div>
               <NoticeLine slot="mcp" />
+              {mcpPortNote && <div className="mcp-early-hint">{mcpPortNote}</div>}
               {mcpHint && <div className="mcp-early-hint">{mcpHint}</div>}
               <p className="hint">
                 <strong>对外提供 MCP 端点</strong>
@@ -525,14 +556,7 @@ export default function SettingsView() {
                   <ModelField
                     value={String(cfg.openaiModel ?? '')}
                     onChange={(v) => set('openaiModel', v)}
-                    onFetch={() =>
-                      api.llmListModels().then((r) => {
-                        if (r.ok && r.models) {
-                          setCfg((c) => (c ? { ...c, _models: r.models } : c))
-                          push('llm', `已获取 ${r.models.length} 个模型`)
-                        } else push('llm', r.message ?? '获取失败')
-                      })
-                    }
+                    onFetch={fetchModels}
                     models={(cfg._models as string[] | undefined) ?? []}
                   />
                 </>
@@ -555,14 +579,7 @@ export default function SettingsView() {
                   <ModelField
                     value={String(cfg.anthropicModel ?? '')}
                     onChange={(v) => set('anthropicModel', v)}
-                    onFetch={() =>
-                      api.llmListModels().then((r) => {
-                        if (r.ok && r.models) {
-                          setCfg((c) => (c ? { ...c, _models: r.models } : c))
-                          push('llm', `已获取 ${r.models.length} 个模型`)
-                        } else push('llm', r.message ?? '获取失败')
-                      })
-                    }
+                    onFetch={fetchModels}
                     models={(cfg._models as string[] | undefined) ?? []}
                   />
                 </>
@@ -577,14 +594,7 @@ export default function SettingsView() {
                   <ModelField
                     value={String(cfg.ollamaModel ?? '')}
                     onChange={(v) => set('ollamaModel', v)}
-                    onFetch={() =>
-                      api.llmListModels().then((r) => {
-                        if (r.ok && r.models) {
-                          setCfg((c) => (c ? { ...c, _models: r.models } : c))
-                          push('llm', `已获取 ${r.models.length} 个模型`)
-                        } else push('llm', r.message ?? '获取失败')
-                      })
-                    }
+                    onFetch={fetchModels}
                     models={(cfg._models as string[] | undefined) ?? []}
                   />
                 </>
@@ -1958,6 +1968,27 @@ function AgentConnectSection() {
       .finally(() => setRulesBusy(null))
   }
 
+  const removeRulesFor = (id: string, label: string): void => {
+    setRulesBusy(id)
+    void api
+      .rulesRemove(id, rulesDir.trim() || undefined)
+      .then((r) => {
+        if (!r.ok) {
+          push(`connect:${id}`, `${label} 规则移除失败 → ${r.error ?? '未知原因'}`)
+          return
+        }
+        const where = [...r.removed, ...r.skipped].join('、')
+        push(
+          `connect:${id}`,
+          r.removed.length
+            ? `${label} 使用规则已移除 → ${where}`
+            : `${label} 规则文件里没有 MemorySQL 标记块,未改动 → ${where}`
+        )
+      })
+      .catch((e) => push(`connect:${id}`, `规则移除失败: ${String(e)}`))
+      .finally(() => setRulesBusy(null))
+  }
+
   return (
     <div className="agent-capture">
       <label className="field">
@@ -1994,7 +2025,15 @@ function AgentConnectSection() {
                 title="往该 agent 认的规则文件里追加一段带标记的工作协议(开工查上下文/答历史先搜索/决策即记录/收工汇报)。幂等、可逆。"
                 onClick={() => writeRulesFor(id, label)}
               >
-                {rulesBusy === id ? '写入中…' : '写入规则'}
+                {rulesBusy === id ? '处理中…' : '写入规则'}
+              </button>
+              <button
+                className="btn btn-small"
+                disabled={rulesBusy === id}
+                title="从规则文件里整块删除 MemorySQL 写入的那一段(只删带标记的块,你自己写的规则不受影响)。"
+                onClick={() => removeRulesFor(id, label)}
+              >
+                移除规则
               </button>
               <button
                 className="btn btn-small"

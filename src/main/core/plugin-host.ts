@@ -92,6 +92,8 @@ export interface PluginContext {
     registerProvider(provider: SummarizerProvider): void
     /** currently active provider (first registered & available) */
     pickActive(): SummarizerProvider | null
+    /** 全部当前可用的 provider(注册顺序);供调用方在首选失败时逐个降级 */
+    activeProviders?(): SummarizerProvider[]
   }
   /** plugin-to-plugin service locator */
   readonly services: {
@@ -203,12 +205,28 @@ export class PluginHost {
   }
 
   async stopAll(): Promise<void> {
-    const order = this.topoSort().reverse()
-    for (const plugin of order) {
-      await plugin.stop?.()
+    // 与 initAll/startAll 同一份隔离:一个插件 stop 抛错不能把其余插件
+    // (和 watcher 清理)一起带走 —— 无头路径 stopAll 一抛,app.exit(0) 永远
+    // 执行不到,进程就挂在没有窗口的 import:scan 里。
+    try {
+      for (const plugin of this.topoSort().reverse()) {
+        try {
+          await plugin.stop?.()
+        } catch (err) {
+          this.loadErrorLog.push(`${plugin.manifest.id}: stop 失败 — ${String(err)}`)
+          console.error(`[plugin-host] stop failed for ${plugin.manifest.id}:`, err)
+        }
+      }
+    } finally {
+      for (const un of this.unwatchers.splice(0)) {
+        try {
+          un()
+        } catch (err) {
+          console.error('[plugin-host] unwatch failed:', err)
+        }
+      }
+      this.started = false
     }
-    for (const un of this.unwatchers.splice(0)) un()
-    this.started = false
   }
 
   /** Entry point for renderer invokes. Channels are `<pluginId>:<name>`. */
@@ -252,7 +270,11 @@ export class PluginHost {
 
   /** Topologically sort by manifest.requires, skipping disabled plugins
    * (settings key `plugin.<id>.enabled`). Dependents of a disabled plugin
-   * are disabled too (cascading). */
+   * are disabled too (cascading).
+   *
+   * 环不能抛错:一个外部插件写错 `requires` 就 app.exit(1) 等于「一个坏清单
+   * 打不开应用」。与 init/start 的逐插件隔离保持一致 —— 环上的插件记一条
+   * load error 后跳过,其余插件照常启动。 */
   private topoSort(): MemorySQLPlugin[] {
     this.skipped = []
     const byId = new Map(this.plugins.map((p) => [p.manifest.id, p]))
@@ -265,10 +287,20 @@ export class PluginHost {
     const visited = new Set<string>()
     const skippedIds = new Set<string>()
     const visiting = new Set<string>()
+    const cycleIds = new Set<string>()
     const order: MemorySQLPlugin[] = []
 
     const visit = (id: string): void => {
-      if (visiting.has(id)) throw new Error(`Circular plugin dependency at: ${id}`)
+      if (cycleIds.has(id)) return
+      if (visiting.has(id)) {
+        cycleIds.add(id)
+        const msg = `${id}: 依赖成环,已跳过该插件(检查 manifest.requires)`
+        if (!this.loadErrorLog.includes(msg)) {
+          this.loadErrorLog.push(msg)
+          console.error(`[plugin-host] ${msg}`)
+        }
+        return
+      }
       if (visited.has(id)) return
       visiting.add(id)
       const plugin = byId.get(id)
@@ -282,7 +314,7 @@ export class PluginHost {
       }
       for (const dep of plugin.manifest.requires ?? []) visit(dep)
       const unmet = (plugin.manifest.requires ?? []).filter(
-        (dep) => skippedIds.has(dep)
+        (dep) => skippedIds.has(dep) || cycleIds.has(dep)
       )
       visiting.delete(id)
       visited.add(id)
@@ -388,7 +420,8 @@ export class PluginHost {
         registerProvider: (provider) => {
           this.summarizers.push(provider)
         },
-        pickActive: () => this.summarizers.find((p) => p.available()) ?? null
+        pickActive: () => this.summarizers.find((p) => p.available()) ?? null,
+        activeProviders: () => this.summarizers.filter((p) => p.available())
       },
       services: {
         provide: <T,>(name: string, service: T) => {

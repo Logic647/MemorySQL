@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { RawMessage, RawSession } from '../../shared/types'
+import { isWithin } from '../../main/core/safe-path'
 
 /**
  * Pi 系(pi coding agent 与其 fork:omp / OmO)会话转录。格式按 magpie
@@ -196,7 +197,17 @@ export function listPiSessionFiles(roots: string[]): string[] {
       } catch {
         continue
       }
-      out.push(...matches)
+      for (const m of matches) {
+        // globSync 会跟随符号链接:根内一个指向根外的 .jsonl 会被命中并读取。
+        // 只接受仍然位于 roots 内、且自身不是符号链接的普通文件。
+        if (!isWithin(root, m)) continue
+        try {
+          if (fs.lstatSync(m).isSymbolicLink()) continue
+        } catch {
+          continue
+        }
+        out.push(m)
+      }
     }
   }
   return [...new Set(out)]

@@ -41,7 +41,7 @@ const plugin: MemorySQLPlugin = {
         .prepare(
           `SELECT id, agent_type, title, summary, started_at, message_count FROM sessions
            WHERE deleted = 0 AND project_id = ?
-           ORDER BY COALESCE(started_at, updated_at) DESC`
+           ORDER BY COALESCE(started_at, updated_at / 1000) DESC`
         )
         .all(projectId) as DevlogSession[]
       const activeMemories = sqlite

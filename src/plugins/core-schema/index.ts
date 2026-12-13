@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
 import type { SessionSummaryRow, MessageRow, SearchHit } from '../../shared/types'
 import { isHarnessNoiseUserMessage } from '../../shared/harness-noise'
@@ -51,9 +52,29 @@ const plugin: MemorySQLPlugin = {
     }
     ctx.log.info('schema migrated')
 
+    // 设备身份。业务表的 device_id 过去恒为 'local',多机同步时无法区分来源
+    // (devices 表只写不读,device_id 字段形同注释)。现在由 core-schema 统一
+    // 拥有并在插件间共享:优先沿用库里已有的 devices 行(sync-folder 老版本
+    // 写入的),其次设置,最后新生成 —— 升级不会改变已有同步目录的身份。
+    let deviceId = ctx.settings.get<string>('deviceId', '')
+    if (!deviceId) {
+      const existing = ctx.db.sqlite
+        .prepare('SELECT id FROM devices ORDER BY created_at LIMIT 1')
+        .get() as { id: string } | undefined
+      deviceId = existing?.id || `dev-${crypto.randomBytes(4).toString('hex')}`
+      ctx.settings.set('deviceId', deviceId)
+    }
+    ctx.db.sqlite
+      .prepare('INSERT OR IGNORE INTO devices (id, name, created_at) VALUES (?, ?, ?)')
+      .run(deviceId, process.env.COMPUTERNAME ?? 'unknown', Date.now())
+    ctx.services.provide('device-id', { get: () => deviceId })
+
     const ingest = createIngestService({
       sqlite: ctx.db.sqlite,
+      getDeviceId: () => deviceId,
       getSummarizer: () => ctx.summarizer.pickActive(),
+      // LLM 已配置但调用失败时继续用规则摘要器(铁律 3 的完整含义)
+      getFallbackSummarizers: () => ctx.summarizer.activeProviders?.() ?? [],
       onIngest: (sessionIds) => {
         if (sessionIds.length > 0) ctx.events.emit('ingest:result', sessionIds)
         ctx.events.emit('sessions:changed')
@@ -106,7 +127,7 @@ const plugin: MemorySQLPlugin = {
                     WHERE c.parent_session_id = s.id AND c.deleted = 0) AS subagentCount
            FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
            WHERE s.deleted = 0 ${archivedWhere} ${subWhere} ${where}
-           ORDER BY COALESCE(s.last_message_at, s.started_at, s.updated_at) DESC
+           ORDER BY COALESCE(s.last_message_at, s.started_at, s.updated_at / 1000) DESC, s.id DESC
            LIMIT ? OFFSET ?`
         )
         .all(...params, limit, offset)
@@ -130,7 +151,8 @@ const plugin: MemorySQLPlugin = {
                   0 AS subagentCount
            FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
            WHERE s.deleted = 0 AND s.parent_session_id = ?
-           ORDER BY COALESCE(s.started_at, s.updated_at) ASC`
+           -- 与 sessions:list 同口径:按最后消息时间、新的在前
+           ORDER BY COALESCE(s.last_message_at, s.started_at, s.updated_at / 1000) DESC, s.id DESC`
         )
         .all(parentId) as SessionSummaryRow[]
     })
@@ -154,7 +176,7 @@ const plugin: MemorySQLPlugin = {
       // beforeSeq walks earlier pages. `all` lifts the cap (privacy export).
       const cap = all ? -1 : Math.min(Math.max(limit ?? 200, 1), 1000)
       const select = `SELECT id, seq, role, content, ts, tool_name AS "toolName"
-           FROM session_messages WHERE session_id = ?`
+           FROM session_messages WHERE session_id = ? AND deleted = 0`
       const rows =
         beforeSeq != null
           ? (ctx.db.sqlite
@@ -169,7 +191,7 @@ const plugin: MemorySQLPlugin = {
       const firstSeq = messages.length > 0 ? Number(messages[0].seq) : null
       const total = (
         ctx.db.sqlite
-          .prepare(`SELECT COUNT(*) AS n FROM session_messages WHERE session_id = ?`)
+          .prepare(`SELECT COUNT(*) AS n FROM session_messages WHERE session_id = ? AND deleted = 0`)
           .get(id) as { n: number }
       ).n
       // `all` fetched everything — there can be nothing earlier to page in
@@ -177,7 +199,7 @@ const plugin: MemorySQLPlugin = {
         !all &&
         firstSeq != null &&
         !!ctx.db.sqlite
-          .prepare(`SELECT 1 FROM session_messages WHERE session_id = ? AND seq < ? LIMIT 1`)
+          .prepare(`SELECT 1 FROM session_messages WHERE session_id = ? AND seq < ? AND deleted = 0 LIMIT 1`)
           .get(id, firstSeq)
       return { session, messages, total, hasMore, firstSeq }
     })
@@ -266,17 +288,19 @@ const plugin: MemorySQLPlugin = {
         .get(name) as { id: number } | undefined
       if (!project) {
         const ins = ctx.db.sqlite
-          .prepare(`INSERT INTO projects (name, updated_at, device_id) VALUES (?, ?, 'local')`)
-          .run(name, Date.now()) as { lastInsertRowid: number | bigint }
+          .prepare(`INSERT INTO projects (name, updated_at, device_id) VALUES (?, ?, ?)`)
+          .run(name, Date.now(), deviceId) as { lastInsertRowid: number | bigint }
         project = { id: Number(ins.lastInsertRowid) }
       }
       // moving a session carries its whole relay subtree (folded continuations
-      // must follow their origin, or the chain splits across projects)
+      // must follow their origin, or the chain splits across projects).
+      // UNION(不是 UNION ALL):similar_to 万一成环,UNION ALL 永不收敛 ——
+      // 主进程的同步 SQLite 调用会卡死界面并长期占住写锁。
       ctx.db.sqlite
         .prepare(
           `WITH RECURSIVE tree(id) AS (
              SELECT ?
-             UNION ALL
+             UNION
              SELECT s.id FROM sessions s JOIN tree t ON s.similar_to = t.id
              WHERE s.deleted = 0
            )
@@ -299,6 +323,20 @@ const plugin: MemorySQLPlugin = {
           .prepare(`SELECT project_id, started_at FROM sessions WHERE id = ? AND deleted = 0`)
           .get(targetId) as { project_id: number | null; started_at: number | null } | undefined
         if (!target) throw new Error(`目标会话不存在: #${targetId}`)
+        // 目标已经在自己的续接链上 → 写入会形成环。setRelay 过去只挡自环,
+        // A→B、B→A 能正常写入,然后 assignProject / 项目总结遍历时死循环。
+        const onChain = ctx.db.sqlite
+          .prepare(
+            `WITH RECURSIVE chain(id) AS (
+               SELECT similar_to FROM sessions WHERE id = ? AND similar_to IS NOT NULL
+               UNION
+               SELECT s.similar_to FROM sessions s JOIN chain c ON s.id = c.id
+               WHERE s.similar_to IS NOT NULL
+             )
+             SELECT 1 AS hit FROM chain WHERE id = ? LIMIT 1`
+          )
+          .get(targetId, id)
+        if (onChain) throw new Error(`#${targetId} 已在 #${id} 的续接链上,再设会成环`)
         ctx.db.sqlite
           .prepare(`UPDATE sessions SET similar_to = ?, updated_at = ? WHERE id = ? AND deleted = 0`)
           .run(targetId, Date.now(), id)
@@ -358,7 +396,7 @@ const plugin: MemorySQLPlugin = {
              FROM memories m
              LEFT JOIN projects p ON p.id = m.project_id
             WHERE ${where.join(' AND ')}
-            ORDER BY m.kind, m.updated_at DESC
+            ORDER BY m.kind, m.updated_at DESC, m.id DESC
             LIMIT ? OFFSET ?`
         )
         .all(...params, cap, Math.max(offset ?? 0, 0))
@@ -380,12 +418,12 @@ const plugin: MemorySQLPlugin = {
     })
 
     ctx.ipc.handle('stats:overview', () => {
-      // 计数口径必须和列表一致:子代理会话不在列表里占位,这里也不计入,
-      // 否则侧栏显示 100 而列表只有 63 条,用户只会觉得丢数据了
+      // 计数口径必须和列表一致:子代理会话不在列表里占位、归档会话默认也不列,
+      // 这里都不能计入(否则侧栏显示 100 而列表只有 63 条,用户只会以为丢数据)
       const byAgent = ctx.db.sqlite
         .prepare(
           `SELECT agent_type, COUNT(*) AS sessions, SUM(message_count) AS messages
-           FROM sessions WHERE deleted = 0 AND is_subagent = 0 GROUP BY agent_type`
+           FROM sessions WHERE deleted = 0 AND is_subagent = 0 AND archived = 0 GROUP BY agent_type`
         )
         .all()
       const memories = (

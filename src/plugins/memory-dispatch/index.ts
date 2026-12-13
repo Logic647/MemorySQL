@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
+import { redact } from '../../main/core/redact'
 
 /**
  * 记忆分发:把知识库里的活跃记忆反向生成为各 agent 可消费的文件,
@@ -29,12 +30,17 @@ const plugin: MemorySQLPlugin = {
 
       const tag = (r: { kind: string; scope: string; projectName: string | null }): string =>
         `${r.kind}·${r.scope === 'project' ? (r.projectName ?? '项目') : '全局'}`
-      const persona = rows.filter((r) => r.kind === 'persona').map((r) => r.content)
-      const facts = rows.filter((r) => r.kind !== 'persona')
+      // 分发文件是「对外分享」路径(AGENTS-snippet 的用途就是被粘贴进项目规则
+      // 文件,可能进版本库/公开):按铁律 2 与 PRIVACY.md 第 6 节过出口脱敏。
+      const persona = rows.filter((r) => r.kind === 'persona').map((r) => redact(r.content))
+      const facts = rows
+        .filter((r) => r.kind !== 'persona')
+        .map((r) => ({ ...r, content: redact(r.content) }))
 
       const memoryMd = [
         '# MemorySQL 记忆分发',
         `> 生成于 ${new Date().toLocaleString('zh-CN')} · 由知识库活跃记忆自动汇编,可被任意 agent 作为长期记忆加载`,
+        '> 已做出口脱敏(密钥/令牌/邮箱等已遮蔽)。',
         '',
         '## 开发者画像',
         ...(persona.length > 0 ? persona.map((p) => p.split('\n').map((l) => `- ${l}`).join('\n')) : ['- (暂无)']),
@@ -45,7 +51,7 @@ const plugin: MemorySQLPlugin = {
       ].join('\n')
 
       const agentsSnippet = [
-        '<!-- MemorySQL 生成的开发者记忆片段,可整段粘贴进项目 AGENTS.md / CLAUDE.md -->',
+        '<!-- MemorySQL 生成的开发者记忆片段,可整段粘贴进项目 AGENTS.md / CLAUDE.md(已做出口脱敏) -->',
         '<memorysql_context>',
         '## 开发者画像',
         ...(persona.length > 0 ? persona.flatMap((p) => p.split('\n')) : ['(见 vault/dispatch/MEMORY.md)']),

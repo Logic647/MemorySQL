@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3'
+import { redact } from '../../main/core/redact'
 
 export type CuratorKind = 'persona' | 'preference' | 'fact' | 'decision'
 
@@ -90,7 +91,9 @@ function renderMemories(rows: CuratorMemoryRow[]): string {
     rows.slice(0, 120).map((r) => ({
       id: r.id,
       kind: r.kind,
-      content: clip(r.content, 300),
+      // 逐字段脱敏后再 JSON.stringify:对拼好的整段 JSON 做 redact 会把
+      // 引号里的 `token: "…"` 连同 JSON 结构一起吃掉(模型读到的不是合法 JSON)
+      content: redact(clip(r.content, 300)),
       locked: r.locked === 1
     }))
   )
@@ -100,16 +103,16 @@ function renderDigest(d: DigestInput): string {
   const todos = d.todos
     .filter((t) => t && t.status !== 'done')
     .slice(0, 20)
-    .map((t) => `- ${clip(t.content, 200)}`)
+    .map((t) => `- ${redact(clip(t.content, 200))}`)
   return [
     `# 最新总结 #${d.id}`,
     '## 项目总览',
-    clip(d.summary, 3000) || '(空)',
+    redact(clip(d.summary, 3000)) || '(空)',
     '## 最近进展',
-    clip(d.recent, 4000) || '(空)',
+    redact(clip(d.recent, 4000)) || '(空)',
     ...(todos.length > 0 ? ['## 未完成待办', ...todos] : []),
     ...(d.decisions.length > 0
-      ? ['## 本窗口决策', ...d.decisions.slice(0, 20).map((x) => `- ${clip(x, 200)}`)]
+      ? ['## 本窗口决策', ...d.decisions.slice(0, 20).map((x) => `- ${redact(clip(x, 200))}`)]
       : [])
   ].join('\n')
 }
@@ -121,9 +124,9 @@ export function buildProjectCurationPrompt(input: {
   globalMemories: CuratorMemoryRow[]
 }): string {
   return [
-    `# 项目: ${input.project.name}`,
-    input.project.path ? `路径: ${input.project.path}` : '',
-    input.project.techStack ? `技术栈: ${clip(input.project.techStack, 500)}` : '',
+    `# 项目: ${redact(input.project.name)}`,
+    input.project.path ? `路径: ${redact(input.project.path)}` : '',
+    input.project.techStack ? `技术栈: ${redact(clip(input.project.techStack, 500))}` : '',
     '',
     renderDigest(input.digest),
     '',
@@ -148,9 +151,9 @@ export function buildGlobalCurationPrompt(input: {
     '## 各项目的活跃记忆(用于提炼跨项目共性)',
     JSON.stringify(
       input.projectMemories.slice(0, 80).map((r) => ({
-        project: r.projectName ?? '',
+        project: redact(r.projectName ?? ''),
         kind: r.kind,
-        content: clip(r.content, 200)
+        content: redact(clip(r.content, 200))
       }))
     ),
     '',
@@ -220,14 +223,20 @@ function findArray(text: string, key: 'project' | 'global'): unknown[] | null {
   return null
 }
 
+export interface ParsedOps {
+  ops: CuratorOp[]
+  /** 模型给的数组长度:非 0 而 ops 为空 = 全部条目被校验丢掉(不是「无变更」) */
+  rawCount: number
+}
+
 function normalizeOps(
   text: string,
   key: 'project' | 'global',
   allowedIds: ReadonlySet<number>,
   maxAdds: number
-): CuratorOp[] {
+): ParsedOps {
   const arr = findArray(text, key)
-  if (!arr) return []
+  if (!arr) return { ops: [], rawCount: 0 }
   const out: CuratorOp[] = []
   let adds = 0
   for (const raw of arr) {
@@ -243,7 +252,9 @@ function normalizeOps(
       out.push({
         op,
         kind: r.kind as CuratorKind,
-        content: clip(r.content, 300),
+        // 回包也要过出口脱敏:提示词里的记忆已脱敏,但模型可能复述原文;
+        // 写进 memories 后会随记忆分发/导出再次离开机器。
+        content: redact(clip(r.content, 300)),
         confidence: typeof r.confidence === 'number' ? Math.min(1, Math.max(0, r.confidence)) : 0.8
       })
       continue
@@ -260,19 +271,27 @@ function normalizeOps(
       op,
       id,
       kind: r.kind as CuratorKind,
-      content: clip(r.content, 300),
+      content: redact(clip(r.content, 300)),
       confidence: typeof r.confidence === 'number' ? Math.min(1, Math.max(0, r.confidence)) : 0.9
     })
   }
-  return out
+  return { ops: out, rawCount: arr.length }
 }
 
-export function parseProjectOps(text: string, allowedIds: ReadonlySet<number>): CuratorOp[] {
+export function parseProjectOpsDetailed(text: string, allowedIds: ReadonlySet<number>): ParsedOps {
   return normalizeOps(text, 'project', allowedIds, 8)
 }
 
-export function parseGlobalOps(text: string, allowedIds: ReadonlySet<number>): CuratorOp[] {
+export function parseGlobalOpsDetailed(text: string, allowedIds: ReadonlySet<number>): ParsedOps {
   return normalizeOps(text, 'global', allowedIds, 4)
+}
+
+export function parseProjectOps(text: string, allowedIds: ReadonlySet<number>): CuratorOp[] {
+  return parseProjectOpsDetailed(text, allowedIds).ops
+}
+
+export function parseGlobalOps(text: string, allowedIds: ReadonlySet<number>): CuratorOp[] {
+  return parseGlobalOpsDetailed(text, allowedIds).ops
 }
 
 /**
@@ -287,6 +306,8 @@ export function applyCuration(
     ops: CuratorOp[]
     cap: number
     now?: number
+    /** 本机设备 id(同步用);缺省 'local' 保留单机语义与测试替身 */
+    deviceId?: string
   }
 ): ApplyResult {
   const now = args.now ?? Date.now()
@@ -306,9 +327,11 @@ export function applyCuration(
     updated_at: number
   }>
   const byId = new Map(owned.map((r) => [r.id, r]))
+  // 不改 source:source 是记忆页直接展示给用户的「来源」(手动/规则提取/自动整理),
+  // curator 改写内容后把它标成「自动整理」等于抹掉用户自己给出的结论。
   const stmtUpdate = sqlite.prepare(
     `UPDATE memories
-        SET kind = ?, content = ?, confidence = ?, status = 'active', locked = 0, source = ?, updated_at = ?
+        SET kind = ?, content = ?, confidence = ?, status = 'active', locked = 0, updated_at = ?
       WHERE id = ? AND deleted = 0`
   )
   const stmtRetire = sqlite.prepare(
@@ -325,7 +348,7 @@ export function applyCuration(
   const stmtInsert = sqlite.prepare(
     `INSERT INTO memories
        (kind, content, source, confidence, status, updated_at, device_id, project_id, scope, locked, access_count)
-     VALUES (?, ?, ?, ?, 'active', ?, 'local', ?, ?, 0, 0)`
+     VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, 0, 0)`
   )
 
   let added = 0
@@ -351,7 +374,7 @@ export function applyCuration(
           skipped++
           continue
         }
-        stmtUpdate.run(op.kind, op.content, op.confidence ?? 0.9, source, now, row.id)
+        stmtUpdate.run(op.kind, op.content, op.confidence ?? 0.9, now, row.id)
         updated++
         continue
       }
@@ -377,7 +400,16 @@ export function applyCuration(
         }
         continue
       }
-      stmtInsert.run(op.kind, op.content, source, op.confidence ?? 0.8, now, projectId, args.scope)
+      stmtInsert.run(
+        op.kind,
+        op.content,
+        source,
+        op.confidence ?? 0.8,
+        now,
+        args.deviceId ?? 'local',
+        projectId,
+        args.scope
+      )
       added++
     }
 
@@ -406,7 +438,9 @@ export function applyCuration(
           return heatScore(b, now) - heatScore(a, now)
         })
         for (const row of rows.slice(args.cap)) {
-          if (row.locked) break
+          // continue 而不是 break:锁定行排在切片最前,锁定数 ≥ cap 时 break
+          // 会让上限彻底失效(后面未锁定的超额条目一条都不淘汰)
+          if (row.locked) continue
           stmtRetire.run(now, row.id)
           retired++
         }

@@ -107,13 +107,14 @@ describe('替换库 / vault / 设置', () => {
     expect(old['summarizer-llm:provider']).toBe('none')
   })
 
-  it('本机没有设置文件时,归档设置原样落地(含打码值)', () => {
+  it('本机没有设置文件时,归档里的打码密钥被丢弃(不写 [REDACTED] 字面量)', () => {
     stage({ settings: { 'summarizer-llm:openaiKey': REDACTED } })
     const r = run()
     expect(r.applied).toBe(true)
     expect(r.settingsBackup).toBeUndefined()
     const s = JSON.parse(fs.readFileSync(path.join(dataDir, 'settings.json'), 'utf-8')) as Record<string, string>
-    expect(s['summarizer-llm:openaiKey']).toBe(REDACTED)
+    // 新机器上没有可保留的 key:写回 [REDACTED] 会让 isLlmReady 误判「已配置」→ 每次调用 401
+    expect(s['summarizer-llm:openaiKey']).toBeUndefined()
   })
 
   it('归档没有 vault 时不碰本机 vault', () => {
@@ -125,13 +126,15 @@ describe('替换库 / vault / 设置', () => {
     expect(r.vaultBackup).toBeUndefined()
   })
 
-  it('staging 里没有 memory.db 时不替换,但标记与 staging 仍清掉(避免每次启动都重试)', () => {
+  it('staging 里没有 memory.db 时保留标记等待重试,并返回明确错误', () => {
     write(path.join(dataDir, 'memory.db'), 'OLDDB')
     stage({ db: null })
     const r = run()
     expect(r.applied).toBe(false)
+    expect(r.error).toMatch(/暂存库缺失/)
     expect(fs.readFileSync(path.join(dataDir, 'memory.db'), 'utf-8')).toBe('OLDDB')
-    expect(fs.existsSync(path.join(dataDir, '.import-pending.json'))).toBe(false)
+    // 标记保留 = 下次启动重试;过去是「删标记 + 不报错」,这次导入无声消失
+    expect(fs.existsSync(path.join(dataDir, '.import-pending.json'))).toBe(true)
   })
 
   it('再跑一次不会重复替换(标记已删)', () => {
@@ -151,9 +154,11 @@ describe('设置合并的边界', () => {
     expect(merged).toEqual({ llm: { openaiKey: 'sk-local', model: 'glm' }, plain: 'local', added: true })
   })
 
-  it('本机值为空时仍用归档值(没有"保留"可保留)', () => {
-    expect(mergeSettingsKeepSecrets({ k: '' }, { k: REDACTED })).toEqual({ k: REDACTED })
-    expect(mergeSettingsKeepSecrets(null, { k: REDACTED })).toEqual({ k: REDACTED })
+  it('打码值在本机没有可保留的值时被丢弃(不落 [REDACTED] 字面量)', () => {
+    expect(mergeSettingsKeepSecrets({ k: '' }, { k: REDACTED })).toEqual({})
+    expect(mergeSettingsKeepSecrets(null, { k: REDACTED })).toEqual({})
+    // 非密钥字段照旧以归档为准
+    expect(mergeSettingsKeepSecrets(null, { k: REDACTED, model: 'glm' })).toEqual({ model: 'glm' })
   })
 
   it('数组与非字符串值原样以归档为准', () => {

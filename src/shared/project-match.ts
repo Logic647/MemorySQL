@@ -9,7 +9,8 @@
  * 现在的三级口径:
  *   1. **项目名精确相等**(忽略大小写)→ 全部合并。换机/换盘后同名项目是
  *      同一项目多份登记(F:\桌面\MemorySQL 与 H:\桌面\MemorySQL),应当合并。
- *   2. **路径段精确相等**(用户贴路径或目录名)→ 合并(通常只有一个)。
+ *   2. **路径末段精确相等**(用户贴路径或目录名)→ 合并(通常只有一个)。
+ *      只比最后一段:父目录名(「桌面」「src」)不是项目名,不比任意一段。
  *   3. **子串兜底** → 只取最近活跃的**一个**,其余作为候选列给 agent。
  *      子串天然会误伤(new-chat 命中 new-chat-7),宁可少并也不要把无关项目
  *      的记忆混进回答。
@@ -40,6 +41,9 @@ const norm = (s: string): string => s.trim().toLowerCase()
 
 const pathSegments = (p: string): string[] => p.split(/[\\/]+/).filter(Boolean)
 
+/** 项目自己的那一段 = 路径最后一段;父目录名不是项目名。 */
+const lastSegment = (p: string): string => norm(pathSegments(p).at(-1) ?? '')
+
 export function matchProjects(rows: ProjectCandidate[], keywordRaw: string): ProjectMatch | null {
   const keyword = norm(keywordRaw ?? '')
   if (!keyword) return null
@@ -49,10 +53,12 @@ export function matchProjects(rows: ProjectCandidate[], keywordRaw: string): Pro
   const exact = byActivity.filter((r) => norm(r.name ?? '') === keyword)
   if (exact.length > 0) return { tier: 'exact', rows: exact, others: [] }
 
-  // 2. 路径段精确相等(用户直接给了路径或目录名)
-  const byPath = byActivity.filter(
-    (r) => r.path != null && pathSegments(r.path).some((s) => norm(s) === keyword)
-  )
+  // 2. 路径末段精确相等(用户直接给了路径或目录名)。
+  //    只比最后一段:过去比「任意一段」,关键词只要是父目录名(例如「桌面」)
+  //    就会把该目录下的所有项目一次性合并 —— 项目记忆/总结/会话全部串台。
+  //    关键词本身可以是完整路径,取它的末段比较。
+  const keywordSeg = norm(pathSegments(keywordRaw).at(-1) ?? '')
+  const byPath = byActivity.filter((r) => r.path != null && lastSegment(r.path) === keywordSeg)
   if (byPath.length > 0) return { tier: 'path', rows: byPath, others: [] }
 
   // 3. 子串兜底:只取最近活跃的一个,其余列为候选
