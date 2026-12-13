@@ -162,6 +162,10 @@ section{padding:72px 0 6px}
 .tags{display:flex;gap:8px;flex-wrap:wrap}
 .tag{font-size:12px;font-weight:550;color:var(--fg-2);background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:5px 11px}
 
+/* ── Magpie 插件 ── */
+.mag-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:22px}
+@media(max-width:760px){.mag-grid{grid-template-columns:1fr}}
+
 /* ── MCP 工具 ── */
 .tools{display:grid;grid-template-columns:1fr 1fr;gap:0 40px;border-top:1px solid var(--border)}
 .tool{display:flex;gap:14px;align-items:baseline;padding:13px 4px;border-bottom:1px solid var(--border)}
@@ -291,6 +295,7 @@ footer .beian img{width:20px;height:auto;flex:none}
       <a href="#mcp">MCP 工具</a>
       <a href="#quickstart">快速开始</a>
       <a href="#download">下载</a>
+      <a href="#magpie">Magpie 插件</a>
       <a class="keep gh" href="https://github.com/Logic647/MemorySQL" target="_blank" rel="noopener">
         <svg width="16" height="16"><use href="#i-github"/></svg>GitHub
       </a>
@@ -501,6 +506,42 @@ footer .beian img{width:20px;height:auto;flex:none}
         · 文档:<a href="https://github.com/Logic647/MemorySQL/blob/main/README.md" target="_blank" rel="noopener">README</a>
         · <a href="https://github.com/Logic647/MemorySQL/blob/main/PRIVACY.md" target="_blank" rel="noopener">隐私与安全说明</a>
       </p>
+    </div>
+  </section>
+
+  <section id="magpie" class="sec-soft">
+    <div class="wrap">
+      <h2 class="reveal">也能装进 magpie</h2>
+      <p class="sub reveal" style="--d:.06s">
+        不想装桌面应用?MemorySQL 同时是 magpie 的社区插件:插件自带本地 SQLite 知识库,
+        在 magpie 窗口里就能管会话、记忆和项目总结。
+      </p>
+      <div class="mag-grid">
+        <div class="cell reveal">
+          <h3>自带本地知识库</h3>
+          <p>不需要另装桌面版。经 magpie 网关的 agent 对话默认写进插件自己的 SQLite,<code>capture: false</code> 可关。</p>
+        </div>
+        <div class="cell reveal" style="--d:.06s">
+          <h3>10 个工具</h3>
+          <p>比桌面版多出 <code>list_projects</code> 与 <code>stats</code>;在 magpie 里工具名带 <code>memorysql_</code> 前缀。</p>
+        </div>
+        <div class="cell reveal" style="--d:.12s">
+          <h3>网关自动续接</h3>
+          <p>默认关闭。打开后会话第一次经过网关时注入续接包,后续请求复用同一份,prompt cache 不受影响。</p>
+        </div>
+        <div class="cell reveal" style="--d:.18s">
+          <h3>可与桌面版并存</h3>
+          <p>后端可切到桌面版复用它的全量捕获;也能在记忆页把应用库里的会话勾选导入插件库,按会话 id 合并不重复。</p>
+        </div>
+      </div>
+      <div class="pkg reveal">
+        <h4>安装</h4>
+        <div class="cmdline"><code>magpie plugin add @magpie-community/tools-memorysql</code><button data-copy="magpie plugin add @magpie-community/tools-memorysql"><svg><use href="#i-copy"/></svg>复制</button></div>
+        <p class="note">
+          需要 magpie 0.1.1531+;首次装插件时 magpie 会自动准备 Bun。
+          插件已合入 <a href="https://github.com/magpie-community/plugins" target="_blank" rel="noopener">magpie 社区仓库</a>。
+        </p>
+      </div>
     </div>
   </section>
 
