@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-13 · 官网新增「Magpie 插件」区块(同步会话 572 的插件成果)
+
+会话 #572 把 MemorySQL 做成 magpie 社区插件(`@magpie-community/tools-memorysql`,PR [#2419](https://github.com/magpie-community/plugins/pull/2419) 已合并,仓库内版本 **0.8.3**)。官网原来只讲桌面应用,用户要求补上插件这块。
+
+**新增 `#magpie` 区块**(放在「下载」之后、「隐私」之前,`sec-soft` 灰底,与前后白底交替):
+- 定位一句话:不想装桌面应用也能用,插件自带本地 SQLite,在 magpie 窗口里管会话/记忆/项目总结
+- 四张卡:自带本地知识库(`capture: false` 可关)/ **10 个工具**(比桌面版多的 `list_projects` 与 `stats`;magpie 里带 `memorysql_` 前缀)/ 网关自动续接(默认关,prompt cache 不受影响)/ 可与桌面版并存(后端可切 `app`,也能勾选导入)
+- 安装:`magpie plugin add @magpie-community/tools-memorysql` + 复制按钮;说明只留「magpie 0.1.1531+、首次装插件自动准备 Bun、已合入社区仓库」
+- 导航加「Magpie 插件」一项(顺序与正文一致:下载 → Magpie 插件)
+
+**事实核对(写之前查过,避免写错)**:
+- 工具数以插件 README 为准 = **10 个**,与桌面版 8 个不同;多出来的是 `list_projects` / `stats`
+- 插件**自带 SQLite、不需要桌面版**(README 原文 "no separate app"),但后端可切 `app` 复用桌面版的完整捕获
+- **npm 上还没有包**(`registry.npmjs.org` 与 npmmirror 均 404,对照 `tools-calc` 正常);社区的 `publish` workflow 在 main 上仍 pending。**按用户要求,这条状态不写进官网** —— 页面只给安装命令与仓库链接
+
+验证:线上 `#magpie` 渲染正常(桌面 2×2 / 移动 390px 单列),导航项可跳,首页与 `/health` 200;服务器 HEAD = `e0b2444`,`git status` 干净(仍走「本机提交推送 → bundle → 服务器 ff-only merge」,不在服务器就地改)。
+
+---
+
 ## 2026-12-13 · v0.7.12 发版(审计修复批次)+ 发版流程两个修复
 
 tag `87ef6d7`(main CI run `49085872500` 6/6 绿),20 资产、三清单公网 200、mac 双架构合并后 817B。
