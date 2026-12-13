@@ -51,6 +51,12 @@
 否则新客户端会先打到 502/404 再回退 GitHub(更新仍可用,只是这一版统计不到)。
 nginx 现有 `location /` 已反代到 8790,无需新增 location。
 
+**已于 2026-12-13 部署并验证**:`git push`(main `135eabc`)→ 服务器 `git pull --ff-only` → `pm2 restart msql-website`
+(进程环境已有 `STATS_DIR=/var/www/msql-stats`、`STATS_SALT`)。验证:`/health` 返回 `statsDir`,
+`http://127.0.0.1:8790/updates/latest.yml` 与**公网** `https://memorysql.top/updates/latest.yml` 都返回
+`version: 0.7.11` + 绝对 GitHub URL,`latest-mac.yml` 200/1137B;验证用的 curl 日志已清空,
+统计从真实客户端开始。**注意**:这条链路要等客户端发布新版本才生效 —— 现在装着的 0.7.11 仍检查 GitHub。
+
 ---
 
 ## 2026-12-11 · 全仓审计报告修复批次(P1 全清 + P2 大部分 + P3 快赢)
