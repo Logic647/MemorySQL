@@ -102,6 +102,8 @@ export default function SettingsView() {
    * 插件仍在、开关可逆。`startServer()` 本来就尊重这个键(见 mcp-server/index.ts)。
    */
   const [mcpOn, setMcpOn] = useState(true)
+  /** 匿名更新统计(默认开):只让官网记录版本清单请求,用于估算活跃安装数 */
+  const [anonStats, setAnonStats] = useState(true)
   /** 有 agent 比 MemorySQL 先启动 → 那之前打开的会话里没有 memorysql 工具(见 shared/agent-processes.ts) */
   const [mcpHint, setMcpHint] = useState<string | null>(null)
   /** 端口被占用自动顺延的说明(agent 配置里的旧端口会连不上) */
@@ -165,6 +167,11 @@ export default function SettingsView() {
     } catch {
       // 注意:这里捕的是 **host 通道不可用**(如开发环境下部分通道未注册),
       // 不是"MCP 被禁用"。旧注释写成后者会误导排查方向。
+    }
+    try {
+      setAnonStats((await api.updatePrefs()).anonymousStats)
+    } catch {
+      /* host 通道不可用时保持默认(开) */
     }
   }, [])
 
@@ -298,6 +305,44 @@ export default function SettingsView() {
                 开机自动运行 MemorySQL(写入系统登录项,即时生效)。启动后隐藏到托盘时窗口不弹出,MCP 服务照常可用,点托盘图标或全局秒搜热键唤起。
               </p>
               <LaunchSection />
+            </section>
+
+            <section>
+              <h3>更新与统计</h3>
+              <p className="hint">
+                默认从官网（memorysql.top）读取版本清单，服务器只记录**匿名访问日志**（按天加盐哈希的
+                IP + 平台），用来估算有多少安装仍在使用；更新包本身仍从 GitHub 下载，不含任何会话、
+                记忆或路径。关掉后更新检查直连 GitHub，官网不再收到你的请求。
+              </p>
+              <div className="field-row">
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    checked={anonStats}
+                    onChange={(e) => {
+                      const next = e.target.checked
+                      const prev = anonStats
+                      setAnonStats(next)
+                      void api
+                        .setUpdatePrefs(next)
+                        .then(() =>
+                          push(
+                            'updates',
+                            next
+                              ? '已开启匿名更新统计（仅版本清单请求）'
+                              : '已关闭：更新检查直连 GitHub，官网不再记录'
+                          )
+                        )
+                        .catch((err) => {
+                          setAnonStats(prev)
+                          push('updates', `保存失败: ${String(err)}`)
+                        })
+                    }}
+                  />
+                  <span>允许匿名更新统计</span>
+                </label>
+              </div>
+              <NoticeLine slot="updates" />
             </section>
 
             <section>

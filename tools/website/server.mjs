@@ -12,9 +12,11 @@
  */
 import http from 'http'
 import fs from 'fs'
+import crypto from 'crypto'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { pickAssets } from './releases.mjs'
+import { absolutizeManifest, platformOfYml, UPDATE_YMLS } from './update-manifest.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const STATIC_ROOT = path.resolve(__dirname, '../../website')
@@ -25,6 +27,84 @@ const GH_LATEST =
   process.env.GH_LATEST_URL || 'https://api.github.com/repos/Logic647/MemorySQL/releases/latest'
 const CACHE_MS = Number(process.env.RELEASES_CACHE_MS || 10 * 60 * 1000) // 10 分钟
 const FETCH_TIMEOUT_MS = 6000
+
+/* ── 更新清单 + 匿名使用统计 ──────────────────────────────────────────────
+ * 客户端默认从 GET /updates/latest[-linux|-mac].yml 取版本清单:清单里的
+ * 下载地址被改写成 GitHub 绝对 URL,所以「检查」走官网、「下载」仍走 GitHub。
+ * 每次清单请求按天加盐哈希 IP 后落一行 JSONL —— 用于估算日活安装数,
+ * 不存原始 IP、不含任何本机内容。STATS_DIR 指到仓库外(生产 /var/www/msql-stats)。
+ */
+const UPDATES_CACHE_MS = 5 * 60 * 1000
+const STATS_DIR = process.env.STATS_DIR || path.resolve(__dirname, '../../out/website-stats')
+const STATS_SALT = process.env.STATS_SALT || 'memorysql-updates'
+let latestRawCache = { at: 0, rel: null }
+const updateTextCache = new Map()
+
+async function getLatestRaw() {
+  if (latestRawCache.rel && Date.now() - latestRawCache.at < UPDATES_CACHE_MS) return latestRawCache.rel
+  const res = await fetch(GH_LATEST, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'memorysql-updates' },
+  })
+  if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`)
+  const rel = await res.json()
+  latestRawCache = { at: Date.now(), rel }
+  return rel
+}
+
+function clientIp(req) {
+  // 取 X-Forwarded-For 的**最后一跳**:nginx 用 $proxy_add_x_forwarded_for,
+  // 会把客户端自带的值原样保留在左边、真实地址追加在最后 —— 取第一个等于让
+  // 任何人用伪造头刷统计。X-Real-IP 不信任(nginx 没覆盖时同样可伪造)。
+  const xff = req.headers['x-forwarded-for']
+  if (typeof xff === 'string' && xff.trim()) {
+    const parts = xff.split(',').map((x) => x.trim()).filter(Boolean)
+    if (parts.length > 0) return parts[parts.length - 1]
+  }
+  return req.socket.remoteAddress || ''
+}
+
+function logUpdateHit(yml, req) {
+  try {
+    fs.mkdirSync(STATS_DIR, { recursive: true })
+    const now = new Date()
+    const file = path.join(STATS_DIR, `updates-${now.toISOString().slice(0, 7)}.jsonl`)
+    const ipHash = crypto
+      .createHash('sha256')
+      .update(`${STATS_SALT}|${clientIp(req)}`)
+      .digest('hex')
+      .slice(0, 16)
+    const rec = {
+      t: now.toISOString(),
+      y: yml,
+      p: platformOfYml(yml),
+      ip: ipHash,
+      ua: String(req.headers['user-agent'] || '').slice(0, 120),
+    }
+    fs.appendFile(file, `${JSON.stringify(rec)}
+`, () => {})
+  } catch (err) {
+    // 统计失败绝不影响更新检查
+    console.warn(`[updates] log failed: ${err.message}`)
+  }
+}
+
+async function getUpdateManifest(name) {
+  const hit = updateTextCache.get(name)
+  if (hit && Date.now() - hit.at < UPDATES_CACHE_MS) return hit.text
+  const rel = await getLatestRaw()
+  const asset = (rel.assets || []).find((a) => a.name === name)
+  if (!asset) throw new Error(`latest release 里没有 ${name}`)
+  const res = await fetch(asset.url, {
+    redirect: 'follow',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    headers: { Accept: 'application/octet-stream', 'User-Agent': 'memorysql-updates' },
+  })
+  if (!res.ok) throw new Error(`asset HTTP ${res.status}`)
+  const text = absolutizeManifest(await res.text(), String(rel.tag_name || ''))
+  updateTextCache.set(name, { at: Date.now(), text })
+  return text
+}
 
 /* ── releases 缓存:内存缓存 → GitHub → releases.json 快照 ── */
 let cache = { at: 0, data: null }
@@ -308,8 +388,46 @@ const server = http.createServer(async (req, res) => {
       releasesCache: cache.data ? (cache.data.source === 'live' ? 'live' : 'snapshot') : 'cold',
       dlCacheDir: DL_CACHE_DIR || null,
       dlCachedFiles: cached,
+      statsDir: STATS_DIR,
     })
     res.writeHead(okStatic ? 200 : 500, { 'Content-Type': 'application/json; charset=utf-8' }).end(body)
+    return
+  }
+
+  if (pathname.startsWith('/updates/')) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405, { Allow: 'GET, HEAD' }).end()
+      return
+    }
+    const name = pathname.slice('/updates/'.length)
+    if (!UPDATE_YMLS.has(name)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('404 Not Found')
+      return
+    }
+    // 先记一笔:即使上游取清单失败,这台机器「今天做过更新检查」也是事实
+    logUpdateHit(name, req)
+    let text
+    try {
+      text = await getUpdateManifest(name)
+    } catch (err) {
+      // 客户端收到失败会回退 GitHub provider(checkWithFeed),更新不会失联
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' }).end(
+        JSON.stringify({ error: `update manifest unavailable: ${String(err.message || err)}` })
+      )
+      return
+    }
+    const headers = {
+      'Content-Type': 'text/yaml; charset=utf-8',
+      'Content-Length': Buffer.byteLength(text),
+      // 不缓存:每次检查都要能计到数;清单只有几 KB
+      'Cache-Control': 'no-cache, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    }
+    if (req.method === 'HEAD') {
+      res.writeHead(200, headers).end()
+      return
+    }
+    res.writeHead(200, headers).end(text)
     return
   }
 

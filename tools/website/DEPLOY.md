@@ -24,6 +24,21 @@
 - 截图 URL 带 `?v=<标记>` 查询参数:换图后改参数即可击穿浏览器缓存(静态服务忽略查询参数)。
 - 页脚备案号 `滇ICP备2026013676号-3`(2026-12-02 备案通过)已写死在 `index.html` 的 `<a id="icp">`,链到 `beian.miit.gov.cn` —— 工信部要求展示且可点。
 
+## 更新清单 + 匿名使用统计(`/updates/*`)
+
+客户端默认从 `https://memorysql.top/updates/latest[-linux|-mac].yml` 取**版本清单**(2026-12-13 起),
+下载地址仍指向 GitHub(服务器把 yml 里的相对文件名改写成绝对 URL)。这样「检查更新」会打到官网,
+服务器就能按天统计活跃安装:
+
+- 每次请求追加一行到 `STATS_DIR/updates-YYYY-MM.jsonl`:`{t, y:清单名, p:平台, ip:加盐哈希前16位, ua}`;
+  **不存原始 IP、不含任何本机内容**。
+- 目录默认 `out/website-stats`(仅本地测试);生产**必须**指到仓库外,如 `/var/www/msql-stats`。
+- `STATS_SALT` 必须设一个固定随机串(不设会用内置默认值,去重仍可用但不同机器不隔离)。
+- 聚合:`node tools/website/usage.mjs --dir=/var/www/msql-stats --days=30`
+  → 每日去重安装 / 近 7 天 / 近 30 天 / 平台分布。
+- 客户端可在「设置 → 通用 → 更新与统计」关闭;关掉后走 GitHub,官网不再收到请求。
+- 上游取清单失败返回 502,客户端会自动回退 GitHub provider(`checkWithFeed`),更新不失联。
+
 ## 部署(阿里云 ECS,与 upstream-watch 同一台)
 
 > 前置:服务器已跑着 `qa-server` 与 `msql-upstream-watch`(80/443 归 nginx)。
@@ -39,15 +54,17 @@ node tools/website/server.mjs    # 前台裸跑验证一次,看到 serving ... �
 ### 第 2 步:pm2 常驻(必须带缓存目录)
 
 ```bash
-mkdir -p /var/www/msql-downloads
+mkdir -p /var/www/msql-downloads /var/www/msql-stats
 cd /root/MemorySQL
-DL_CACHE_DIR=/var/www/msql-downloads pm2 start tools/website/server.mjs --name msql-website
+DL_CACHE_DIR=/var/www/msql-downloads STATS_DIR=/var/www/msql-stats STATS_SALT="$(head -c 24 /dev/urandom | base64)"   pm2 start tools/website/server.mjs --name msql-website
 pm2 save
 curl http://127.0.0.1:8790/health     # 期望 {"ok":true,...,"dlCacheDir":"/var/www/msql-downloads"}
+curl -s http://127.0.0.1:8790/updates/latest.yml | head -5   # 期望 version + 绝对 GitHub URL
 curl -s http://127.0.0.1:8790/api/download | head -c 120   # 期望 {"source":"live",...
 ```
 
-> **`DL_CACHE_DIR` 必须用环境变量前缀传,别用 `pm2 --env`**(它会静默失败,照抄则缓存目录为空 → 所有下载退回 60KB/s 回源)。改完用 `pm2 restart msql-website --update-env` 让变量生效。
+> **`DL_CACHE_DIR` / `STATS_DIR` / `STATS_SALT` 必须用环境变量前缀传,别用 `pm2 --env`**(它会静默失败,照抄则缓存目录为空 → 所有下载退回 60KB/s 回源)。改完用 `pm2 restart msql-website --update-env` 让变量生效。
+> `STATS_SALT` 一旦变更,新旧日志的 IP 哈希不可比(去重会断开)—— 定下就别改。
 
 ### 第 3 步:nginx 反代(主域名 memorysql.top)
 

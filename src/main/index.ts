@@ -17,6 +17,7 @@ import {
 } from './core/cli-args'
 import { connectAgent, agentSnippet } from './core/agent-connect'
 import { removeRules, resolveRulesTargets, writeRules } from './core/rules-writer'
+import { resolveUpdaterFeed } from './core/updater-feed'
 import { AGENT_BY_ID } from '../shared/upstream-agents'
 import {
   THEME_KEY,
@@ -344,22 +345,19 @@ async function loadUpdater(): Promise<AppUpdater> {
 let autoUpdaterWired: AppUpdater | null = null
 /** bootstrap 创建的 SettingsStore(updater 需要读 `updater:feed`) */
 let activeSettings: SettingsStore | null = null
+let periodicUpdateTimer: ReturnType<typeof setInterval> | null = null
 
 /**
- * 更新包下载源:默认就是 GitHub(电子更新器读打包时写入的 app-update.yml,
- * 也就是 electron-builder 的 publish 配置)。
+ * 更新源:默认从 `https://memorysql.top/updates` 取**版本清单**(几 KB),
+ * 清单里的下载地址由服务器改写成 GitHub 绝对地址 —— 所以只是「检查」走官网,
+ * **下载仍走 GitHub**,不会重演 2026-11-10 那次「镜像下载更慢」。
  *
- * 2026-11-10 曾试过改成阿里云镜像(`watch.logic-yjb.top/updates`),实测
- * **下载速度反而更慢**(ECS 带宽中转),用户要求换回 GitHub —— 镜像路由保留在
- * tools/upstream-watch/server.mjs 里备查,但客户端不再默认使用。
- *
- * 设置键 `updater:feed` 仍可显式指定一个 generic 镜像地址(自建代理时用);
- * 自定义地址失败会自动回退 GitHub provider,不让更新彻底失联。
+ * 服务器的请求日志按天去重(IP 只存加盐 hash)就是活跃安装数的近似来源。
+ * 用户可在设置里关闭匿名统计(`updater:anonymousStats=false`,回到 GitHub),
+ * 显式的 `updater:feed`(自建镜像)优先级最高;自定义源失败仍回退 GitHub。
  */
 function updaterFeedUrl(): string | null {
-  const raw = activeSettings?.get<unknown>('updater:feed', undefined)
-  if (typeof raw === 'string' && /^https?:\/\//.test(raw)) return raw.replace(/\/+$/, '')
-  return null
+  return activeSettings ? resolveUpdaterFeed((k, d) => activeSettings!.get(k, d)) : null
 }
 
 /** 自定义 feed(若配置)失败时回退 GitHub provider;默认直接走 GitHub。 */
@@ -371,7 +369,7 @@ async function checkWithFeed(au: AppUpdater, feed: string | null): Promise<unkno
     } catch (err) {
       setUpdater({
         type: 'error',
-        message: `自定义更新源检查失败,回退 GitHub:${String(err instanceof Error ? err.message : err)}`
+        message: `更新源检查失败,回退 GitHub:${String(err instanceof Error ? err.message : err)}`
       })
       au.setFeedURL({ provider: 'github', owner: 'Logic647', repo: 'MemorySQL' })
     }
@@ -412,22 +410,25 @@ function wireAutoUpdater(au: AppUpdater): void {
  * Every failure lands in updaterState instead of a swallowed promise.
  */
 async function startupUpdateCheck(): Promise<void> {
-  let probeOk = false
   try {
     const r = await probeGitHubRelease(app.getVersion())
     if (r.available) setUpdater({ type: 'probe-available', version: r.version ?? '' })
     else setUpdater({ type: 'probe-not-available' })
-    probeOk = true
   } catch (err) {
     setUpdater({ type: 'probe-error', message: String(err instanceof Error ? err.message : err) })
   }
   try {
     const au = await loadUpdater()
     wireAutoUpdater(au)
-    // only pay the github.com/downloads route when there is something to fetch;
-    // a probe failure still tries it as the fallback availability source
-    if (!probeOk || updaterState.available) {
-      await checkWithFeed(au, updaterFeedUrl())
+    // 无条件拉一次版本清单:①探测失败时它是备用的可用性来源;②官网用它做
+    // 按天去重的活跃安装统计(只多几 KB 流量,autoDownload=false 不会自动下载)。
+    await checkWithFeed(au, updaterFeedUrl())
+    // 长期驻留(托盘)的实例也要算活跃:每 12h 复查一次,失败只记日志不打扰
+    if (!periodicUpdateTimer) {
+      periodicUpdateTimer = setInterval(() => {
+        void checkWithFeed(au, updaterFeedUrl()).catch(() => {})
+      }, 12 * 60 * 60 * 1000)
+      periodicUpdateTimer.unref?.()
     }
   } catch (err) {
     const msg = String(err instanceof Error ? err.message : err)
@@ -622,6 +623,15 @@ function registerHostChannels(
     electron: process.versions.electron ?? '',
     packaged: app.isPackaged
   }))
+  // 匿名更新统计开关:默认开(只让官网记录「有人在检查更新」),关掉即回 GitHub
+  hostChannels.set('memorysql:host:updatePrefs', () => ({
+    anonymousStats: settings.get<boolean>('updater:anonymousStats', true) !== false
+  }))
+  hostChannels.set('memorysql:host:setUpdatePrefs', (payload) => {
+    const { anonymousStats } = (payload ?? {}) as { anonymousStats?: boolean }
+    settings.set('updater:anonymousStats', anonymousStats !== false)
+    return { anonymousStats: anonymousStats !== false }
+  })
   hostChannels.set('memorysql:host:checkUpdate', async () => {
     if (!app.isPackaged) return { available: false, reason: '开发模式不检查更新' }
     // availability goes through the api.github.com releases endpoint (same

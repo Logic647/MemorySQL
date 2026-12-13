@@ -4,6 +4,55 @@
 
 ---
 
+## 2026-12-13 · 使用统计(方案 B):更新检查改走官网 + 匿名访问日志
+
+用户要在不破坏「本地优先/无内容遥测」的前提下估算使用人数,选定方案 B:**只有版本清单走官网,
+下载仍走 GitHub**。这样服务器能看到「有多少安装在做更新检查」,而更新包的速度与路径完全不变。
+
+**客户端**
+
+- 新增 `src/main/core/updater-feed.ts`:`resolveUpdaterFeed()` 默认返回
+  `https://memorysql.top/updates`(显式 `updater:feed` 优先;`updater:anonymousStats=false` 时返回
+  null → electron-updater 用打包时的 GitHub provider)。
+- `startupUpdateCheck`:过去**只有 api.github.com 探测到有新版本**(或探测失败)才拉 latest.yml,
+  没新版的日常启动根本不发清单请求 —— 统计口径会接近零。现在无条件拉一次(几 KB,
+  `autoDownload=false` 不会自动下载),并在运行中每 12h 复查一次(托盘驻留实例也计活跃)。
+- 自定义/官网 feed 失败仍回退 GitHub provider(原有 `checkWithFeed` 逻辑),更新不失联。
+- 设置 → 通用 →「更新与统计」新增开关(默认开);关掉后官网不再收到请求。IPC:
+  `memorysql:host:updatePrefs|setUpdatePrefs`。
+
+**服务端(`tools/website/server.mjs`,memorysql.top)**
+
+- 新增 `GET/HEAD /updates/latest.yml|latest-linux.yml|latest-mac.yml`:从 GitHub API 取 latest release
+  的清单资产(api.github.com 稳定,文件只有几 KB),用 `tools/website/update-manifest.mjs`
+  把 `url:`/`path:` 的**相对文件名改写成 GitHub Release 绝对地址**,再返回给 electron-updater
+  —— 所以「检查」打到官网、「下载」仍由 GitHub 承担。清单缓存 5 分钟;上游失败回 502,
+  客户端自动回退 GitHub。
+- 每次清单请求追加一行到 `STATS_DIR/updates-YYYY-MM.jsonl`:
+  `{t, y:清单名, p:平台, ip: sha256(STATS_SALT|客户端IP) 前16位, ua}`。
+  **不落原始 IP、不含任何本机内容**;日志目录默认 `out/website-stats`(生产必须
+  `STATS_DIR=/var/www/msql-stats`),`STATS_SALT` 固定后不可更换(否则去重断开)。
+- 聚合工具 `node tools/website/usage.mjs --dir=/var/www/msql-stats [--days=30]`:
+  每日去重安装、近 7/30 天去重、平台分布(平台按该 IP 最后一条记录归属,一台机器只算一个平台)。
+- `/health` 增加 `statsDir`。
+
+**隐私披露**:`PRIVACY.md` 新增 §3.2(记录字段/用途/保留期/关闭方式),并把「没有遥测」
+改为「没有内容遥测 + 更新检查的匿名访问日志」;`tools/website/DEPLOY.md` 补 `/updates` 路由、
+`STATS_DIR`/`STATS_SALT` 的 pm2 传参与聚合命令。
+
+**本地端到端验证**:`PORT=18790 STATS_DIR=out/tmp/updates-stats node tools/website/server.mjs`
+→ 三个清单均 200(latest 478B / linux 722B / mac 1137B),URL 已改成
+`https://github.com/.../releases/download/v0.7.11/...`;HEAD 200;JSONL 落 6 行;
+`usage.mjs` 输出「日活 1 / 近7天 1 / 近30天 1 / win 1」。vitest 新增 5 条
+(`resolveUpdaterFeed` 优先级 + 清单改写 + 平台判定)。
+
+**上线顺序(重要)**:先在服务器更新仓库并带 `STATS_DIR`/`STATS_SALT` 重启 `msql-website`
+(见 DEPLOY.md),确认 `curl 127.0.0.1:8790/updates/latest.yml` 返回绝对 URL,**再发客户端版本**。
+否则新客户端会先打到 502/404 再回退 GitHub(更新仍可用,只是这一版统计不到)。
+nginx 现有 `location /` 已反代到 8790,无需新增 location。
+
+---
+
 ## 2026-12-11 · 全仓审计报告修复批次(P1 全清 + P2 大部分 + P3 快赢)
 
 另一会话对全仓做了 95 条发现的审计(`out/review-2026-12-11/`,已被 gitignore,0 P0 / 16 P1 / 42 P2 / 37 P3)。
