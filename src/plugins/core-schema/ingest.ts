@@ -250,9 +250,11 @@ export function createIngestService(deps: IngestDeps): IngestService {
       return false
     }
   }
+  const pathDirname = (p: string): string => (isWindowsProjectPath(p) ? path.win32.dirname(p) : path.posix.dirname(p))
+  const pathBasename = (p: string): string => (isWindowsProjectPath(p) ? path.win32.basename(p) : path.posix.basename(p))
   const sameDir = (a: string, b: string): boolean => {
     try {
-      return projectPathKey(path.dirname(a)) === projectPathKey(path.dirname(b))
+      return projectPathKey(pathDirname(a)) === projectPathKey(pathDirname(b))
     } catch {
       return false
     }
@@ -271,7 +273,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
     const canonical = canonicalProjectPath(cwd)
     const existing = findProjectRow(canonical)
     if (existing) return existing.id
-    const name = path.basename(canonical) || canonical
+    const name = pathBasename(canonical) || canonical
     const candidates = (stmtProjectCandidates.all(canonical) as Array<{ id: number; path: string; name: string }>).filter(
       (p) => sameDir(p.path, canonical)
     )

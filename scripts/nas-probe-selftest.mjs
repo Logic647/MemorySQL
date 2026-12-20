@@ -115,7 +115,8 @@ const seedData = (id, ageMs) => {
   for (const root of rootsOf(id)) {
     const dir = path.join(home, root)
     fs.mkdirSync(dir, { recursive: true })
-    const f = path.join(dir, 'stub-session.jsonl')
+    // 用 .marker 而非 .jsonl:scanLatestMtime 扫全部文件测新鲜度,但 check.ts 对无法解析的 .jsonl 会如实报漂移
+    const f = path.join(dir, 'stub-session.marker')
     fs.writeFileSync(f, 'old session\n')
     const t = new Date(Date.now() - ageMs)
     fs.utimesSync(f, t, t)

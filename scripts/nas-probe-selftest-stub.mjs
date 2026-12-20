@@ -134,7 +134,8 @@ for (const root of ledger.agents.find((x) => x.id === id)?.localRoots ?? []) {
   if (typeof root !== 'string') continue
   const dir = path.isAbsolute(root) ? root : path.join(os.homedir(), root)
   fs.mkdirSync(dir, { recursive: true })
-  fs.appendFileSync(path.join(dir, 'stub-session.jsonl'), `${new Date().toISOString()} stub session for ${id}\n`)
+  // 用 .marker 推进数据目录 mtime 而不往 .jsonl 里写非 JSON 文本(避免触发真实 JSONL 漂移检查)
+  fs.appendFileSync(path.join(dir, 'stub-session.marker'), `${new Date().toISOString()} stub session for ${id}\n`)
 }
 save()
 console.log('ok')
