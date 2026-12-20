@@ -4,6 +4,22 @@
 
 ---
 
+## 2026-12-20 · v0.8.0 正式发布(三层认知记忆 + Google Antigravity + 全仓审查修复)
+
+- **GitHub Release**:https://github.com/Logic647/MemorySQL/releases/tag/v0.8.0 (tag `dd68ddb`,**20 资产齐备**,CI tag run `50617957954` **6/6 一次全绿** —— 含四平台 `attach-runtime-assets.mjs` 自动补挂 `native-runtime-{win32-x64,linux-x64,darwin-arm64,darwin-x64}.zip`,未再出现 v0.7.12 草稿 404 问题)。
+- **发版前主线 CI 顺手修掉两处跨平台问题**:
+  1. `src/plugins/core-schema/ingest.ts`:`ensureProject` 对 Windows 盘符路径按 `isWindowsProjectPath` 切 `path.win32.{dirname,basename}`,解决 Linux 上 `path.basename('C:\\proj\\Alpha')` 不切反斜杠的问题;
+  2. `scripts/nas-probe-selftest{,-stub}.mjs`:改用 `stub-session.marker` 推进数据目录 mtime(此前写纯文本到 `.jsonl` 被本次修好的 `checkJsonl` 漂移检测真实拦下);
+  3. 新增 `.gitattributes` 锁定 `*.mjs` / `*.sh` 为 LF 行尾(`text eol=lf`),修复 `windows-latest` 默认 CRLF 检出导致 Vitest 加载带 `#!/usr/bin/env node` 的 3 个 `.mjs` 脚本报 `SyntaxError` 的问题。
+- **macOS 双架构清单合并与转正**:`out/tmp/finish-mac-manifest.mjs` Range 抽取合并 `arm64`/`x64` 清单并经 `electron-updater` 校验通过(`VERIFY OK`),`scripts/publish-release.mjs` 断言全部 20 项必备资产通过后一键转正。
+- **官网与更新链路验收**:
+  - `website/releases.json` 已重新生成至 `0.8.0`(6 项面向用户安装包);
+  - 6 个 `0.8.0` 安装包已由 `scripts/sync-downloads.mjs` 逐字节 SHA-256 校验下载,并经 Git Bash `scp -O` 上传至 ECS `/var/www/msql-downloads/`(官网 `/health` 返回 `dlCachedFiles: 24`);
+  - GitHub 侧三清单(`latest.yml` / `latest-linux.yml` / `latest-mac.yml`)与官网 `https://memorysql.top/updates/latest{,-linux,-mac}.yml`、`https://memorysql.top/api/download` 均已公网 200 返回 `0.8.0`。
+- **发版说明(`docs/releases/v0.8.0-notes.md`)**:严格按 `docs/RELEASE.md` 规范只写面向用户的三层记忆、Antigravity 适配与稳定性/隐私修复。
+
+---
+
 ## 2026-12-20 · 记忆层重构(方案 A:三层认知记忆 + L0 工作台交接卡 + 轻量取代链 + 可撤销整理)
 
 结合本机真库诊断(`log_progress` 22 条积压在 `candidate`、`distill` 69 退/0 活跃、82% 记忆 `access_count=0`、47.5% digest 为 `rules` 降级版)与主流 agent 记忆实践(MemGPT/Letta、Claude Code、claude-mem、Hindsight 等),完成整套记忆层重构,并**一并清零全仓审查留待本批次处理的全部 6 项记忆层缺陷**:
