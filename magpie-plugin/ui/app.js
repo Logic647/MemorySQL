@@ -7,7 +7,8 @@ const state = {
   projects: [],
   selected: null,
   tab: 'context',
-  mem: { status: 'active', scope: '', q: '', open: null, draft: null, data: null, removing: null, timer: 0 },
+  mem: { status: 'active', tier: '', scope: '', q: '', open: null, draft: null, data: null, removing: null, timer: 0 },
+  handoff: { open: false, data: null, adding: false, draft: null, removing: null },
   sess: { removing: null, renaming: null },
   search: { scope: '' },
   distill: null,
@@ -25,25 +26,26 @@ const state = {
 // 工具名在 magpie 里带 memorysql_ 前缀；其他客户端前缀可能不同，认后半段即可。
 const GUIDE_PROMPT = `# MemorySQL 使用指引
 
-你有 MemorySQL 长期记忆库：跨 agent 的历史会话、项目总结和长期记忆。
+你有 MemorySQL 分层长期记忆库：L0 工作台交接卡、L1 常驻核心记忆、L2 按需经验与跨 agent 历史会话。
 工具名以这些结尾（magpie 里带 memorysql_ 前缀）：
 get_context / get_project_brief / get_project_digest / list_sessions / get_session / search。
 
 需要查阅记忆时主动调用，不用等用户提醒：
 
 1. 开始任务、进入不熟悉的项目、用户说「续接 / 接着上次 / 继续做」：
-   先调用 get_context({ project: "<当前项目目录名>" })，每个会话最多一次。
-2. 用户问「上次怎么做的 / 为什么这样定 / 踩过什么坑」：
-   先调用 search({ query, project }) 再回答，结论要能指到具体会话。
+   先调用 get_context({ project: "<当前项目目录名>", task: "<本轮任务简述>" })，每个会话最多一次。
+   一次拿到 L0 工作台交接、L1 核心记忆、L2 按任务召回的相关经验与改动文件。
+2. 用户问「上次怎么做的 / 为什么这样定 / 踩过什么坑 / 某文件哪次改的」：
+   先调用 search({ query, project }) 再回答（支持关键词、多词与文件名），结论要能指到具体会话。
 3. 接手做了一半的项目、被问「这个项目进展到哪了」：
    用 get_project_brief 或 get_project_digest。
 4. 需要按项目 / agent / 时间列会话：用 list_sessions；
-   已有会话 id 要逐条看原文：用 get_session({ id })。
+   已有会话 id 要逐条看原文：用 get_session({ id })（超长会话可用 before_seq 向前翻页）。
 
 查不到就直说没查到，不要凭印象编造。`
 
-const KIND_OPTIONS = ['persona', 'preference', 'fact', 'decision']
-const KIND_LABEL = { persona: '画像', preference: '偏好', fact: '事实', decision: '决策' }
+const KIND_OPTIONS = ['persona', 'preference', 'decision', 'pitfall', 'fact']
+const KIND_LABEL = { persona: '画像', preference: '偏好', decision: '决策', pitfall: '踩坑', fact: '事实' }
 
 const $ = (sel) => document.querySelector(sel)
 const TOKEN =
@@ -162,7 +164,7 @@ async function loadStatus() {
     setStatus(bits.join(' · '), 'ok')
     if (state.backend !== 'embedded') {
       notice('app 后端：记忆管理请在 MemorySQL 应用里操作；这里仍可查看项目与搜索。')
-      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel', '#appImportPanel']) {
+      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel', '#appImportPanel', '#handoffPanel']) {
         const node = $(sel)
         if (node) node.hidden = true
       }
@@ -170,7 +172,7 @@ async function loadStatus() {
       if (list) list.replaceChildren(el('div', 'mem-none', 'app 后端：请到 MemorySQL 应用里管理记忆。'))
     } else {
       notice('')
-      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel', '#appImportPanel']) {
+      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel', '#appImportPanel', '#handoffPanel']) {
         const node = $(sel)
         if (node) node.hidden = false
       }
@@ -195,6 +197,7 @@ function switchView(view) {
   if (view === 'memory' && state.backend === 'embedded') {
     void loadDistill()
     void loadMemory()
+    void loadHandoffs()
     void loadActivity()
     void refreshAppPanel()
   }
@@ -338,6 +341,8 @@ const AGENT_LABEL = {
   mimocode: 'MiMo',
   copilot: 'Copilot',
   cursor: 'Cursor',
+  antigravity: 'Antigravity',
+  'air-ide': 'Air IDE',
   node: 'Node',
   bun: 'Bun',
   magpie: 'magpie'
@@ -659,11 +664,204 @@ async function loadActivity() {
   }
 }
 
+// ----- L0 工作台交接卡 ----------------------------------------------------
+
+async function loadHandoffs() {
+  if (state.backend !== 'embedded') return
+  try {
+    state.handoff.data = await api('api/handoffs?limit=20')
+    renderHandoffPanel()
+  } catch (err) {
+    notice(`交接卡读取失败：${err.message}`)
+  }
+}
+
+function renderHandoffPanel() {
+  const panel = $('#handoffPanel')
+  if (!panel) return
+  const data = state.handoff.data
+  const list = data?.handoffs || []
+  const live = list.filter((h) => !h.expired)
+  const line = $('#handoffLine')
+  if (line) {
+    line.textContent = live.length
+      ? `${live.length} 张有效交接卡（最新：${live[0].project || '全局'} · ${ago(live[0].createdAt)}）`
+      : list.length
+        ? `${list.length} 张历史交接卡（均超过 7 天，续接时自动回退最近会话快照）`
+        : '暂无交接卡（agent 收工调用 memorysql_log_progress 或点击展开手动记录）'
+  }
+  const open = state.backend === 'embedded' && state.handoff.open
+  panel.classList.toggle('open', open)
+  const head = $('#handoffHead')
+  if (head) head.setAttribute('aria-expanded', String(open))
+  const more = $('#handoffMore')
+  if (more) more.textContent = open ? '收起' : '展开'
+  const body = $('#handoffBody')
+  if (!body) return
+  body.hidden = !open
+  if (!open) {
+    body.replaceChildren()
+    return
+  }
+
+  const wrap = el('div', 'handoff-body')
+  const top = el('div', 'handoff-top')
+  top.append(
+    el('span', 'muted hint', '7 天内最新的项目交接卡会在续接包与项目简报首屏置顶。'),
+    button(
+      state.handoff.adding ? '取消填写' : '+ 写交接卡',
+      () => {
+        state.handoff.adding = !state.handoff.adding
+        state.handoff.draft = state.handoff.adding
+          ? { projectId: data?.projects?.[0]?.id ?? '', done: '', nextSteps: '', blockers: '', files: '' }
+          : null
+        renderHandoffPanel()
+      },
+      state.handoff.adding ? 'ghost' : 'primary',
+      '手动记录本轮工作台交接状态'
+    )
+  )
+  wrap.append(top)
+
+  if (state.handoff.adding && state.handoff.draft) {
+    const draft = state.handoff.draft
+    const form = el('div', 'mem-form handoff-form')
+    const proj = el('select', 'field select')
+    const none = el('option', '', '不指定项目（全局）')
+    none.value = ''
+    proj.append(none)
+    for (const p of data?.projects || []) {
+      const opt = el('option', '', p.name)
+      opt.value = String(p.id)
+      proj.append(opt)
+    }
+    proj.value = draft.projectId != null ? String(draft.projectId) : ''
+    proj.addEventListener('change', () => {
+      draft.projectId = proj.value ? Number(proj.value) : ''
+    })
+    const done = el('textarea', 'field')
+    done.placeholder = '本轮完成了什么（必填）'
+    done.value = draft.done
+    done.addEventListener('input', () => {
+      draft.done = done.value
+    })
+    const next = el('input', 'field')
+    next.type = 'text'
+    next.placeholder = '下一步计划（可选）'
+    next.value = draft.nextSteps
+    next.addEventListener('input', () => {
+      draft.nextSteps = next.value
+    })
+    const blockers = el('input', 'field')
+    blockers.type = 'text'
+    blockers.placeholder = '阻塞 / 风险 / 未提交项（可选）'
+    blockers.value = draft.blockers
+    blockers.addEventListener('input', () => {
+      draft.blockers = blockers.value
+    })
+    const files = el('input', 'field')
+    files.type = 'text'
+    files.placeholder = '涉及文件路径，逗号分隔（可选）'
+    files.value = draft.files
+    files.addEventListener('input', () => {
+      draft.files = files.value
+    })
+    const acts = el('div', 'acts')
+    acts.append(
+      el('span', 'grow'),
+      button(
+        '保存交接卡',
+        async () => {
+          try {
+            await api('api/handoffs', {
+              method: 'POST',
+              body: {
+                projectId: draft.projectId || undefined,
+                done: draft.done,
+                nextSteps: draft.nextSteps,
+                blockers: draft.blockers,
+                touchedFiles: draft.files
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              }
+            })
+            state.handoff.adding = false
+            state.handoff.draft = null
+            await loadHandoffs()
+            void loadStatus()
+          } catch (err) {
+            notice(`交接卡保存失败：${err.message}`)
+          }
+        },
+        'primary',
+        '写入 L0 工作台交接卡'
+      )
+    )
+    form.append(proj, done, next, blockers, files, acts)
+    wrap.append(form)
+  }
+
+  if (list.length === 0) {
+    wrap.append(el('div', 'mem-none', '还没有交接卡。'))
+  } else {
+    const cards = el('div', 'handoff-list')
+    for (const h of list) {
+      const card = el('div', `handoff-card${h.expired ? ' expired' : ''}`)
+      const ch = el('div', 'handoff-card-head')
+      ch.append(
+        el('strong', '', h.project || '全局交接'),
+        el('b', 'sid', `#${h.id}`),
+        el('span', 'tag', h.expired ? '已过 7 天' : '7 天内有效')
+      )
+      const metaBits = [ago(h.createdAt)]
+      if (h.agent) metaBits.push(`来自 ${h.agent}`)
+      if (h.sourceSessionId) metaBits.push(`会话 #${h.sourceSessionId}`)
+      ch.append(el('span', 'muted', metaBits.filter(Boolean).join(' · ')))
+      ch.append(el('span', 'grow'))
+      const sure = state.handoff.removing === h.id
+      ch.append(
+        button(
+          sure ? '确认删除' : '删除',
+          async () => {
+            if (!sure) {
+              state.handoff.removing = h.id
+              renderHandoffPanel()
+              return
+            }
+            state.handoff.removing = null
+            try {
+              await api('api/handoffs/remove', { method: 'POST', body: { id: h.id } })
+              await loadHandoffs()
+              void loadStatus()
+            } catch (err) {
+              notice(`删除交接卡失败：${err.message}`)
+            }
+          },
+          sure ? 'danger-fill' : 'danger',
+          sure ? '再点一次删除这张交接卡' : '删除这张交接卡'
+        )
+      )
+      card.append(ch)
+      card.append(el('div', 'handoff-field', `已完成：${h.done}`))
+      if (h.nextSteps) card.append(el('div', 'handoff-field', `下一步：${h.nextSteps}`))
+      if (h.blockers) card.append(el('div', 'handoff-field warn', `阻塞/注意：${h.blockers}`))
+      if (Array.isArray(h.touchedFiles) && h.touchedFiles.length > 0) {
+        card.append(el('div', 'handoff-field muted', `涉及文件：${h.touchedFiles.join(', ')}`))
+      }
+      cards.append(card)
+    }
+    wrap.append(cards)
+  }
+  body.replaceChildren(wrap)
+}
+
 // ----- 记忆：列表 ----------------------------------------------------------
 
 function memQuery() {
   const qs = new URLSearchParams()
   qs.set('status', state.mem.status)
+  if (state.mem.status === 'active' && state.mem.tier) qs.set('tier', state.mem.tier)
   if (state.mem.scope) qs.set('scope', state.mem.scope)
   if (state.mem.q.trim()) qs.set('q', state.mem.q.trim())
   qs.set('limit', '300')
@@ -687,11 +885,26 @@ function renderMemBar() {
   if (!data) return
   const counts = data.counts || {}
   for (const button of document.querySelectorAll('#memStatus button')) {
-    const status = button.dataset.status
-    const label = status === 'active' ? '使用中' : status === 'candidate' ? '待确认' : '已归档'
-    const count = counts[status] || 0
+    const status = button.dataset.status || 'active'
+    const tier = button.dataset.tier || ''
+    const label =
+      status === 'active'
+        ? tier === 'core'
+          ? '常驻核心'
+          : tier === 'recall'
+            ? '按需经验'
+            : '全部有效'
+        : status === 'candidate'
+          ? '待确认'
+          : '已归档'
+    const count =
+      status === 'active' && tier === 'core'
+        ? counts.core || 0
+        : status === 'active' && tier === 'recall'
+          ? counts.recall || 0
+          : counts[status] || 0
     button.textContent = count ? `${label} · ${count}` : label
-    button.classList.toggle('active', state.mem.status === status)
+    button.classList.toggle('active', state.mem.status === status && (state.mem.tier || '') === tier)
   }
 
   const scope = $('#memScope')
@@ -718,7 +931,10 @@ function memRow(memory) {
   const main = el('div', 'mem-main')
   main.append(el('div', `mem-name${open ? ' open' : ''}`, open ? memory.text : folded(memory.text)))
   const scope = memory.scope === 'global' ? '全局' : memory.project ? `项目 · ${memory.project}` : '项目'
-  const bits = [scope, ...(memory.tags || []).map((t) => `#${t}`)]
+  const bits = [`#${memory.id}`, scope]
+  if (memory.topicKey) bits.push(`主题 ${memory.topicKey}`)
+  if (memory.supersededBy) bits.push(`已被 #${memory.supersededBy} 取代`)
+  bits.push(...(memory.tags || []).map((t) => `#${t}`))
   if (memory.source === 'user') bits.push('手动')
   else if (memory.agent) bits.push(`来自 ${memory.agent}`)
   if (memory.accessCount > 0) {
@@ -726,9 +942,18 @@ function memRow(memory) {
   }
   main.append(el('div', 'mem-sub', bits.join(' · ')))
   const tags = el('div', 'mem-tags')
+  tags.append(
+    el(
+      'span',
+      `tag ${memory.tier === 'core' ? 'tier-core' : 'tier-recall'}`,
+      memory.tier === 'core' ? '核心' : '经验'
+    )
+  )
   if (memory.source === 'user') tags.append(el('span', 'tag lock', '手写'))
   else if (memory.locked) tags.append(el('span', 'tag lock', '置顶'))
-  tags.append(el('span', 'tag', KIND_LABEL[memory.kind] || memory.kind))
+  tags.append(
+    el('span', `tag${memory.kind === 'pitfall' ? ' pitfall' : ''}`, KIND_LABEL[memory.kind] || memory.kind)
+  )
   head.append(main, tags, el('span', 'chev', '›'))
   head.addEventListener('click', () => {
     state.mem.removing = null
@@ -750,6 +975,8 @@ function memDetail(memory) {
       id: memory ? memory.id : null,
       text: memory ? memory.text : '',
       kind: memory ? memory.kind : 'fact',
+      tier: memory ? memory.tier || 'recall' : 'core',
+      topicKey: memory?.topicKey ?? '',
       scope: memory ? memory.scope : 'global',
       projectId: memory?.projectId ?? projects[0]?.id ?? null,
       tags: memory ? (memory.tags || []).join(', ') : '',
@@ -768,7 +995,7 @@ function memDetail(memory) {
 
   const line = el('div', 'mem-line')
   const kind = el('select', 'field select')
-  kind.title = '记忆类型：画像 / 偏好 / 事实 / 决策'
+  kind.title = '记忆类型：画像 / 偏好 / 决策 / 踩坑与规程 / 事实'
   for (const value of KIND_OPTIONS) {
     const option = el('option', '', KIND_LABEL[value])
     option.value = value
@@ -777,6 +1004,18 @@ function memDetail(memory) {
   kind.value = draft.kind
   kind.addEventListener('change', () => {
     draft.kind = kind.value
+  })
+
+  const tier = el('select', 'field select')
+  tier.title = 'L1 常驻核心每次续接稳定带入；L2 按需经验经任务与搜索动态召回'
+  const coreOpt = el('option', '', '常驻核心 (L1)')
+  coreOpt.value = 'core'
+  const recallOpt = el('option', '', '按需经验 (L2)')
+  recallOpt.value = 'recall'
+  tier.append(coreOpt, recallOpt)
+  tier.value = draft.tier
+  tier.addEventListener('change', () => {
+    draft.tier = tier.value
   })
 
   const scope = el('select', 'field select')
@@ -815,8 +1054,18 @@ function memDetail(memory) {
     draft.tags = tags.value
   })
 
-  line.append(kind, scope, projectPick, tags)
+  line.append(kind, tier, scope, projectPick, tags)
   form.append(line)
+
+  const topic = el('input', 'field')
+  topic.type = 'text'
+  topic.placeholder = '主题键（可选，例如 arch/storage；同主题新记忆会自动取代旧版本）'
+  topic.title = '可选主题槽位键：按主题管理同一事项的演进'
+  topic.value = draft.topicKey
+  topic.addEventListener('input', () => {
+    draft.topicKey = topic.value
+  })
+  form.append(topic)
 
   const why = el('input', 'field')
   why.type = 'text'
@@ -830,6 +1079,20 @@ function memDetail(memory) {
 
   const acts = el('div', 'acts')
   if (memory) {
+    acts.append(
+      button(
+        memory.tier === 'core' ? '移回经验' : '升为核心',
+        () =>
+          act('api/memories/tier', {
+            id: memory.id,
+            tier: memory.tier === 'core' ? 'recall' : 'core'
+          }),
+        '',
+        memory.tier === 'core'
+          ? '移入 L2 按需经验库（不再占常驻核心首屏，搜索与 task 仍可召回）'
+          : '升入 L1 常驻核心槽（每次续接稳定带入，不做时间衰减）'
+      )
+    )
     if (memory.source !== 'user') {
       acts.append(
         button(
@@ -913,6 +1176,8 @@ function memDetail(memory) {
               id: draft.id ?? undefined,
               text: draft.text,
               kind: draft.kind,
+              tier: draft.tier,
+              topicKey: draft.topicKey,
               scope: draft.scope,
               projectId: draft.scope === 'project' ? draft.projectId : undefined,
               tags: draft.tags
@@ -1593,7 +1858,7 @@ function renderSearchScope() {
   pick.hidden = false
 }
 
-const HIT_LABEL = { session: '会话', message: '消息', memory: '记忆' }
+const HIT_LABEL = { session: '会话', message: '消息', memory: '记忆', artifact: '文件' }
 
 // 把命中的关键词包成 <mark>（textContent 方式，不拼 innerHTML）。
 function highlighted(text, query) {
@@ -1745,6 +2010,7 @@ function wire() {
     if (state.view === 'memory') {
       await loadDistill()
       await loadMemory()
+      await loadHandoffs()
       await loadActivity()
       await refreshAppPanel()
     } else if (state.view === 'projects') {
@@ -1753,7 +2019,11 @@ function wire() {
     }
   })
 
-  // memory 页的可折叠区：应用导入 / 使用指引
+  // memory 页的可折叠区：应用导入 / 使用指引 / 工作台交接卡
+  $('#handoffHead').addEventListener('click', () => {
+    state.handoff.open = !state.handoff.open
+    renderHandoffPanel()
+  })
   $('#appImportHead').addEventListener('click', () => void toggleAppPanel())
   $('#guideHead').addEventListener('click', () => {
     state.guideOpen = !state.guideOpen
@@ -1836,6 +2106,7 @@ function wire() {
   for (const button of document.querySelectorAll('#memStatus button')) {
     button.addEventListener('click', () => {
       state.mem.status = button.dataset.status || 'active'
+      state.mem.tier = button.dataset.tier || ''
       state.mem.open = null
       state.mem.draft = null
       void loadMemory()

@@ -4,6 +4,24 @@
 
 ---
 
+## 2026-12-20 · magpie 插件 0.9.0：同步上游 0.8.5 基线 + 对齐应用 v0.8.0 三层认知记忆架构
+
+- **同步社区上游 0.8.5 基线**：先将 `magpie-community/plugins` 的 `0.8.3`–`0.8.5` 变更合回 `magpie-plugin/`（`pagePort: 0` 临时端口测试、跳过 `pi-desktop` 的 `plugin-complete:*`、严格 JSON 校验 + `reasoningEffort`/`jsonMaxTokens`、SQLite `txImmediate` 并发安全、多宿主 `distill.json` 合并写回与调度/任务租约），版本号升至 **`0.9.0`**。
+- **Schema v5 + 确定性产出物（零外部依赖）**：
+  - 新增 `lib/backend/artifacts.mjs`：零 LLM 提取 `role='tool'` 消息里的文件读写路径（`session_artifacts`）、`normalizeTopicKey`、`splitQueryTokens`、`parseLegacyProgress`。
+  - `schema.mjs` 升至 v5（仍保持 `hasColumn` / `IF NOT EXISTS` 启动自愈）：`memories` 新增 `tier`/`topic_key`/`superseded_by`；新建 `project_handoffs` 与 `session_artifacts`；`memories_fts` 补索引 `topic_key`。v4→v5 无损迁移将历史 `agent:mcp:log_progress` 候选迁入 `project_handoffs` 并归档原行，同时按规则回填 `tier='core'`（保留 `llm-distill` 候选兼容）。
+- **三层认知记忆（L0/L1/L2）与 11 个工具**：
+  - **L0 工作台交接**：`memorysql_log_progress` 改为写入 `project_handoffs`（7 天 TTL、支持 `files[]`）；无新交接卡或新会话更新时，`memorysql_get_context` 确定性回退到最近会话快照 + 触达文件。
+  - **L1 核心约束 + L2 按需经验**：`kind` 补齐 `pitfall`（踩坑与规程）；`memorysql_write` 支持 `tier` / `topic_key` 自动替代链 / `supersedes_id`、仅对 `active` 去重、保护用户手写锁定记忆；新增第 11 个工具 **`memorysql_manage`**（`update`/`archive`/`restore`/`pin`/`unpin`，`readOnly: true` 隐藏写工具）。
+  - **检索与翻页升级**：`memorysql_get_context` 新增 `task` 参数按需召回 L2 经验、触达文件与会话；`memorysql_search` 支持多词分词 + 2 字短词词级 LIKE 回退、`topic_key` 匹配、记忆保底槽位及 `session_artifacts` 检索（JSON `kind:'artifact'`）；`memorysql_get_session` 展示触达文件并支持 `before_seq` 向前翻页。
+  - **LLM、映射与同步**：`lib/llm.mjs` 剥除 `<think>`/`<thinking>` 块并在 `reasoning_effort` 返回 400/422 时自动无该参数重试一次；`lib/agent-map.mjs` 补充 Google Antigravity (`antigravity`/`agy`)；`lib/backend/app-sync.mjs` 兼容桌面应用 v10+ `session_messages.deleted = 0` 过滤；`service.mjs` 修复 `stopService()` 取消启动中 server 避免句柄泄漏。
+- **Web UI 与页面 API**：记忆页新增可折叠 L0 交接卡面板（`/api/handoffs` CRUD）、五段式状态/层级分段（全部有效 / 常驻核心 / 按需经验 / 待确认 / 已归档）、`pitfall` + `tier` + `topicKey` 编辑与一键升为核心/移回经验（`POST /api/memories/tier`），保持零内联脚本与原无 `frame-ancestors` CSP。
+- **验证与社区规范核对**：
+  - 隔离临时 `HOME` 跑 `node --test magpie-plugin/test/*.test.mjs`：**85 项测试，84 pass / 0 fail / 1 skip（Windows POSIX 文件权限），753ms**（含新增 `test/memory-v3.test.mjs`、v4→v5 迁移、`<think>`+降级、v10+ app-sync、v0.9.0 页面 API 测试）；31 个 `.mjs`/`.js` 语法检查 0 错。
+  - 对照 `magpie-community/plugins` 规范核验：`magpie.summary.en` = 205B / `zh` = 253B（均 ≤ 300B 单行）、`undeclaredPortProblems` = 0（端口 3517 不变）、`page/icon.png` 随 `page/index.html` 打包、`index.mjs` 仅导出 `default`、`npm pack --dry-run` 打包 24 文件含 `artifacts.mjs` 且排除 `test/`、版本号 `0.8.5 → 0.9.0` 满足 `bumped.mjs`。本机未安装 Bun，Bun 1.4.2 实测留待社区 PR CI 覆盖；提交社区 PR 时需同步更新社区仓库 `registry.json` 与根 `README.md` 的工具数与功能摘要。
+
+---
+
 ## 2026-12-13 · magpie 插件 0.8.2：项目页撑满 + 应用导入移到记忆页 + agent 使用指引
 
 - **项目页底部空白**：`#view-projects` 改 flex 撑满视口（body 改 flex 列 +

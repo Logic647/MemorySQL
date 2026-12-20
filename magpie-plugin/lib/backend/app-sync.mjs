@@ -197,8 +197,9 @@ export async function inspectAppDb(dbPath, cacheDir) {
     const sessions = Number(
       (db.prepare(`SELECT count(*) AS n FROM sessions ${deleted}`).get() ?? { n: 0 }).n
     )
+    const msgDeleted = shape.cols.messages.has('deleted') ? 'WHERE deleted = 0' : ''
     const messages = Number(
-      (db.prepare('SELECT count(*) AS n FROM session_messages').get() ?? { n: 0 }).n
+      (db.prepare(`SELECT count(*) AS n FROM session_messages ${msgDeleted}`).get() ?? { n: 0 }).n
     )
     let schemaVersion = null
     if (shape.names.has('schema_migrations')) {
@@ -380,9 +381,10 @@ export async function readAppSessions({ dbPath, ids, cacheDir }) {
     if (cols.messages.has('ts')) messageCols.push('ts')
     if (cols.messages.has('tool_name')) messageCols.push('tool_name')
     // 与 capture 的上限一致：单场只取最新 5000 条，避免一次导入把宿主内存打满。
+    const msgFilter = cols.messages.has('deleted') ? 'AND deleted = 0' : ''
     const stmtMessages = db.prepare(
       `SELECT ${messageCols.join(', ')} FROM session_messages
-        WHERE session_id = ? ORDER BY seq DESC LIMIT ?`
+        WHERE session_id = ? ${msgFilter} ORDER BY seq DESC LIMIT ?`
     )
     const sessions = rows.map((row) => {
       const session = rowToSession(row)

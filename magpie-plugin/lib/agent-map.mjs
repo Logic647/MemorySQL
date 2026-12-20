@@ -48,7 +48,12 @@ const MAP = new Map(
     copilot: 'copilot',
     'github copilot': 'copilot',
     cursor: 'cursor',
-    'cursor cli': 'cursor'
+    'cursor cli': 'cursor',
+    antigravity: 'antigravity',
+    'google antigravity': 'antigravity',
+    agy: 'antigravity',
+    'agy cli': 'antigravity',
+    'agy tui': 'antigravity'
   })
 )
 

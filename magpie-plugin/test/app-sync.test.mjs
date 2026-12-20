@@ -528,3 +528,61 @@ test('从应用导入后经网关续写：不重复追加历史', async (t) => {
   )
   assert.equal(toolHits.length, 1, '导入时的 tool 行保留')
 })
+
+test('从应用导入：跳过 v10+ session_messages.deleted=1 的行并提取文件产出物', async (t) => {
+  const dir = tempDir()
+  t.after(() => cleanup(dir))
+  const appFile = await makeAppDb(dir)
+  // 升级到 v10+：session_messages 增加 deleted 列
+  const app = await openDatabase(appFile)
+  app.exec('ALTER TABLE session_messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0')
+  const projectDir = path.join(dir, 'proj', 'v10app')
+  const projectId = Number(
+    app
+      .prepare('INSERT INTO projects (path, name, updated_at, device_id) VALUES (?, ?, ?, ?)')
+      .run(projectDir, 'v10app', Date.now(), 'local').lastInsertRowid
+  )
+  const appId = Number(
+    app
+      .prepare(
+        `INSERT INTO sessions (agent_type, external_id, project_id, cwd, started_at, ended_at,
+           last_message_at, title, summary, raw_path, content_hash, message_count, tool_call_count,
+           updated_at, device_id, deleted)
+         VALUES ('claudecode', 'v10-sess', ?, ?, 1000, 2000, 2000, 'v10 会话', '', '', 'h-v10', 3, 1, ?, 'local', 0)`
+      )
+      .run(projectId, projectDir, Date.now()).lastInsertRowid
+  )
+  app
+    .prepare(
+      "INSERT INTO session_messages (session_id, seq, role, content, ts, tool_name, meta, deleted) VALUES (?, 0, 'user', '修一下登录中间件', 1000, NULL, NULL, 0)"
+    )
+    .run(appId)
+  app
+    .prepare(
+      `INSERT INTO session_messages (session_id, seq, role, content, ts, tool_name, meta, deleted) VALUES (?, 1, 'tool', '{"file_path":"src/middleware/auth.ts"}', 1001, 'edit_file', NULL, 0)`
+    )
+    .run(appId)
+  app
+    .prepare(
+      "INSERT INTO session_messages (session_id, seq, role, content, ts, tool_name, meta, deleted) VALUES (?, 2, 'assistant', '这条已在应用软删，不应导入', 1002, NULL, NULL, 1)"
+    )
+    .run(appId)
+  app.close()
+
+  const backend = await createEmbeddedBackend({ memory: true })
+  t.after(() => backend.close())
+  await configure(backend, dir)
+  const out = await backend.ui.importAppSessions({ ids: [appId] })
+  assert.equal(out.imported, 1)
+  assert.equal(out.results[0].messages, 2, '软删的消息不应被导入')
+
+  const deletedHits = JSON.parse(
+    await backend.call('memory_search', { query: '这条已在应用软删', format: 'json' })
+  )
+  assert.equal(deletedHits.length, 0)
+
+  const artifactHits = JSON.parse(
+    await backend.call('memory_search', { query: 'auth.ts', format: 'json' })
+  )
+  assert.ok(artifactHits.some((hit) => hit.kind === 'artifact' && hit.path.includes('auth.ts')))
+})

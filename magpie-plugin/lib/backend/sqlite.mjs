@@ -79,6 +79,25 @@ export async function openDatabase(file, options = {}) {
         throw err
       }
     },
+    /**
+     * 立即拿写锁的事务：多宿主共用一个库时用来串行化「读-判断-写」。
+     * 用 BEGIN（deferred）读完再升级写会撞 BUSY_SNAPSHOT，busy_timeout 也等不到。
+     */
+    txImmediate: (fn) => {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const out = fn()
+        db.exec('COMMIT')
+        return out
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          /* already rolled back */
+        }
+        throw err
+      }
+    },
     close: () => db.close()
   }
 }

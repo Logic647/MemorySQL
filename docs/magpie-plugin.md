@@ -47,7 +47,7 @@
 | `config/auth/provider/fetch` | 把服务变成模型供应商 | 不用 |
 | 网关中间件 | 同步改请求/回复 | 不用 |
 | **网关钩子 `magpie.hooks`** | `onRequest` 异步等外部 I/O 后改请求;`onResponse` 完成通知 | **自动续接 + 回写** |
-| **`tool` 钩子** | 聚合成 `/mcp/magpie/tools`,并自动成为 Library 的 MCP 服务器 | **10 个工具** |
+| **`tool` 钩子** | 聚合成 `/mcp/magpie/tools`,并自动成为 Library 的 MCP 服务器 | **11 个工具** |
 | **`page`** | 侧栏独立页面(sandbox iframe) | **MemorySQL 页** |
 | `panels` / `actions` | 自带页面里的卡片 / 行菜单 | **agent 行菜单** |
 | `search` / 路由策略 / 用量观察 / Agent | 其他用途 | 不用 |
@@ -107,7 +107,7 @@ magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3517 ──►
   sessions 时间是**秒**，memories/projects.updated_at 是**毫秒**)；
   v2 加 `source_session_id` / `why` / `distilled_at` / `distilled_count` 与 `project_digests`；
   v3 加 `memory_stats`(每日计数，只存 metric/origin/count，不存正文)与
-  `meta.stats_since`(开始逐日统计的日期)；v4 加 `tidy_changes`(整理撤销记录)
+  `meta.stats_since`(开始逐日统计的日期)；v4 加 `tidy_changes`(整理撤销记录)；v5 对齐应用 v0.8.0 三层认知记忆架构：`memories` 加 `tier`/`topic_key`/`superseded_by`（`memories_fts` 重建为 `content, topic_key`），新增 `project_handoffs`（L0 工作台交接卡，7 天 TTL）与 `session_artifacts`（确定性触达文件索引），历史 `log_progress` 候选无损迁入 `project_handoffs` 并回填核心分层
 - FTS5 trigram 外部内容表：`sessions_fts` / `messages_fts` / `memories_fts`，
   配 `AFTER INSERT/UPDATE/DELETE` 触发器同步
 - 索引：agent/project/scope/status/content
@@ -117,17 +117,18 @@ magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3517 ──►
 
 | 工具 | embedded 行为 |
 |---|---|
-| `memory_get_context` | 全局/项目记忆 + 最近会话；**全新库返回空串**(钩子据此不注入)；多行记忆保留换行，并声明项目自带 `AGENTS.md` 等指令文件优先 |
-| `memory_get_project_brief` | 记忆 + 会话 + 上一棒 tail + 收工汇报候选 |
-| `memory_get_project_digest` | **LLM 滚动总结优先**；没有则规则汇编(项目信息 + 最近会话 + 收工汇报待办) |
+| `memory_get_context` | L0 工作台交接（7 天交接卡 + 最近会话工作台快照）+ L1 常驻核心记忆（`core` 不衰减，稀疏时补 recall）+ L2 按 `task` 动态召回相关经验与触达文件 + 最新项目总结 + 最近会话；**全新库返回空串**；保留多行缩进与项目文件优先声明 |
+| `memory_get_project_brief` | L0 工作台交接 + L1 记忆 + 项目总结 + 最近会话 + 上一棒 tail |
+| `memory_get_project_digest` | **LLM 滚动总结优先**（>14 天标过期提示）；没有则从交接卡与会话规则汇编 |
 | `memory_list_projects` | 项目 + 会话数 + 最近活跃；`format=json` |
 | `memory_list_sessions` | 项目/agent/时间过滤；`format=json` |
-| `memory_get_session` | tail/full + 4 万字符预算(从最新往回填) |
-| `memory_search` | FTS5 trigram + `LIKE` 兜底(中文 1–2 字词)；会话/消息/记忆三路；`format=json` 给页面(会话 id + 命中片段) |
-| `memory_write` | 去重、scope/项目解析、标签 |
-| `memory_log_progress` | 候选进度记忆(不关联最近活跃项目，只认显式 project/cwd) |
-| `memory_stats` | 会话/项目/消息/记忆数、最近会话、db 大小 |
-| `memory_import_session` | `(agent, externalId)` upsert、消息级 diff、防截短；已删除会话默认 `skipped-deleted`，`revive=true` 才恢复 |
+| `memory_get_session` | `tail`/`before_seq`/`full` + 4 万字符预算 + 触达文件索引头 |
+| `memory_search` | FTS5 trigram（精确短语→多词 OR）+ 多词/短中文词级 `LIKE` 回退（含 `topic_key`）+ 记忆保底配额 + `session_artifacts` 触达文件检索；`format=json` 给页面 |
+| `memory_write` | 5 类（含 `pitfall`）、`core`/`recall` 分层、`topic_key` 自动取代链、`supersedes_id`、仅对活跃记忆查重 |
+| `memory_manage` | `update`/`archive`/`restore`/`pin`/`unpin`，保护用户手写锁定规则 |
+| `memory_log_progress` | 直写 `project_handoffs` L0 工作台交接卡（含 `files` 文件列表） |
+| `memory_stats` | 会话/项目/消息/记忆（含核心/经验）/交接卡/触达文件数、最近会话、db 大小 |
+| `memory_import_session` | `(agent, externalId)` upsert、消息级 diff、防截短、自动提取 `tool` 消息触达文件入 `session_artifacts`；已删除会话默认 `skipped-deleted`，`revive=true` 才恢复 |
 
 项目解析与 MemorySQL 同口径：`cwd` 按最长路径前缀；否则名字 `LIKE` 优先、
 路径 `LIKE` 兜底；写记忆/收工汇报给了 project/cwd 但没命中时**不**回落到最近活跃项目。

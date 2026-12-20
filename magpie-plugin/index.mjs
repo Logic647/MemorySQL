@@ -1,7 +1,7 @@
 // MemorySQL for magpie —— 把「跨 agent 会话档案 + 项目交接」接进 magpie：
 //   • 默认内置 SQLite 存储：用户只装本插件就能用，不需要 MemorySQL 桌面应用
 //   • backend=app：可选代理本机正在运行的 MemorySQL（完整捕获/LLM 总结）
-//   • tool 钩子：10 个 memorysql_* 工具，所有接 magpie MCP 的 agent 可用
+//   • tool 钩子：11 个 memorysql_* 工具，所有接 magpie MCP 的 agent 可用
 //   • hooks.mjs：网关上自动续接（首轮注入）+ 会话回写
 //   • 页面：可从本机 MemorySQL 应用库导入勾选的会话（只读应用库，默认关）
 //   • page/ + service.mjs：magpie 窗口里的 MemorySQL 页

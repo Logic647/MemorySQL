@@ -160,3 +160,39 @@ test('MemorySQL 不在线时 fail open', async (t) => {
   assert.equal(await onRequest(body, c), undefined)
   assert.ok(reports.includes('unavailable'))
 })
+
+const pluginSession = 'plugin-complete:0f0f0f0f-1111-2222-3333-444444444444'
+
+for (const [agent, session, skip] of [
+  ['pi-desktop', pluginSession, true],
+  ['PI Desktop', pluginSession, true],
+  ['pi-desktop', '0f0f0f0f-1111-2222-3333-444444444444', false],
+  ['pi', pluginSession, false],
+  ['Claude Code', pluginSession, false]
+]) {
+  test(`${agent} 的 ${session} ${skip ? '跳过注入和回写' : '正常注入和回写'}`, async (t) => {
+    const fake = await fakeMemorySQL({
+      memory_get_context: () => '# ctx',
+      memory_import_session: () => '{"id":1,"outcome":"imported"}'
+    })
+    t.after(() => fake.close())
+    reset()
+    resetEndpointCache()
+
+    const c = ctx(fake.port, { agent, session, options: options(fake.port, { capture: true }) })
+    const body = { messages: [{ role: 'user', content: 'hello' }] }
+    const out = await onRequest(body, c)
+    await onResponse({ choices: [{ message: { content: 'answer' } }] }, c)
+
+    if (skip) {
+      assert.equal(out, undefined)
+      assert.deepEqual(fake.calls, [])
+    } else {
+      assert.ok(out)
+      assert.match(out.messages[0].content, /<memorysql-context>/)
+      assert.deepEqual(fake.calls.map((call) => call.params.name), ['memory_get_context', 'memory_import_session'])
+      assert.equal(fake.calls[1].params.arguments.externalId, session)
+      assert.equal(fake.calls[1].params.arguments.cwd, c.cwd)
+    }
+  })
+}

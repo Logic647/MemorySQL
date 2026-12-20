@@ -10,6 +10,10 @@ test('magpie 显示名映射到 MemorySQL agent_type', () => {
   assert.equal(mapAgent('Kimi CLI'), 'kimicli')
   assert.equal(mapAgent('GitHub Copilot'), 'copilot')
   assert.equal(mapAgent('ZCode'), 'zcode')
+  assert.equal(mapAgent('Antigravity'), 'antigravity')
+  assert.equal(mapAgent('Google Antigravity'), 'antigravity')
+  assert.equal(mapAgent('agy'), 'antigravity')
+  assert.equal(mapAgent('agy-cli'), 'antigravity')
 })
 
 test('未知名字不猜（省略过滤比传错值好）', () => {

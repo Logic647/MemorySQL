@@ -30,8 +30,8 @@
     <!-- 记忆 -->
     <main id="view-memory" class="view">
       <p class="intro">
-        你的 agent 在对话里值得长期记住的东西。内置存储会读安静下来的会话，先放进
-        「待确认」；你确认后它才会进入续接包。搜索框匹配内容/标签；作用域可以只看某个项目。
+        三层长期记忆（L0 工作台交接卡 / L1 常驻核心 / L2 按需经验）：核心记忆每次续接稳定带入，
+        经验库按任务与关键词召回；搜索框匹配内容、主题键、标签与原因。
       </p>
 
       <section class="panel controls">
@@ -184,20 +184,40 @@
         </div>
       </section>
 
+      <!-- L0 工作台交接卡：最新 7 天内交接卡在续接包与项目简报首屏置顶 -->
+      <section id="handoffPanel" class="panel extras">
+        <button
+          type="button"
+          class="extra-head"
+          id="handoffHead"
+          aria-expanded="false"
+          title="查看或填写 L0 工作台交接卡：7 天内在新会话续接与项目简报首屏置顶"
+        >
+          <span class="who">
+            <strong>工作台交接卡（L0）</strong>
+            <span id="handoffLine" class="sub">暂无交接卡</span>
+          </span>
+          <span class="extra-more" id="handoffMore">展开</span>
+        </button>
+        <div id="handoffBody" class="extra-body" hidden></div>
+      </section>
+
       <section class="panel">
         <div class="mem-bar">
           <input
             id="memSearch"
             class="field"
             type="search"
-            placeholder="搜索记忆（内容 / 标签 / 原因）"
+            placeholder="搜索记忆（内容 / 主题键 / 标签 / 原因）"
             autocomplete="off"
-            title="搜内容、标签和「为什么」；支持中文两字词"
+            title="搜内容、主题键、标签和「为什么」；支持中文两字词"
           />
           <div id="memStatus" class="seg">
-            <button type="button" data-status="active" class="active" title="已确认、会进入续接包的记忆">使用中</button>
-            <button type="button" data-status="candidate" title="模型抽取的候选，等你确认才会生效">待确认</button>
-            <button type="button" data-status="archived" title="已归档或已被合并的记忆">已归档</button>
+            <button type="button" data-status="active" data-tier="" class="active" title="全部有效记忆（常驻核心 + 按需经验）">全部有效</button>
+            <button type="button" data-status="active" data-tier="core" title="L1 常驻核心：始终带入续接包，不衰减">常驻核心</button>
+            <button type="button" data-status="active" data-tier="recall" title="L2 按需经验：经任务与搜索动态召回">按需经验</button>
+            <button type="button" data-status="candidate" data-tier="" title="旧蒸馏抽取的待确认候选">待确认</button>
+            <button type="button" data-status="archived" data-tier="" title="已归档或已被取代/合并的记忆">已归档</button>
           </div>
           <select id="memScope" class="field select" aria-label="作用域" title="只看全局记忆，或只看某个项目的记忆"></select>
           <button id="memAdd" class="primary" type="button" title="手动写一条记忆（标记为手写，整理时不会改动）">+ 添加</button>
@@ -256,7 +276,7 @@
       <section class="panel search">
         <h2>跨 agent 搜索</h2>
         <p class="intro">
-          会话标题、消息内容、记忆一起搜；中文 1–2 个字也能命中。结果里的会话可以点开看原文。
+          会话标题、消息内容、记忆与会话触达文件一起搜；支持多词、中文 1–2 字与文件名检索。结果里的会话可以点开看原文。
         </p>
         <form id="searchForm" class="search-form">
           <input

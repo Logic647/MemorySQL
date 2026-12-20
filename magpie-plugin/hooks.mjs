@@ -76,6 +76,9 @@ function isSkipped(ctx, options) {
   const key = agentKey(ctx.agent)
   if (key && ALWAYS_SKIP.has(key)) return true
   if (key && options.skipAgents.has(key)) return true
+  // PI-Desktop 的插件调用 agent.complete 时若未传 sessionId，会生成 plugin-complete:<uuid>。
+  // 这类一次性请求（如生成标题）无需注入记忆，也不应单独归档。
+  if (typeof ctx.session === 'string' && ctx.session.startsWith('plugin-complete:') && agentTypeOf(ctx.agent) === 'pi-desktop') return true
   // magpie 的上下文里有 kind（hookKind: subagent），旧宿主/别处可能给布尔值。
   if (options.skipSubagents && (ctx.kind === 'subagent' || ctx.subagent === true)) return true
   return false

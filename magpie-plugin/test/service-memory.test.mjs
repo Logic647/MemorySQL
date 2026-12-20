@@ -22,7 +22,7 @@ const llm = {
 
 test('记忆页 API：token + 新增/列表/设置/蒸馏状态', async (t) => {
   resetBackend()
-  const pagePort = 39500 + Math.floor(Math.random() * 400)
+  const pagePort = 0 // 系统分配，不抢并行测试的端口（#2445）
   const svc = startService({ pagePort, backend: 'embedded', dataDir: ':memory:', llm })
   t.after(() => {
     stopService()
@@ -120,7 +120,7 @@ test('记忆页 API：token + 新增/列表/设置/蒸馏状态', async (t) => {
 
 test('页面搜索返回结构化命中；会话可从页面删除', async (t) => {
   resetBackend()
-  const pagePort = 40000 + Math.floor(Math.random() * 400)
+  const pagePort = 0 // 系统分配，不抢并行测试的端口（#2445）
   const svc = startService({ pagePort, backend: 'embedded', dataDir: ':memory:', llm })
   t.after(() => {
     stopService()
@@ -227,7 +227,7 @@ test('应用导入 API：状态/配置校验/列出与导入', async (t) => {
     .run(appSessionId)
   app.close()
 
-  const pagePort = 39900 + Math.floor(Math.random() * 90)
+  const pagePort = 0 // 系统分配，不抢并行测试的端口（#2445）
   const svc = startService({ pagePort, backend: 'embedded', dataDir: ':memory:', llm })
   t.after(() => {
     stopService()
@@ -350,4 +350,123 @@ test('应用导入 API：状态/配置校验/列出与导入', async (t) => {
 
   const after = await (await fetch(`${base}/api/app/sessions?limit=10`, { headers: auth })).json()
   assert.equal(after.sessions[0].imported, true)
+})
+
+test('页面 API（v0.9.0）：tier 分段与升降、L0 工作台交接、task 续接包与 before_seq 分页', async (t) => {
+  resetBackend()
+  const svc = startService({ pagePort: 0, backend: 'embedded', dataDir: ':memory:', llm })
+  t.after(() => {
+    stopService()
+    resetBackend()
+  })
+  const port = await svc.ready
+  const base = `http://127.0.0.1:${port}`
+  const html = await (await fetch(`${base}/`)).text()
+  const token = html.match(/name="memorysql-token" content="([^"]+)"/)?.[1]
+  assert.ok(token)
+  const auth = { 'x-memorysql-token': token, 'content-type': 'application/json' }
+
+  // 1) 新增 pitfall + tier=recall + topicKey，然后用 /api/memories/tier 升为核心
+  const created = await (
+    await fetch(`${base}/api/memories`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        text: 'FTS5 trigram 小于 3 字要走 LIKE 回退',
+        kind: 'pitfall',
+        tier: 'recall',
+        topicKey: 'fts5-short-query',
+        scope: 'global'
+      })
+    })
+  ).json()
+  assert.equal(created.ok, true)
+
+  const recallOnly = await (
+    await fetch(`${base}/api/memories?status=active&tier=recall`, { headers: auth })
+  ).json()
+  assert.equal(recallOnly.memories.length, 1)
+  assert.equal(recallOnly.memories[0].kind, 'pitfall')
+  assert.equal(recallOnly.memories[0].tier, 'recall')
+  assert.equal(recallOnly.memories[0].topicKey, 'fts5-short-query')
+  assert.equal(recallOnly.counts.recall, 1)
+  assert.equal(recallOnly.counts.core, 0)
+
+  const promoted = await (
+    await fetch(`${base}/api/memories/tier`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ id: created.id, tier: 'core' })
+    })
+  ).json()
+  assert.equal(promoted.ok, true)
+  const coreOnly = await (
+    await fetch(`${base}/api/memories?status=active&tier=core`, { headers: auth })
+  ).json()
+  assert.equal(coreOnly.memories.length, 1)
+  assert.equal(coreOnly.counts.core, 1)
+
+  // 2) L0 工作台交接 CRUD
+  const backend = await getBackend({ backend: 'embedded', dataDir: ':memory:', llm })
+  const imported = JSON.parse(
+    await backend.call('memory_import_session', {
+      agent: 'claudecode',
+      externalId: 'svc-v090',
+      cwd: workPath('v090'),
+      title: '分层记忆联调',
+      messages: [
+        { role: 'user', content: '消息 0：检查 schema' },
+        { role: 'assistant', content: '消息 1：schema 正常' },
+        { role: 'user', content: '消息 2：检查 FTS5' },
+        { role: 'assistant', content: '消息 3：FTS5 已加 topic_key' }
+      ]
+    })
+  )
+
+  const savedHandoff = await (
+    await fetch(`${base}/api/handoffs`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        projectId: 1,
+        done: '完成三层记忆表迁移',
+        next: '补齐页面测试',
+        issues: '无阻塞',
+        files: ['lib/backend/schema.mjs']
+      })
+    })
+  ).json()
+  assert.equal(savedHandoff.ok, true)
+  const handoffs = await (await fetch(`${base}/api/handoffs`, { headers: auth })).json()
+  assert.equal(handoffs.ok, true)
+  assert.equal(handoffs.handoffs.length, 1)
+  assert.deepEqual(handoffs.handoffs[0].touchedFiles, ['lib/backend/schema.mjs'])
+
+  // 3) /api/context?task=... 与 /api/session?before_seq=...
+  const ctx = await (
+    await fetch(`${base}/api/context?project=v090&task=${encodeURIComponent('trigram')}`, { headers: auth })
+  ).json()
+  assert.equal(ctx.ok, true)
+  assert.match(ctx.text, /当前工作台交接/)
+  assert.match(ctx.text, /完成三层记忆表迁移/)
+
+  const paged = await (
+    await fetch(`${base}/api/session?id=${imported.id}&tail=2&before_seq=2`, { headers: auth })
+  ).json()
+  assert.equal(paged.ok, true)
+  assert.match(paged.text, /消息 0/)
+  assert.match(paged.text, /消息 1/)
+  assert.doesNotMatch(paged.text, /消息 3/)
+
+  // 4) 删除交接卡
+  const delHandoff = await (
+    await fetch(`${base}/api/handoffs/remove`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ id: savedHandoff.id })
+    })
+  ).json()
+  assert.equal(delHandoff.ok, true)
+  const handoffsAfter = await (await fetch(`${base}/api/handoffs`, { headers: auth })).json()
+  assert.equal(handoffsAfter.handoffs.length, 0)
 })

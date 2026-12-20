@@ -130,7 +130,7 @@ test('内置存储：导入、追加、短列表跳过、项目/会话/检索', 
   assert.match(digest, /内置存储/)
 })
 
-test('内置存储：收工汇报进入待确认进度与简报', async (t) => {
+test('内置存储：收工汇报进入工作台交接与简报', async (t) => {
   const backend = await fresh()
   t.after(() => backend.close())
   const call = (name, args = {}) => backend.call(name, args)
@@ -145,12 +145,18 @@ test('内置存储：收工汇报进入待确认进度与简报', async (t) => {
     project: 'demo',
     done: '把登录修了',
     next: '补测试',
-    issues: 'cookie 还是不稳'
+    issues: 'cookie 还是不稳',
+    files: ['src/auth.ts']
   })
-  assert.match(out, /已记录收工进度/)
+  assert.match(out, /已记录工作台交接/)
+
+  const context = await call('memory_get_context', { project: 'demo' })
+  assert.match(context, /当前工作台交接/)
+  assert.match(context, /把登录修了/)
+  assert.match(context, /src\/auth\.ts/)
 
   const brief = await call('memory_get_project_brief', { project: 'demo' })
-  assert.match(brief, /待确认进度/)
+  assert.match(brief, /当前工作台交接/)
   assert.match(brief, /补测试/)
   assert.match(brief, /cookie 还是不稳/)
 })
@@ -422,7 +428,7 @@ test('内置存储：多行记忆在续接包里保留换行，并声明项目�
 
   await call('memory_write', { kind: 'fact', content: '第一行\n第二行\n\n第四行' })
   const context = await call('memory_get_context', {})
-  assert.match(context, /- 第一行\n {2}第二行\n\n {2}第四行/)
+  assert.match(context, /- \[#\d+\] (?:\[[^\]]+\] )?第一行\n {2}第二行\n\n {2}第四行/)
   assert.match(context, /AGENTS\.md/)
   assert.match(context, /项目文件为准/)
 })
@@ -874,7 +880,7 @@ test('迁移：0.6.0（schema 2）的库升级后一行不丢', async (t) => {
   const context = await backend.call('memory_get_context', { cwd: workPath('alpha') })
   assert.match(context, /alpha fact 1/)
   const check = new DatabaseSync(path.join(dir, 'memory.db'))
-  assert.equal(check.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '4')
+  assert.equal(check.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '5')
   check.close()
 })
 
@@ -904,9 +910,9 @@ test('并发：两个连接同时写同一个库不会互相覆盖', async (t) =
   const list = first.ui.listMemories({ status: 'active', limit: 20 }).memories
   assert.ok(list.some((memory) => memory.text === '并发写入 A'))
   assert.ok(list.some((memory) => memory.text === '并发写入 B'))
-  const candidates = second.ui.listMemories({ status: 'candidate', limit: 20 }).memories
-  assert.ok(candidates.some((memory) => memory.text.includes('并发进度 A')))
-  assert.ok(candidates.some((memory) => memory.text.includes('并发进度 B')))
+  const handoffs = second.ui.listHandoffs({ limit: 20 }).handoffs
+  assert.ok(handoffs.some((item) => item.done.includes('并发进度 A')))
+  assert.ok(handoffs.some((item) => item.done.includes('并发进度 B')))
 })
 
 test('会话重命名：改标题、空标题拒绝、FTS 跟着更新', async (t) => {

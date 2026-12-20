@@ -4,13 +4,18 @@
 
 插件自带本地 SQLite 知识库：记录会话、整理记忆、按安静期生成项目总结，并在需要时把上下文注入给指定的 agent。**不需要另装 MemorySQL 桌面应用**；如果你已经在用 MemorySQL，也可以把后端切到 `app`，复用它的完整会话捕获与项目总结。
 
-- **10 个工具**：`memorysql_get_context`、`search`、`list_sessions`、`get_session`、`list_projects`、`get_project_brief`、`get_project_digest`、`write`、`log_progress`、`stats`
+- **11 个工具**（对齐 MemorySQL 0.8.0 三层认知记忆架构）：`memorysql_get_context`（支持 `task` 动态召回）、`search`（支持多词/2 字中文/触达文件）、`list_sessions`、`get_session`（支持 `before_seq` 向前翻页）、`list_projects`、`get_project_brief`、`get_project_digest`、`write`（含 `pitfall`、`tier`、`topic_key`、`supersedes_id`）、`manage`（更新取代/归档/恢复/置顶核心/移回经验）、`log_progress`（写 L0 工作台交接卡）、`stats`
+- **三层认知记忆（L0 / L1 / L2）**：
+  - **L0 工作台交接卡**：`log_progress` 写入 7 天有效交接卡（已完成/下一步/阻塞/涉及文件），在新会话续接与项目简报首屏置顶；无交接卡或过期时自动回退最近会话工作台快照；
+  - **L1 常驻核心（`core`）与 L2 按需经验（`recall`）**：画像/偏好/核心决策/手写锁定进入常驻核心不衰减；踩坑教训（`pitfall`）与细粒度事实进入按需经验，支持 `topic_key` 主题取代链与 `task` 精准召回；
+  - **确定性触达文件索引（`session_artifacts`）**：导入含 `tool` 消息的会话时零 LLM 提取读/改/写文件路径，支持按文件名搜会话；
+  - **Google Antigravity 映射**：支持 `antigravity` / `agy` agent 归因与过滤；
 - **网关自动续接（默认关）**：会话第一次经过 magpie 时，把「续接包」注入第一条用户消息；同一会话后续请求复用同一份，prompt cache 不受影响。在记忆页打开「记忆注入」后生效
 - **按 agent 注入**：可以注入到全部 agent，也可以只选某几个（默认全部）；列表复用 magpie 已识别的 agent（含还没会话的）
 - **会话回写（默认开）**：内置存储默认把本机每个经 magpie 网关的 agent 对话（user/assistant 文本）写进本地会话档案；app 后端默认关，避免和 MemorySQL 自己的文件捕获双写。数据只在本机，不需要时可在插件选项 `capture: false` 关掉
 - **从 MemorySQL 应用导入（默认关，可选）**：桌面应用全量扫描各 agent，插件只看得到经 magpie 网关的对话；在记忆页的「从 MemorySQL 应用导入」折叠区打开开关后，可浏览应用库里的会话，勾选导入到插件库。按 `(agent_type, external_id)` 合并，重复导入不追加；应用更全时补尾部，内容分叉时保留插件原文
-- **给 agent 的使用指引**：记忆页的「给 agent 的使用指引」折叠区有一段可直接复制的系统提示词，只讲「需要查阅记忆时主动调用」（`get_context` / `search` / `get_project_brief` / `get_project_digest` / `list_sessions` / `get_session`），让 agent 自己知道何时翻历史
-- **记忆页**：待确认、搜索/作用域/状态分段、逐条确认/归档/编辑/删除；多行记忆折叠显示首行、展开按原样换行，并显示被召回次数
+- **给 agent 的使用指引**：记忆页的「给 agent 的使用指引」折叠区有一段可直接复制的系统提示词，只讲「需要查阅记忆时主动调用」（`get_context` 传 `task` / `search` 按内容或文件名 / `get_project_brief` / `get_project_digest` / `list_sessions` / `get_session` 传 `before_seq`），让 agent 自己知道何时翻历史
+- **记忆页**：L0 工作台交接卡管理区、五分段视图（全部有效 / 常驻核心 / 按需经验 / 待确认 / 已归档）、搜索（内容/主题键/标签/原因）/作用域筛选、逐条编辑（含 `pitfall` 踩坑与主题键）/升为核心/移回经验/确认/归档/删除；多行记忆折叠显示首行、展开按原样换行，并显示被召回次数与取代链
 - **记忆活动**：近 7 / 30 天的新增、召回率、更新率、清理率和注入会话数，带每日趋势；页面自己的搜索不计入召回率
 - **LLM 项目总结**：会话安静达到「安静期」（默认 30 分钟）后，用 magpie 里已配置的模型自动生成/更新项目滚动总结；也可以点「立即生成」
 - **整理记忆**：按设定的间隔（默认每 24 小时）用同一个模型合并重复、归档过时（手写/置顶不动），状态行显示上次整理时间；**可撤销上次整理**（你之后改过/置顶的条目保持不动）
@@ -120,10 +125,11 @@ magpie plugin dump     # 看钩子/选项
 
 **记忆页**：
 
-- 状态分段（使用中 / 待确认 / 已归档）、搜索、作用域筛选、逐条展开编辑
-- 每条可以确认 / 归档 / 恢复 / 删除；模型整理出来的可以置顶（锁定，之后整理不再动它）
-- 手动添加的记忆标为「手写」，整理不会改
-- 多行记忆折叠时显示第一行 + `…`，展开后按原样换行；行内显示被 agent 召回的次数和最近时间
+- **L0 工作台交接卡**：折叠区查看/新增/删除 7 天内工作台交接卡（已完成/下一步/阻塞/涉及文件）
+- 五分段视图（全部有效 / 常驻核心 / 按需经验 / 待确认 / 已归档）、搜索（内容/主题键/标签/原因）、作用域筛选、逐条展开编辑（支持 `pitfall` 踩坑分类、`core`/`recall` 分层与 `topic_key` 主题键）
+- 每条可以一键升为核心 / 移回经验 / 确认 / 归档 / 恢复 / 删除；模型整理出来的可以置顶（锁定，之后整理不再动它）
+- 手动添加的记忆标为「手写」，整理和 `memorysql_manage` 都不会误改
+- 多行记忆折叠时显示第一行 + `…`，展开后按原样换行；行内显示 `#id`、主题键、取代关系、被 agent 召回的次数和最近时间
 - 折叠区里另有「从 MemorySQL 应用导入」（见 2.5）与「给 agent 的使用指引」（一段可复制的系统提示词）
 
 **记忆活动**（记忆页第二块）：
@@ -144,22 +150,27 @@ magpie plugin dump     # 看钩子/选项
 
 整理完可以点「撤销上次整理」：合并出来的新记忆删掉、被合并/归档的恢复原状态（候选仍回候选）。只撤销整理之后没人动过的条目——你改过、置顶、删掉或又归档过的会保留，并在状态行说明保留了几项。撤销记录存在库里的 `tidy_changes`（和每次合并/归档同一事务），后面的作用域失败或宿主重启都还能撤；`distill.json` 只放展示状态，读坏时先备份成 `.bad-<时间>` 再用默认值，不会悄悄覆盖。
 
+整理/项目总结的 JSON 输出必须完整：输出达到 token 上限（`finish_reason=length`）、没有可解析的 JSON 或结构不符合约定时会明确报错，**不推进成功时间**（下一轮再试）；只有合法的 `{}` 才算无需修改。推理模型默认自动用最低可用推理档位（`reasoning_effort=low`，若服务商不支持该参数会自动降级重试一次），自动剥离 `<think>`/`<thinking>` 思考块，JSON 任务输出预算默认 4096 token（`jsonMaxTokens`，`reasoningEffort` 可覆盖）。
+
+多个宿主（桌面端 + 多个 `magpie web`）共用同一个 `dataDir` 时：调度定时任务用 SQLite 租约选一个宿主执行，租约正常关闭即释放、过期可接管；任务租约阻止两个宿主同时整理；`distill.json` 合并写回（没改过的字段以磁盘为准），旧宿主的后台任务不会用旧模型覆盖页面刚改的设置。
+
 ### 4. 工具
 
 工具只在「插件工具」这个内置插件开着时提供（有工具插件时它自动开）。它们也会自动成为 Library 里的一个 MCP 服务器，可按 agent 开关，或走 MCP 路由（名字变成 `memorysql__search` 这种）。
 
 | 工具 | 用途 |
 |---|---|
-| `get_context` | 续接包：全局/项目记忆 + 最近会话 |
-| `get_project_brief` | 项目交接简报 + 上一棒 tail + 待确认进度 |
-| `get_project_digest` | 项目总结（LLM 滚动总结优先；没有则规则汇编） |
+| `get_context` | 分层续接包：L0 工作台交接 + L1 核心记忆 + L2 按 `task` 动态召回的经验与文件 + 总结 + 最近会话 |
+| `get_project_brief` | 项目交接简报：L0 工作台交接 + 核心记忆 + 项目总结 + 最近会话 + 上一棒 tail |
+| `get_project_digest` | 项目总结（LLM 滚动总结优先；没有则基于交接卡与会话规则汇编） |
 | `list_projects` | 项目清单（会话数/最近活跃） |
 | `list_sessions` | 按项目/agent/时间列会话 |
-| `get_session` | 按 id 深读会话（tail/full） |
-| `search` | 跨 agent 全文检索（会话/消息/记忆） |
-| `write` | 写长期记忆（`readOnly: true` 时隐藏） |
-| `log_progress` | 收工汇报（`readOnly: true` 时隐藏） |
-| `stats` | 知识库规模 |
+| `get_session` | 按 id 深读会话（支持 `tail` / `before_seq` 翻页 / `full`，附触达文件索引） |
+| `search` | 跨 agent 全文检索（会话/消息/记忆/触达文件；支持多词、2 字中文与主题键） |
+| `write` | 写长期记忆：5 类（含 `pitfall`）、`core`/`recall` 分层、`topic_key` 与 `supersedes_id` 取代链（`readOnly: true` 时隐藏） |
+| `manage` | 维护已有记忆：`update` / `archive` / `restore` / `pin` / `unpin`，保护手写锁定规则（`readOnly: true` 时隐藏） |
+| `log_progress` | 写 L0 工作台交接卡（已完成/下一步/阻塞/涉及文件，`readOnly: true` 时隐藏） |
+| `stats` | 知识库规模（含核心/经验记忆、交接卡与触达文件计数） |
 
 `get_context` / `get_project_brief` / `list_sessions` / `search` / `write` / `log_progress` 都支持 `cwd`（绝对路径）：按最长路径前缀匹配项目，agent 在子目录里启动也能回到项目根。
 
@@ -200,7 +211,7 @@ CORS，别的站点就算嵌一个 sandbox 也读不到 token，不能直连 loo
 | `dataDir` | `""` | 内置库目录；空 = `~/.config/magpie/memorysql` |
 | `model` | `""` | 项目总结/整理记忆用的模型；空 = 页面选择 > magpie `distill.json` 的 `lastModel` > `/v1/models` 第一个 |
 | `gateway` | `""` | magpie 网关地址；空 = 读 `~/.config/magpie/gateway.json`，再回落到 `127.0.0.1:3425` |
-| `readOnly` | `false` | 隐藏 `write` / `log_progress`（不影响回写） |
+| `readOnly` | `false` | 隐藏 `write` / `manage` / `log_progress`（不影响回写） |
 | `recall` | `false` | 网关自动续接的兜底默认值；内置存储以记忆页「记忆注入」开关为准，app 后端用这个选项 |
 | `capture` | 随后端 | embedded 默认开，app 默认关；显式 `true/false` 覆盖 |
 | `maxBytes` | `6000` | 注入块上限（字符） |
@@ -210,13 +221,15 @@ CORS，别的站点就算嵌一个 sandbox 也读不到 token，不能直连 loo
 | `recallRemote` | `false` | 远程/网关密钥请求也注入 |
 | `captureRemote` | `false` | 远程/网关密钥请求也回写 |
 | `pagePort` | `3517` | 页面服务端口 |
+| `reasoningEffort` | `""` | 整理/蒸馏/总结的推理档位（`reasoning_effort`）；空 = 推理模型自动用最低可用档位（通常 `low`），也可填 `low`/`medium`/`high`/`none` |
+| `jsonMaxTokens` | `4096` | 整理/蒸馏/项目总结这类 JSON 任务的输出 token 上限（512–32768）；输出被截断（`finish_reason=length`）会报错且不推进成功时间 |
 | `port` / `endpoint` | `8642` / `""` | 仅 `backend: "app"`：MemorySQL MCP 端口/显式端点 |
 
 ### 什么时候用 `backend: "app"`
 
 如果你已经装了 MemorySQL 桌面应用，并且想要：
 
-- 它已有的 **24+ agent 文件捕获**（Claude Code / Codex / ZCode / … 的完整历史，含工具调用）
+- 它已有的 **25 家 agent 文件捕获**（含 Google Antigravity、Claude Code、Codex、ZCode 等完整历史与工具调用）
 - 记忆 curator / 语义检索 / 同步 / 夜间整理
 - 已经在 MemorySQL 应用里积累的会话与记忆
 
@@ -241,11 +254,11 @@ CORS，别的站点就算嵌一个 sandbox 也读不到 token，不能直连 loo
 ## 开发
 
 ```sh
-node --test        # 54 项单测（Windows 跳过 1 项文件权限）：内嵌存储、搜索结构化命中、
-                   # 会话删除/回写不复活、压缩不删历史、记忆注入开关/目标 agent、
-                   # 记忆活动统计与回填、整理撤销（重启/部分失败）、多行记忆、
-                   # 项目总结（安静期/LLM）、整理/蒸馏、协议注入、钩子召回/捕获、
-                   # 页面服务与 token/CORS、迁移自愈
+node --test        # 85 项单测（Windows 跳过 1 项 POSIX 文件权限）：三层记忆与 memorysql_manage、
+                   # L0 工作台交接卡、确定性 session_artifacts、多词/短词与 topic_key 检索、
+                   # before_seq 分页、schema v4→v5 无损迁移与自愈、<think> 剥除与 reasoning_effort 降级、
+                   # 多宿主调度/任务租约、应用库 v10+ 只读导入、11 工具契约、记忆活动统计、
+                   # 整理撤销、项目总结、协议注入、钩子召回/捕获、页面服务与 token/CORS
 bun test           # 同一套测试也能跑在 magpie 的 Bun 宿主里（CI 用）
 magpie plugin add .   # 加载到本机 magpie
 magpie plugin         # 看工具/钩子/页面是否都在
@@ -264,7 +277,7 @@ LLM 单测注入 mock 模型；真实模型 E2E 用 magpie 网关上的 `workbud
 
 ## 限制
 
-- 内置存储不做 24+ agent 的文件捕获；需要完整历史时用 `backend: "app"`。
+- 内置存储不做 25 家 agent 的文件捕获；需要完整历史时用 `backend: "app"`（或在记忆页按需从应用库导入）。
 - LLM 项目总结/整理需要 magpie 里至少一个可用模型；没有时状态行会提示，不影响续接与工具。
 - 项目总结一次最多 3 个项目（按最近活跃），避免一轮占用太久；整理一次每个作用域最多 120 条。
 - 网关钩子默认只有 1s 预算（`gatewayTimeoutMs` 可调）；内置查询通常毫秒级，app 后端冷启动可能超时，失败开放。

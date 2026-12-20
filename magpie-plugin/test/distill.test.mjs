@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import { createEmbeddedBackend } from '../lib/backend/embedded.mjs'
 import { workPath } from './helpers.mjs'
 
@@ -204,4 +205,193 @@ test('蒸馏设置：模型/范围/开关持久在 state 上', async (t) => {
   assert.equal(state.days, 30)
   assert.equal(state.autoDigest, true)
   assert.equal(state.models[0].id, 'test/model')
+})
+
+async function fakeGateway({ models = [], reply = () => ({}) } = {}) {
+  const requests = []
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => {
+      raw += chunk
+    })
+    req.on('end', () => {
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: models }))
+        return
+      }
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        let body = {}
+        try {
+          body = JSON.parse(raw)
+        } catch {
+          /* ignore malformed test request */
+        }
+        requests.push(body)
+        const out = reply(body, requests.length)
+        const status = out && typeof out === 'object' && Number.isInteger(out.status) ? out.status : 200
+        const payload = out && typeof out === 'object' && 'body' in out ? out.body : out
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(typeof payload === 'string' ? payload : JSON.stringify(payload))
+        return
+      }
+      res.writeHead(404).end()
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return {
+    base: `http://127.0.0.1:${server.address().port}`,
+    requests,
+    close: () => new Promise((resolve) => server.close(() => resolve()))
+  }
+}
+
+function gatewayReply(content, finishReason = 'stop') {
+  return { choices: [{ message: { content }, finish_reason: finishReason }] }
+}
+
+test('整理记忆：推理模型自动低推理 + 输出预算充足；截断/坏 JSON/不合约定报错不推进成功时间（#2616）', async (t) => {
+  let reply = gatewayReply('{"merge":[{"ids":[1,2', 'length')
+  const gateway = await fakeGateway({
+    models: [{ id: 'reasoning-model', reasoning: true, reasoning_levels: ['low', 'high'] }],
+    reply: () => reply
+  })
+  const backend = await createEmbeddedBackend({ memory: true, gateway: gateway.base })
+  t.after(async () => {
+    backend.close()
+    await gateway.close()
+  })
+  await backend.call('memory_write', { kind: 'fact', content: '登录先查 session 过期' })
+  await backend.call('memory_write', { kind: 'fact', content: '登录问题优先查 session 过期' })
+  await backend.ui.setDistill({ model: 'reasoning-model' })
+
+  // 1) finish_reason=length：明确报错，不推进 dreamt
+  backend.ui.runDream()
+  let state = await waitIdle(backend)
+  assert.match(state.dreamError, /finish_reason=length/)
+  assert.equal(state.dreamt, 0)
+  assert.equal(state.changes.length, 0)
+  assert.equal(gateway.requests.length, 1)
+  assert.equal(gateway.requests[0].model, 'reasoning-model')
+  assert.equal(gateway.requests[0].reasoning_effort, 'low')
+  assert.equal(gateway.requests[0].max_tokens, 4096)
+
+  // 2) 无 JSON：明确报错，不推进
+  reply = gatewayReply('看起来不像 JSON')
+  backend.ui.runDream()
+  state = await waitIdle(backend)
+  assert.match(state.dreamError, /无法解析为整理结果 JSON/)
+  assert.equal(state.dreamt, 0)
+  assert.equal(state.changes.length, 0)
+
+  // 3) 不符合约定：明确报错，不推进
+  reply = gatewayReply('{"merge":"oops"}')
+  backend.ui.runDream()
+  state = await waitIdle(backend)
+  assert.match(state.dreamError, /不符合约定/)
+  assert.equal(state.dreamt, 0)
+
+  // 4) 合法的 {} 才是无需修改：推进成功时间，不产生撤销记录
+  reply = gatewayReply('{}')
+  const before = Date.now()
+  backend.ui.runDream()
+  state = await waitIdle(backend)
+  assert.equal(state.dreamError, '')
+  assert.ok(state.dreamt >= before)
+  assert.equal(state.changes.length, 0)
+  assert.equal(gateway.requests.length, 4)
+  for (const request of gateway.requests) {
+    assert.equal(request.reasoning_effort, 'low')
+    assert.equal(request.max_tokens, 4096)
+  }
+})
+
+test('整理记忆：reasoningEffort / jsonMaxTokens 选项覆盖默认；非推理模型不传推理档位', async (t) => {
+  const gateway = await fakeGateway({
+    models: [
+      { id: 'reasoning-model', reasoning: true, reasoning_levels: ['low', 'high'] },
+      { id: 'plain-model', reasoning: false }
+    ],
+    reply: () => gatewayReply('{}')
+  })
+  const reasoning = await createEmbeddedBackend({
+    memory: true,
+    gateway: gateway.base,
+    reasoningEffort: 'high',
+    jsonMaxTokens: 2048
+  })
+  const plain = await createEmbeddedBackend({ memory: true, gateway: gateway.base })
+  t.after(async () => {
+    reasoning.close()
+    plain.close()
+    await gateway.close()
+  })
+  for (const backend of [reasoning, plain]) {
+    await backend.call('memory_write', { kind: 'fact', content: '记忆 A' })
+    await backend.call('memory_write', { kind: 'fact', content: '记忆 B' })
+  }
+
+  await reasoning.ui.setDistill({ model: 'reasoning-model' })
+  reasoning.ui.runDream()
+  let state = await waitIdle(reasoning)
+  assert.equal(state.dreamError, '')
+  assert.equal(gateway.requests[0].reasoning_effort, 'high')
+  assert.equal(gateway.requests[0].max_tokens, 2048)
+
+  await plain.ui.setDistill({ model: 'plain-model' })
+  plain.ui.runDream()
+  state = await waitIdle(plain)
+  assert.equal(state.dreamError, '')
+  assert.equal('reasoning_effort' in gateway.requests[1], false)
+  assert.equal(gateway.requests[1].max_tokens, 4096)
+})
+
+test('LLM：剥除 <think> 思考块 + reasoning_effort 被服务商拒绝时自动降级重试一次', async (t) => {
+  const gateway = await fakeGateway({
+    models: [{ id: 'thinking-model', reasoning: true, reasoning_levels: ['low', 'high'] }],
+    reply: (body) => {
+      if ('reasoning_effort' in body) {
+        return {
+          status: 400,
+          body: { error: { message: 'Unrecognized request argument supplied: reasoning_effort' } }
+        }
+      }
+      return gatewayReply(
+        '<think>先想一下，这两条可以合并成 pitfall</think>\n{"merge":[{"ids":[1,2],"text":"Windows 路径必须用正斜杠拼接链接","kind":"pitfall"}],"archive":[]}'
+      )
+    }
+  })
+  const backend = await createEmbeddedBackend({ memory: true, gateway: gateway.base })
+  t.after(async () => {
+    backend.close()
+    await gateway.close()
+  })
+  await backend.call('memory_write', { kind: 'pitfall', content: 'Windows 路径链接别用反斜杠' })
+  await backend.call('memory_write', { kind: 'fact', content: '文件链接用正斜杠' })
+  await backend.ui.setDistill({ model: 'thinking-model' })
+
+  backend.ui.runDream()
+  const state = await waitIdle(backend)
+  assert.equal(state.dreamError, '')
+  assert.equal(gateway.requests.length, 2, '第一次带 reasoning_effort 报 400，第二次自动去掉重发')
+  assert.equal(gateway.requests[0].reasoning_effort, 'low')
+  assert.equal('reasoning_effort' in gateway.requests[1], false)
+
+  const active = backend.ui.listMemories({ status: 'active' }).memories
+  assert.equal(active.length, 1)
+  assert.equal(active[0].kind, 'pitfall')
+  assert.equal(active[0].text, 'Windows 路径必须用正斜杠拼接链接')
+
+  // 被合并的旧行记录了 superseded_by；撤销后应清空 superseded_by 并恢复
+  const archived = backend.ui.listMemories({ status: 'archived' }).memories
+  assert.equal(archived.length, 2)
+  assert.ok(archived.every((m) => m.supersededBy === active[0].id))
+
+  const undone = backend.ui.undoDream()
+  assert.equal(undone.ok, true)
+  assert.equal(undone.restored, 2)
+  assert.equal(undone.removed, 1)
+  const restored = backend.ui.listMemories({ status: 'active' }).memories
+  assert.equal(restored.length, 2)
+  assert.ok(restored.every((m) => m.supersededBy == null))
 })

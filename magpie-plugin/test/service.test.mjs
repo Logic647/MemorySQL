@@ -10,8 +10,8 @@ test('页面服务：状态/项目/静态页/token/CORS/来源校验', async (t)
     memory_list_projects: () =>
       JSON.stringify([{ id: 1, name: 'Demo', path: 'H:/demo', sessions: 3, lastActive: 1700000000, digest: null }])
   })
-  const pagePort = 39000 + Math.floor(Math.random() * 500)
-  const svc = startService({ pagePort, port: fake.port, backend: 'app' })
+  // pagePort 0：由系统分配空闲端口，不和并行跑的其他测试抢端口（#2445）
+  const svc = startService({ pagePort: 0, port: fake.port, backend: 'app' })
   t.after(async () => {
     stopService()
     await fake.close()
@@ -19,7 +19,7 @@ test('页面服务：状态/项目/静态页/token/CORS/来源校验', async (t)
   resetEndpointCache()
 
   const port = await svc.ready
-  assert.equal(port, pagePort)
+  assert.ok(Number.isInteger(port) && port > 0)
   const base = `http://127.0.0.1:${port}`
 
   // 页面 HTML 注入 token（sandbox iframe 的 Origin 是 null，API 必须带它）
@@ -36,6 +36,11 @@ test('页面服务：状态/项目/静态页/token/CORS/来源校验', async (t)
   assert.match(html, /id="appImportPanel"[^>]*class="panel extras"/)
   assert.match(html, /id="appImportBody" class="extra-body" hidden/)
   assert.match(html, /id="guidePrompt"/)
+  // v0.9.0：L0 交接卡折叠面板、五段式核心/经验分段、无内联 script
+  assert.match(html, /id="handoffPanel"/)
+  assert.match(html, /data-tier="core"/)
+  assert.match(html, /data-tier="recall"/)
+  assert.ok(!/<script(?![^>]*\bsrc=)[^>]*>/i.test(html), 'UI HTML 不能含内联 <script>')
   const token = html.match(/name="memorysql-token" content="([^"]+)"/)?.[1]
   assert.ok(token && token.length >= 32)
   const auth = { 'x-memorysql-token': token }

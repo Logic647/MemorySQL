@@ -1273,3 +1273,93 @@ main.view {
     max-height: 52vh;
   }
 }
+
+/* --- 三层记忆标签、文件命中与 L0 工作台交接卡 --------------------------- */
+.tag.tier-core {
+  background: color-mix(in srgb, var(--ok) 15%, var(--panel));
+  color: var(--ok);
+  font-weight: 600;
+}
+.tag.tier-recall {
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.tag.pitfall {
+  background: color-mix(in srgb, var(--bad) 13%, var(--panel));
+  color: var(--bad);
+  font-weight: 600;
+}
+.hit-tag.artifact {
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel-2));
+  color: var(--text);
+}
+.handoff-body {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+}
+.handoff-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.handoff-top .hint {
+  margin: 0;
+}
+.handoff-form {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+}
+.handoff-list {
+  display: grid;
+  gap: 8px;
+}
+.handoff-card {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.handoff-card.expired {
+  opacity: 0.72;
+}
+.handoff-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.handoff-card-head .grow {
+  flex: 1;
+}
+.handoff-card-head button {
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  font-size: 11.5px;
+}
+.handoff-card-head button.danger {
+  border-color: color-mix(in srgb, var(--bad) 40%, var(--line));
+  color: var(--bad);
+}
+.handoff-card-head button.danger-fill {
+  border-color: var(--bad);
+  background: var(--bad);
+  color: #fff;
+}
+.handoff-field {
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.handoff-field.warn {
+  color: var(--bad);
+}

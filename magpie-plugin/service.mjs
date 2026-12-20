@@ -159,6 +159,7 @@ async function api(req, res, url, options, backendPromise) {
           ok: true,
           ...ui.listMemories({
             status: q.get('status'),
+            tier: q.get('tier'),
             scope: q.get('scope'),
             q: q.get('q'),
             limit: q.get('limit')
@@ -171,6 +172,10 @@ async function api(req, res, url, options, backendPromise) {
       if (!requireUi()) return
       return json(res, 200, ui.setMemoryStatus(body))
     }
+    if (url.pathname === '/api/memories/tier' && method === 'POST') {
+      if (!requireUi()) return
+      return json(res, 200, ui.setMemoryTier(body))
+    }
     if (url.pathname === '/api/memories/remove' && method === 'POST') {
       if (!requireUi()) return
       return json(res, 200, ui.removeMemories(body))
@@ -178,6 +183,23 @@ async function api(req, res, url, options, backendPromise) {
     if (url.pathname === '/api/memories/pin' && method === 'POST') {
       if (!requireUi()) return
       return json(res, 200, ui.pinMemory(body))
+    }
+    if (url.pathname === '/api/handoffs') {
+      if (!requireUi()) return
+      if (method === 'GET') {
+        return json(res, 200, {
+          ok: true,
+          ...ui.listHandoffs({
+            projectId: q.get('projectId'),
+            limit: clamp(q.get('limit'), 20, 1, 100)
+          })
+        })
+      }
+      return json(res, 200, ui.saveHandoff(body))
+    }
+    if (url.pathname === '/api/handoffs/remove' && method === 'POST') {
+      if (!requireUi()) return
+      return json(res, 200, ui.removeHandoff(body))
     }
     if (url.pathname === '/api/activity') {
       if (!requireUi()) return
@@ -302,6 +324,8 @@ async function api(req, res, url, options, backendPromise) {
       if (project) args.project = project
       if (cwd) args.cwd = cwd
       if (agent) args.agent = agent
+      const task = (q.get('task') ?? '').trim()
+      if (task) args.task = task
       const text = await backend.call('memory_get_context', args, { timeoutMs: 12_000 })
       return json(res, 200, { ok: true, text })
     }
@@ -318,6 +342,9 @@ async function api(req, res, url, options, backendPromise) {
       if (!Number.isFinite(id) || id <= 0) return json(res, 400, { ok: false, error: '缺少 id' })
       const args = { id }
       if (q.get('tail')) args.tail = clamp(q.get('tail'), 0, 0, 2000)
+      if (q.get('before_seq') != null && q.get('before_seq') !== '') {
+        args.before_seq = clamp(q.get('before_seq'), 0, 0, 10_000_000)
+      }
       if (q.get('full') === '1') args.full = true
       const text = await backend.call('memory_get_session', args, { timeoutMs: 12_000 })
       return json(res, 200, { ok: true, text })
@@ -328,8 +355,11 @@ async function api(req, res, url, options, backendPromise) {
   }
 }
 
-function createServer(port, options, backendPromise) {
+// bound.port 是真正 listen 到的端口：pagePort 为 0 时由系统分配，
+// Host/Origin 校验、CSP 和 CORS 都按它来。
+function createServer(bound, options, backendPromise) {
   return http.createServer((req, res) => {
+    const port = bound.port
     const host = String(req.headers.host ?? '')
     const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`])
     if (!allowedHosts.has(host) || !originAllowed(req, port)) {
@@ -395,9 +425,11 @@ function createServer(port, options, backendPromise) {
 export function startService(options = {}, backendPromise = null) {
   if (instance) return instance
   if (starting) return starting
-  const port = clamp(options.pagePort, DEFAULT_PORT, 1, 65535)
+  // 0 = 让系统分配一个空闲端口（测试用；ready resolve 实际端口）
+  const port = clamp(options.pagePort, DEFAULT_PORT, 0, 65535)
+  const bound = { port }
   const backend = backendPromise ?? getBackend(options)
-  const server = createServer(port, options, backend)
+  const server = createServer(bound, options, backend)
   let attempts = 0
   let settle
   const ready = new Promise((resolve, reject) => {
@@ -406,22 +438,34 @@ export function startService(options = {}, backendPromise = null) {
   // 调用方不一定消费 ready（index.mjs 就是 fire-and-forget）；失败在内部消化，
   // 否则会变成 unhandled rejection。
   ready.catch(() => {})
-  starting = { port, ready, server }
+  const current = { port, ready, server, stopped: false }
+  starting = current
 
   const onListening = () => {
     server.off('error', onError)
     server.off('listening', onListening)
-    instance = { port, server, ready }
-    starting = null
-    settle.resolve(port)
-    console.log(`[memorysql] page service on http://127.0.0.1:${port}`)
+    if (current.stopped) {
+      try {
+        server.close()
+      } catch {
+        /* already closed */
+      }
+      settle.resolve(0)
+      return
+    }
+    bound.port = server.address()?.port ?? port
+    instance = { port: bound.port, server, ready }
+    if (starting === current) starting = null
+    settle.resolve(bound.port)
+    console.log(`[memorysql] page service on http://127.0.0.1:${bound.port}`)
   }
   const onError = (err) => {
     // 端口被上一个宿主占用：后台重试。监听器只挂一份（过去每次重试都加
     // 一个 listening 监听，重试 20 次会触发 MaxListenersExceededWarning）。
-    if (err?.code === 'EADDRINUSE' && attempts < 20) {
+    if (!current.stopped && err?.code === 'EADDRINUSE' && attempts < 20) {
       attempts += 1
       setTimeout(() => {
+        if (current.stopped) return
         try {
           server.listen(port, '127.0.0.1')
         } catch (retryErr) {
@@ -432,23 +476,27 @@ export function startService(options = {}, backendPromise = null) {
     }
     server.off('error', onError)
     server.off('listening', onListening)
-    console.error('[memorysql] page service failed:', err?.message ?? err)
-    starting = null
+    if (!current.stopped) console.error('[memorysql] page service failed:', err?.message ?? err)
+    if (starting === current) starting = null
     settle.reject(err)
   }
   server.on('error', onError)
   server.on('listening', onListening)
   server.listen(port, '127.0.0.1')
-  return starting
+  return current
 }
 
 export function stopService() {
-  if (instance?.server) {
-    try {
-      instance.server.close()
-    } catch {
-      /* already closed */
+  if (starting) starting.stopped = true
+  for (const target of [instance, starting]) {
+    if (target?.server) {
+      try {
+        target.server.close()
+      } catch {
+        /* already closed */
+      }
     }
   }
   instance = null
+  starting = null
 }
