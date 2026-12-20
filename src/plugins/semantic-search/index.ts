@@ -284,6 +284,7 @@ const plugin: MemorySQLPlugin = {
     }
     ctx.events.on('ingest:result', schedule)
     ctx.events.on('sessions:changed', schedule)
+    ctx.events.on('memories:changed', schedule)
 
     ctx.ipc.handle('status', async (): Promise<SemanticStatus> => {
       if (!core) {

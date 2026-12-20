@@ -114,15 +114,41 @@ const plugin: MemorySQLPlugin = {
           })
         }
       }
+      const hasMemV11 = (
+        ctx.db.sqlite.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>
+      ).some((c) => c.name === 'memory_uid')
+      const hasHandoffs = Boolean(
+        ctx.db.sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_handoffs'").get()
+      )
+      // 记忆导出包含 deleted = 1 墓碑(updated_at > since),让跨设备删除能够安全传播且防旧包复活
       const memories = ctx.db.sqlite
         .prepare(
-          `SELECT m.kind, m.content, m.source, m.status, m.locked, m.scope, m.agent_type,
-                  p.path AS project_path, p.name AS project_name, m.updated_at, m.device_id
-             FROM memories m
-             LEFT JOIN projects p ON p.id = m.project_id
-            WHERE m.updated_at > ? AND m.deleted = 0`
+          hasMemV11
+            ? `SELECT m.memory_uid, m.kind, m.content, m.source, m.status, m.locked, m.scope,
+                      m.tier, m.topic_key, m.deleted, m.agent_type,
+                      p.path AS project_path, p.name AS project_name, m.updated_at, m.device_id
+                 FROM memories m
+                 LEFT JOIN projects p ON p.id = m.project_id
+                WHERE m.updated_at > ?`
+            : `SELECT m.kind, m.content, m.source, m.status, m.locked, m.scope, m.deleted, m.agent_type,
+                      p.path AS project_path, p.name AS project_name, m.updated_at, m.device_id
+                 FROM memories m
+                 LEFT JOIN projects p ON p.id = m.project_id
+                WHERE m.updated_at > ?`
         )
         .all(since) as SyncBundle['memories']
+      const handoffs = hasHandoffs
+        ? (ctx.db.sqlite
+            .prepare(
+              `SELECT h.handoff_uid, p.path AS project_path, p.name AS project_name,
+                      h.project_hint, h.done, h.next_steps, h.blockers, h.touched_files,
+                      h.agent_type, h.source, h.created_at, h.updated_at, h.device_id, h.deleted
+                 FROM project_handoffs h
+                 LEFT JOIN projects p ON p.id = h.project_id
+                WHERE h.updated_at > ?`
+            )
+            .all(since) as NonNullable<SyncBundle['handoffs']>)
+        : []
       const projects = ctx.db.sqlite
         .prepare(
           `SELECT path, name, tech_stack, updated_at FROM projects WHERE updated_at > ? AND deleted = 0`
@@ -136,6 +162,7 @@ const plugin: MemorySQLPlugin = {
         sessions,
         messages,
         memories,
+        handoffs,
         projects
       }
       const bundleName = `bundle-${Date.now()}.json`

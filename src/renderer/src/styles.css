@@ -495,6 +495,112 @@ select option { background: var(--msql-bg-solid); color: var(--msql-fg); }
 }
 .mem-project-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
 
+/* ---------- 分层记忆标签 / L0 交接卡 / 整理记录抽屉 ---------- */
+.mem-toolbar-tabs {
+  display: flex; align-items: center; gap: 6px; padding: 0 18px 10px; flex-wrap: wrap;
+}
+.tier-tab {
+  padding: 4px 10px; border-radius: 999px; font-size: var(--msql-fs-xs); cursor: pointer;
+  background: var(--msql-surface-subtle); color: var(--msql-fg-muted);
+  border: 1px solid var(--msql-glass-border);
+  transition: all var(--msql-t-fast) var(--msql-ease);
+}
+.tier-tab:hover { color: var(--msql-fg); border-color: var(--msql-glass-border-strong); }
+.tier-tab.active {
+  background: var(--msql-accent-soft); color: var(--msql-accent-fg);
+  border-color: color-mix(in srgb, var(--msql-accent) 40%, transparent);
+  font-weight: 600;
+}
+.tier-pill {
+  font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--msql-glass-border);
+}
+.tier-pill.core {
+  color: var(--msql-success);
+  background: color-mix(in srgb, var(--msql-success) 10%, transparent);
+  border-color: color-mix(in srgb, var(--msql-success) 35%, transparent);
+}
+.tier-pill.recall {
+  color: var(--msql-fg-muted);
+  background: var(--msql-surface-subtle);
+}
+.topic-tag {
+  font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 6px; border-radius: 4px;
+  color: var(--msql-accent-fg-dim);
+  background: color-mix(in srgb, var(--msql-accent) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--msql-accent) 22%, transparent);
+}
+.superseded-tag {
+  font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 6px; border-radius: 4px;
+  color: var(--msql-warning-fg);
+  background: color-mix(in srgb, var(--msql-warning) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--msql-warning) 30%, transparent);
+}
+.mem-edit input[type='text'] {
+  padding: 5px 9px; border-radius: var(--msql-radius-sm); background: var(--msql-input-bg-soft);
+  border: 1px solid var(--msql-glass-border); color: var(--msql-fg); font-family: inherit; font-size: var(--msql-fs-sm);
+}
+
+/* L0 工作台交接卡 */
+.handoff-section {
+  margin: 0 18px 12px; padding: 10px 12px; border-radius: var(--msql-radius-md);
+  background: color-mix(in srgb, var(--msql-accent) 5%, var(--msql-glass-soft));
+  border: 1px solid color-mix(in srgb, var(--msql-accent) 24%, var(--msql-glass-border));
+}
+.handoff-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;
+}
+.handoff-title {
+  font-size: var(--msql-fs-sm); font-weight: 600; color: var(--msql-accent-fg);
+}
+.handoff-sub { font-size: var(--msql-fs-xs); color: var(--msql-fg-dim); }
+.handoff-list { display: flex; flex-direction: column; gap: 8px; }
+.handoff-card {
+  padding: 9px 11px; border-radius: var(--msql-radius-sm);
+  background: var(--msql-glass-soft); border: 1px solid var(--msql-glass-border);
+}
+.handoff-card.stale { opacity: 0.65; }
+.handoff-card-top {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;
+  font-size: var(--msql-fs-xs); color: var(--msql-fg-dim);
+}
+.handoff-badge {
+  font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 6px; border-radius: 999px;
+}
+.handoff-badge.fresh {
+  color: var(--msql-success);
+  background: color-mix(in srgb, var(--msql-success) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--msql-success) 32%, transparent);
+}
+.handoff-badge.stale {
+  color: var(--msql-fg-dim);
+  background: var(--msql-surface-subtle);
+  border: 1px solid var(--msql-glass-border);
+}
+.handoff-field { font-size: var(--msql-fs-sm); line-height: 1.55; margin: 3px 0; color: var(--msql-fg); white-space: pre-wrap; }
+.handoff-field strong { color: var(--msql-fg-muted); font-weight: 600; margin-right: 4px; }
+.handoff-files { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
+.handoff-file {
+  font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 6px; border-radius: 4px;
+  background: var(--msql-input-bg); color: var(--msql-fg-muted);
+  border: 1px solid var(--msql-glass-border);
+}
+
+/* 整理记录（可撤销）面板 */
+.batch-panel {
+  margin: 0 18px 12px; padding: 10px 12px; border-radius: var(--msql-radius-md);
+  background: var(--msql-glass-soft); border: 1px solid var(--msql-glass-border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.batch-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 7px 9px; border-radius: var(--msql-radius-sm);
+  background: var(--msql-surface-subtle); border: 1px solid var(--msql-border-faint);
+  font-size: var(--msql-fs-xs); color: var(--msql-fg-muted);
+}
+.batch-row.reverted { opacity: 0.55; }
+.batch-stats { font-family: var(--msql-font-mono); color: var(--msql-fg); }
+
 /* (笔记与知识图谱已下线 —— 相关的 notes-* / graph-* 样式随之移除) */
 
 /* ---------- settings ---------- */

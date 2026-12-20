@@ -429,17 +429,18 @@ footer .beian img{width:20px;height:auto;flex:none}
 
   <section id="mcp">
     <div class="wrap">
-      <h2 class="reveal">8 个工具,连接即续接</h2>
+      <h2 class="reveal">9 个工具,连接即续接</h2>
       <p class="sub reveal" style="--d:.06s">本机端点 <code>http://127.0.0.1:8642/mcp</code>,仅绑 127.0.0.1;对外暴露可在设置中随时关闭。</p>
       <div class="tools reveal">
-        <div class="tool"><span class="n">memory_get_context</span><span class="d">续接包:画像 + 记忆 + 项目 + 最近会话 + 上一棒摘要</span></div>
-        <div class="tool"><span class="n">memory_get_project_brief</span><span class="d">项目交接简报,有滚动总结时置顶引用</span></div>
+        <div class="tool"><span class="n">memory_get_context</span><span class="d">三层续接包:L0 交接卡 + L1 核心记忆 + L2 按任务召回</span></div>
+        <div class="tool"><span class="n">memory_get_project_brief</span><span class="d">项目交接简报,置顶 L0 交接卡与滚动总结</span></div>
         <div class="tool"><span class="n">memory_get_project_digest</span><span class="d">项目滚动总结:摘要 + 待办 + 决策 + 覆盖范围</span></div>
         <div class="tool"><span class="n">memory_list_sessions</span><span class="d">会话枚举,按项目 / agent / 时间过滤</span></div>
         <div class="tool"><span class="n">memory_get_session</span><span class="d">完整消息时间线回读,full 模式去截断</span></div>
-        <div class="tool"><span class="n">memory_search</span><span class="d">全文检索会话 / 消息 / 记忆 + 本地语义补足</span></div>
-        <div class="tool"><span class="n">memory_write</span><span class="d">写入长期记忆,带 agent 归因、标签、去重</span></div>
-        <div class="tool"><span class="n">memory_log_progress</span><span class="d">收工汇报 → 候选记忆 → 交接简报可见</span></div>
+        <div class="tool"><span class="n">memory_search</span><span class="d">FTS5 + 本地向量 RRF 混合检索 + 会话触达文件索引</span></div>
+        <div class="tool"><span class="n">memory_write</span><span class="d">写入分层长期记忆,支持踩坑规程与 topic_key 取代链</span></div>
+        <div class="tool"><span class="n">memory_manage</span><span class="d">演进更新、归档恢复、置顶核心或移回经验库</span></div>
+        <div class="tool"><span class="n">memory_log_progress</span><span class="d">写入 L0 工作台交接卡,7 天内续接置顶可见</span></div>
       </div>
     </div>
   </section>

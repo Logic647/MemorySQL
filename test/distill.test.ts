@@ -1,85 +1,95 @@
 import { describe, expect, it } from 'vitest'
-import { distill } from '../src/plugins/memory-core/distill'
+import {
+  classifyToolAction,
+  extractArtifactsFromMessages,
+  normalizeArtifactPath,
+  normalizeTopicKey,
+  rrfFuse
+} from '../src/plugins/core-schema/artifacts'
 import type { RawMessage } from '../src/shared/types'
 
-const msg = (role: 'user' | 'assistant', content: string): RawMessage => ({ role, content })
-
-describe('memory distill (规则提炼)', () => {
-  it('extracts decision sentences from user messages', () => {
-    const out = distill('codex', 1, [
-      msg('user', '我们决定用 SQLite 做存储,不再用 JSON 文件。'),
-      msg('assistant', '好的。')
-    ])
-    expect(out.some((c) => c.kind === 'decision' && c.content.includes('SQLite'))).toBe(true)
+describe('core-schema artifacts / topic_key / RRF (确定性工程信号)', () => {
+  it('classifyToolAction distinguishes write/edit/read/touch', () => {
+    expect(classifyToolAction('write_to_file')).toBe('write')
+    expect(classifyToolAction('edit_file')).toBe('edit')
+    expect(classifyToolAction('replace_file_content')).toBe('edit')
+    expect(classifyToolAction('read_file')).toBe('read')
+    expect(classifyToolAction('run_command')).toBe('touch')
   })
 
-  it('extracts preference sentences with 记住/以后', () => {
-    const out = distill('hermes', 2, [
-      msg('user', '记住:以后所有提交都用 conventional commits 格式。'),
-      msg('assistant', '明白。')
-    ])
-    expect(out.some((c) => c.kind === 'preference' && c.content.includes('conventional'))).toBe(true)
+  it('normalizeArtifactPath normalizes separators, decodes file:// URIs, and rejects noise', () => {
+    expect(normalizeArtifactPath('h:/桌面/MemorySQL/src/main/index.ts')).toEqual({
+      path: 'h:\\桌面\\MemorySQL\\src\\main\\index.ts',
+      basename: 'index.ts'
+    })
+    expect(normalizeArtifactPath('file:///C:/demo/src/app.ts')).toEqual({
+      path: 'C:\\demo\\src\\app.ts',
+      basename: 'app.ts'
+    })
+    expect(normalizeArtifactPath('src/plugins/core-schema/mcp-tools.ts')).toEqual({
+      path: 'src/plugins/core-schema/mcp-tools.ts',
+      basename: 'mcp-tools.ts'
+    })
+    expect(normalizeArtifactPath('https://example.com/a/b.ts')).toBeNull()
+    expect(normalizeArtifactPath('node_modules/vitest/index.js')).toBeNull()
+    expect(normalizeArtifactPath('.git/HEAD')).toBeNull()
+    expect(normalizeArtifactPath('src')).toBeNull()
   })
 
-  it('generates a terse-style persona when user messages are mostly short', () => {
-    const msgs: RawMessage[] = []
-    for (let i = 0; i < 6; i++) {
-      msgs.push(msg('user', '继续'), msg('assistant', '好,我继续推进当前任务并汇报进展。'))
-    }
-    const out = distill('zcode', 3, msgs)
-    expect(out.some((c) => c.kind === 'persona' && c.content.includes('极简指令'))).toBe(true)
-  })
-
-  it('does not fire the persona rule for few messages', () => {
-    const out = distill('codex', 4, [msg('user', '继续'), msg('assistant', '好')])
-    expect(out.some((c) => c.kind === 'persona')).toBe(false)
-  })
-
-  it('caps at 3 candidates per session and dedupes', () => {
+  it('extractArtifactsFromMessages extracts paths from tool calls and keeps highest-priority action', () => {
     const msgs: RawMessage[] = [
-      msg('user', '记住:用 pnpm。记住:用 pnpm。决定:用 vite。以后都写 TS 严格模式。再来一条决定:用 vitest。最后:记住部署用 pm2。')
+      {
+        role: 'tool',
+        toolName: 'read_file',
+        content: '{"Path":"h:/桌面/MemorySQL/src/plugins/core-schema/migrations.ts"}'
+      },
+      {
+        role: 'tool',
+        toolName: 'edit_file',
+        content: '{"Path":"h:/桌面/MemorySQL/src/plugins/core-schema/migrations.ts","Target":"v10"}'
+      },
+      {
+        role: 'tool',
+        toolName: 'write_file',
+        content: '{"Path":"h:/桌面/MemorySQL/src/plugins/core-schema/artifacts.ts"}'
+      },
+      {
+        role: 'tool',
+        toolName: 'custom_tool',
+        content: 'file_path="src/renderer/src/MemoriesView.tsx"'
+      }
     ]
-    const out = distill('codex', 5, msgs)
-    expect(out.length).toBeLessThanOrEqual(3)
-    const contents = new Set(out.map((c) => c.content))
-    expect(contents.size).toBe(out.length)
+    const out = extractArtifactsFromMessages(msgs)
+    const byBase = new Map(out.map((a) => [a.basename, a]))
+    expect(byBase.get('migrations.ts')?.action).toBe('edit')
+    expect(byBase.get('artifacts.ts')?.action).toBe('write')
+    expect(byBase.get('MemoriesView.tsx')?.action).toBe('touch')
   })
 
-  it('ignores assistant-only conversations', () => {
-    const out = distill('hermes', 6, [msg('assistant', '记住这个结果:一切正常。')])
-    expect(out).toHaveLength(0)
-  })
-
-  /**
-   * 真实误报(memories #25,distill:zcode:64):「…新增一个极简插件需要哪些文件…」
-   * 里的「极简」是插件定语,被当成风格偏好写进全局记忆,污染每一份项目简报。
-   */
-  it('问句里的风格词不算偏好', () => {
-    const out = distill('zcode', 9, [
-      msg('user', 'json 的格式与 requires 依赖图,新增一个极简插件(如 core-launcher)需要哪些文件,参考 spotlight 相关插件的 manifest。')
+  it('ignores non-tool user/assistant chatter without extracting phantom artifacts', () => {
+    const out = extractArtifactsFromMessages([
+      { role: 'user', content: '我们决定用 SQLite 存数据，参考 docs/architecture.md' },
+      { role: 'assistant', content: '好的，我稍后检查 README.md。' }
     ])
     expect(out).toHaveLength(0)
   })
 
-  /**
-   * harness 注入的系统文本在库里也是 user 角色(2026-11-22 真库实测):不滤掉的话
-   * ①英文噪声误中 don't/remember 信号词 ②users 被撑大、短句画像失真
-   */
-  it('harness 噪声不参与提炼:不产候选、不进画像比例', () => {
-    const noise = [
-      '# Environment\nYou have been invoked in the following environment: \n - Primary working directory: C:\\',
-      "The TodoWrite tool hasn't been used recently. If you are working on tasks that would benefit from TodoWrite, remember to use it. Don't repeat tracked items.",
-      '<task-notification>\n<task-id>exec_x</task-id>\n<status>failed</status>\n</task-notification>',
-      '<total_tokens>15000000 tokens left</total_tokens>'
-    ]
-    const msgs: RawMessage[] = []
-    for (const n of noise) msgs.push(msg('user', n), msg('assistant', '好的,继续。'))
-    const out = distill('zcode', 7, msgs)
-    expect(out).toHaveLength(0)
-    // 噪声不进分母:6 条噪声 + 5 条真短句(占比 5/5=100%)→ 画像规则照常触发
-    const mixed: RawMessage[] = noise.flatMap((n) => [msg('user', n), msg('assistant', '好')])
-    for (let i = 0; i < 5; i++) mixed.push(msg('user', '继续'), msg('assistant', '继续推进并汇报。'))
-    const out2 = distill('zcode', 8, mixed)
-    expect(out2.some((c) => c.kind === 'persona' && c.content.includes('极简指令'))).toBe(true)
+  it('normalizeTopicKey sanitizes and lowercases keys', () => {
+    expect(normalizeTopicKey('  Build / Mac-Sign  ')).toBe('build/mac-sign')
+    expect(normalizeTopicKey('db.migration_v11')).toBe('db.migration_v11')
+    expect(normalizeTopicKey('   ')).toBeNull()
+    expect(normalizeTopicKey(null)).toBeNull()
+  })
+
+  it('rrfFuse rewards items appearing in both lexical and semantic rankings and filters noise', () => {
+    const fused = rrfFuse(
+      [
+        { items: ['a', 'b', 'c'], weight: 1 },
+        { items: ['b', 'd', 'a'], weight: 1 }
+      ],
+      (x) => x
+    )
+    expect(fused.slice(0, 2).map((x) => x.item).sort()).toEqual(['a', 'b'])
+    expect(fused[0].score).toBeGreaterThan(fused[2].score)
   })
 })

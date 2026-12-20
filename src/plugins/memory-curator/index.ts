@@ -1,4 +1,5 @@
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
+import { firstRealUserMessage } from '../../shared/harness-noise'
 import {
   applyCuration,
   buildGlobalCurationPrompt,
@@ -7,6 +8,8 @@ import {
   parseGlobalOpsDetailed,
   parseProjectOpsDetailed,
   projectSystemPrompt,
+  stripThinkTags,
+  undoCurationBatch,
   type CuratorMemoryRow,
   type CuratorOp,
   type ParsedOps,
@@ -21,19 +24,21 @@ interface RefineService {
 }
 
 const CURATOR_TIMEOUT_MS = 120_000
-// 整理是后台任务:模型慢/本地反代偶发断连时,重试一次的代价远小于
-// 用户第二天在设置页看到「上次失败: This operation was aborted」。
+
 const isTransientLlmError = (err: unknown): boolean => {
   const msg = String(err instanceof Error ? err.message : err)
-  // 截断不是网络抖动:上限没变,重试只会再烧一次 token、拿到同样的半截结果
   if (/截断/.test(msg)) return false
   return /aborted|abort|timeout|timed out|ECONN|fetch failed|network|socket|429|5\d\d/i.test(msg)
 }
 
-// 模型有时不按 JSON 输出,而是回一句「没有需要变更的记忆」。这不是失败。
-const looksLikeNoChange = (text: string): boolean => {
-  const t = text.replace(/```[\s\S]*?```/g, ' ').trim()
-  if (!t) return false
+/**
+ * 识别模型未按 JSON 输出但明确表示「无需变更」的纯短句回包。
+ * 先剥离 `<think>` 思考块,并拒绝包含 `{`/`[`(半截 JSON)或超过 120 字的长文。
+ */
+export const looksLikeNoChange = (text: string): boolean => {
+  const t = stripThinkTags(text).replace(/```[\s\S]*?```/g, ' ').trim()
+  if (!t || t.length > 120) return false
+  if (t.includes('{') || t.includes('[')) return false
   return /(没有|暂无|无需|不需要).{0,16}(变更|更新|新增|整理|记忆)/.test(t) || /(无变更|无需变更|没有变更)/.test(t)
 }
 
@@ -49,18 +54,17 @@ const GLOBAL_STATE_ID = 0
 const plugin: MemorySQLPlugin = {
   manifest: {
     id: 'memory-curator',
-    name: 'Memory Curator (digest → project/global memories)',
-    version: '0.1.0',
-    // project-digest must init first: it emits `digest:completed`, the curator's
-    // primary trigger. core-schema provides the memories tables.
+    name: 'Memory Consolidator (分层记忆自动整理 + 批次撤销)',
+    version: '0.2.0',
     requires: ['core-schema', 'project-digest']
   },
 
   init(ctx) {
     ctx.db.migrate(CURATOR_MIGRATIONS)
     const sqlite = ctx.db.sqlite
-    // 自动整理产出的记忆也要带真实设备 id(同步时区分来源)。宿主的服务可能
-    // 不存在(单测/精简宿主)—— 退回 'local' 保持旧语义,不因取 id 失败而禁用插件。
+    let stopped = false
+    let startupTimer: ReturnType<typeof setTimeout> | null = null
+
     const deviceId = (() => {
       try {
         return ctx.services.use<{ get(): string }>('device-id').get()
@@ -68,11 +72,17 @@ const plugin: MemorySQLPlugin = {
         return 'local'
       }
     })()
-    // 上次进程被杀时可能留下 running 状态;状态表只是展示用,启动时归位
+
     sqlite.prepare("UPDATE memory_curation_state SET status = 'idle' WHERE status = 'running'").run()
 
-    // ctx.settings 会自动加 `memory-curator:` 前缀 —— 这里只能写裸键,
-    // 写成 memory-curator:enabled 会变成双前缀、设置页永远读不到。
+    const memCols = new Set(
+      (sqlite.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).map((c) => c.name)
+    )
+    const hasTier = memCols.has('tier')
+    const hasBatchTables = Boolean(
+      sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_curation_batches'").get()
+    )
+
     const enabled = (): boolean => ctx.settings.get<boolean>('enabled', true)
     const maxProject = (): number =>
       Math.min(200, Math.max(10, Number(ctx.settings.get('maxProject', 80)) || 80))
@@ -80,8 +90,7 @@ const plugin: MemorySQLPlugin = {
       Math.min(100, Math.max(10, Number(ctx.settings.get('maxGlobal', 40)) || 40))
     const globalEveryHours = (): number =>
       Math.min(720, Math.max(1, Number(ctx.settings.get('globalEveryHours', 24)) || 24))
-    // 跨插件读不到对方命名空间下的设置,只能问 project-digest 自己的 status。
-    // 事件触发时已经隐含「总结刚跑完」,这里只用于启动补跑与 UI 展示。
+
     const isDigestEnabled = async (): Promise<boolean> => {
       try {
         const s = (await ctx.ipc.call('project-digest:status')) as { enabled?: boolean }
@@ -99,12 +108,6 @@ const plugin: MemorySQLPlugin = {
       }
     }
 
-    /**
-     * 调 LLM 并解析成记忆操作。两层容错:
-     * 1) 超时/断连(abort、ECONNRESET 等)重试一次;
-     * 2) 输出不是 JSON(常见于模型回了「没有需要变更的记忆」或加了长解释)时:
-     *    先识别"无变更"话术按成功处理,否则用更严格的 system 再问一次。
-     */
     const requestOps = async (
       refine: RefineService,
       prompt: string,
@@ -115,8 +118,6 @@ const plugin: MemorySQLPlugin = {
     ): Promise<CuratorOp[]> => {
       const call = async (sys: string): Promise<string> => {
         const run = (): Promise<string> =>
-          // 提示词里的用户文本已在 curate.ts 里**逐字段**脱敏;不再对整段
-          // JSON 做 redact —— 那会把 `token: \"…\"` 连同 JSON 结构一起吃掉
           refine.refine(prompt, {
             system: sys,
             maxTokens,
@@ -133,25 +134,22 @@ const plugin: MemorySQLPlugin = {
       }
       const strict =
         system +
-        '\n\n上一次输出无法解析。请只输出一个 JSON 对象,第一个字符必须是 {,最后一个必须是 },不要任何解释或代码块。'
-      /**
-       * 三种「ops 为空」必须区分:
-       *  - `{"project":[]}`            → 真的没有需要变更的记忆 ✔
-       *  - 数组非空但条目全被校验丢弃(kind 写成 profile/note、id 不在允许集)
-       *    → 解析失败,要重问;过去当成「无变更」还记成成功,顺手 retire 掉旧候选,
-       *    项目记忆净减少
-       *  - 不是 JSON / 是「没有需要变更」话术 → 后者按成功;解析不了的半截 JSON 不算(见 evaluate)
-       */
+        '\n\n上一次输出无法解析。请只输出一个 JSON 对象,第一个字符必须是 {,最后一个必须是 },不要思考块、解释或代码块。'
       const evaluate = (t: string): { ok: boolean; ops: CuratorOp[] } => {
         const r = parse(t)
         if (r.ops.length > 0) return { ok: true, ops: r.ops }
         if (r.rawCount > 0) return { ok: false, ops: [] }
-        // 只有「没有需要变更」的话术算无变更。**含 `"project":` 却解析不了的半截 JSON
-        // 不算** —— 以前这里按无变更记成功:推理型模型的输出被 token 上限截断在
-        // `{"project": [` 之后,整理「成功」、水位推进、旧候选被 retire,而模型本来要做的
-        // 变更全丢了(magpie 插件 issue #2616 的同一类问题)。截断现在由 llm-refine
-        // 直接抛错;这里兜住 finish_reason 正常但 JSON 仍然残缺的情况:重问,再不行报错。
         if (looksLikeNoChange(t)) return { ok: true, ops: [] }
+        // Distinguish explicit empty JSON array `{"project":[]}` from malformed text
+        const stripped = stripThinkTags(t).replace(/```json|```/gi, '').trim()
+        try {
+          const parsed = JSON.parse(stripped) as Record<string, unknown>
+          if (Array.isArray(parsed[key]) && (parsed[key] as unknown[]).length === 0) {
+            return { ok: true, ops: [] }
+          }
+        } catch {
+          /* fall through */
+        }
         return { ok: false, ops: [] }
       }
       let text = await call(system)
@@ -172,30 +170,69 @@ const plugin: MemorySQLPlugin = {
       `SELECT id, name, path, tech_stack AS techStack FROM projects WHERE id = ? AND deleted = 0`
     )
     const stmtLatestDigest = sqlite.prepare(
-      `SELECT id, summary, recent, todos, decisions, created_at
+      `SELECT id, summary, recent, todos, decisions, model, created_at
          FROM project_digests
         WHERE project_id = ? AND deleted = 0
-        ORDER BY created_at DESC LIMIT 1`
+        ORDER BY created_at DESC, id DESC LIMIT 1`
     )
-    const loadLatestDigest = (projectId: number): unknown => {
+    const loadLatestDigest = (projectId: number): {
+      id: number
+      summary: string
+      recent: string
+      todos: string
+      decisions: string
+      model: string
+      created_at: number
+    } | undefined => {
       try {
-        return stmtLatestDigest.get(projectId)
+        return stmtLatestDigest.get(projectId) as ReturnType<typeof loadLatestDigest>
       } catch {
-        // 老库/禁用中的 project-digest 可能是 v2(无 recent 列):退到不带 recent 的读法
         try {
           const row = sqlite
             .prepare(
-              `SELECT id, summary, todos, decisions, created_at
+              `SELECT id, summary, todos, decisions, model, created_at
                  FROM project_digests WHERE project_id = ? AND deleted = 0
-                 ORDER BY created_at DESC LIMIT 1`
+                 ORDER BY created_at DESC, id DESC LIMIT 1`
             )
             .get(projectId) as Record<string, unknown> | undefined
-          return row ? { ...row, recent: '' } : undefined
+          return row ? ({ ...row, recent: '' } as ReturnType<typeof loadLatestDigest>) : undefined
         } catch {
           return undefined
         }
       }
     }
+
+    /** 当最新 digest 是 rules 降级版(只有标题无对话正文)时,抽最近 10 场主会话的首尾对话作整理素材 */
+    const loadRecentSessionSnippets = (projectId: number, sinceMs: number | null): string[] => {
+      const sinceSec = sinceMs ? Math.floor(sinceMs / 1000) : 0
+      const sessions = sqlite
+        .prepare(
+          `SELECT id, title, summary FROM sessions
+            WHERE project_id = ? AND deleted = 0 AND is_subagent = 0
+              AND COALESCE(last_message_at, started_at, updated_at / 1000) >= ?
+            ORDER BY COALESCE(last_message_at, started_at, 0) DESC, id DESC LIMIT 10`
+        )
+        .all(projectId, sinceSec) as Array<{ id: number; title: string | null; summary: string | null }>
+      const snippets: string[] = []
+      const stmtMsgs = sqlite.prepare(
+        `SELECT role, content FROM session_messages
+          WHERE session_id = ? AND deleted = 0 AND role IN ('user', 'assistant')
+          ORDER BY seq ASC LIMIT 40`
+      )
+      for (const s of sessions) {
+        const msgs = stmtMsgs.all(s.id) as Array<{ role: 'user' | 'assistant'; content: string }>
+        const firstUser = firstRealUserMessage(msgs)
+        const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant')?.content
+        const pieces = [
+          `会话#${s.id}「${s.title ?? '无标题'}」`,
+          firstUser ? `诉求: ${firstUser.replace(/\s+/g, ' ').trim().slice(0, 140)}` : '',
+          lastAssistant ? `结论: ${lastAssistant.replace(/\s+/g, ' ').trim().slice(0, 160)}` : ''
+        ].filter(Boolean)
+        if (pieces.length > 1) snippets.push(pieces.join(' | '))
+      }
+      return snippets
+    }
+
     const stmtState = sqlite.prepare(`SELECT * FROM memory_curation_state WHERE project_id = ?`)
     const stmtUpsertState = sqlite.prepare(
       `INSERT INTO memory_curation_state (project_id, last_digest_id, last_run_at, last_error, status, updated_at)
@@ -207,31 +244,35 @@ const plugin: MemorySQLPlugin = {
          status = excluded.status,
          updated_at = excluded.updated_at`
     )
+    const tierCols = hasTier ? 'tier, topic_key,' : `'recall' AS tier, NULL AS topic_key,`
     const stmtProjectMemories = sqlite.prepare(
-      `SELECT id, kind, content, locked, confidence, updated_at, access_count, last_access_at
+      `SELECT id, kind, content, locked, ${tierCols} confidence, updated_at, access_count, last_access_at
          FROM memories
         WHERE deleted = 0 AND status = 'active' AND scope = 'project' AND project_id = ?
-        ORDER BY kind, updated_at DESC LIMIT 120`
+        ORDER BY CASE WHEN ${hasTier ? "tier = 'core'" : '1=1'} THEN 0 ELSE 1 END,
+                 kind, updated_at DESC LIMIT 120`
     )
     const stmtGlobalMemories = sqlite.prepare(
-      `SELECT id, kind, content, locked, confidence, updated_at, access_count, last_access_at
+      `SELECT id, kind, content, locked, ${tierCols} confidence, updated_at, access_count, last_access_at
          FROM memories
         WHERE deleted = 0 AND status = 'active' AND scope = 'global'
-        ORDER BY kind, updated_at DESC LIMIT 80`
+        ORDER BY CASE WHEN ${hasTier ? "tier = 'core'" : '1=1'} THEN 0 ELSE 1 END,
+                 kind, updated_at DESC LIMIT 80`
     )
     const stmtAllProjectMemories = sqlite.prepare(
-      `SELECT m.id, m.kind, m.content, m.locked, m.confidence, m.updated_at,
-              m.access_count, m.last_access_at, p.name AS projectName
+      `SELECT m.id, m.kind, m.content, m.locked, ${hasTier ? 'm.tier, m.topic_key,' : `'recall' AS tier, NULL AS topic_key,`}
+              m.confidence, m.updated_at, m.access_count, m.last_access_at, p.name AS projectName
          FROM memories m
          JOIN projects p ON p.id = m.project_id
         WHERE m.deleted = 0 AND m.status = 'active' AND m.scope = 'project'
-        ORDER BY m.updated_at DESC LIMIT 200`
+        ORDER BY CASE WHEN ${hasTier ? "m.tier = 'core'" : '1=1'} THEN 0 ELSE 1 END,
+                 m.updated_at DESC LIMIT 200`
     )
     const stmtProjectsWithDigest = sqlite.prepare(
       `SELECT p.id, p.name,
               (SELECT d.id FROM project_digests d
                 WHERE d.project_id = p.id AND d.deleted = 0
-                ORDER BY d.created_at DESC LIMIT 1) AS digestId
+                ORDER BY d.created_at DESC, d.id DESC LIMIT 1) AS digestId
          FROM projects p
         WHERE p.deleted = 0
           AND EXISTS (SELECT 1 FROM project_digests d WHERE d.project_id = p.id AND d.deleted = 0)
@@ -241,8 +282,6 @@ const plugin: MemorySQLPlugin = {
       `SELECT COUNT(*) AS n FROM memories
         WHERE deleted = 0 AND status = 'active' AND scope = 'project' AND project_id = ?`
     )
-    // 启动补跑前的「项目是否还在写」判断:10 分钟内有会话更新就跳过,
-    // 避免用户刚开口聊天时后台开始整理(下次总结完成后会再触发)
     const STARTUP_HOT_GRACE_SEC = 600
     const stmtProjectHot = sqlite.prepare(
       `SELECT 1 AS x FROM sessions
@@ -252,28 +291,6 @@ const plugin: MemorySQLPlugin = {
     const stmtGlobalMemoryCount = sqlite.prepare(
       `SELECT COUNT(*) AS n FROM memories WHERE deleted = 0 AND status = 'active' AND scope = 'global'`
     )
-    // 自动整理成功后,同项目旧的 digest 候选即被取代;留着它们只会在记忆页
-    // 制造重复条目(候选不参与注入)。失败时不 retire,保留原候选链路。
-    // distill 候选同理:规则提炼是「每会话 ≤3 条」的粗提取,LLM 整理接管后
-    // 它们只剩噪音(一次扫描能灌几十条);log_progress 候选不在此列——
-    // 它们还要喂给项目总结的「待确认进度」素材。
-    const stmtRetireDigestCandidates = sqlite.prepare(
-      `UPDATE memories SET status = 'retired', updated_at = ?
-        WHERE deleted = 0 AND status = 'candidate'
-          AND project_id = ? AND (source = ? OR source LIKE 'distill:%')`
-    )
-    const stmtRetireGlobalDistill = sqlite.prepare(
-      `UPDATE memories SET status = 'retired', updated_at = ?
-        WHERE deleted = 0 AND status = 'candidate' AND scope = 'global' AND source LIKE 'distill:%'`
-    )
-
-    /** 项目整理成功(含"无需变更")后,取代掉该项目的旧候选;有清理就刷新 UI */
-    const retireAutoCandidates = (projectId: number): void => {
-      const n = Number(
-        stmtRetireDigestCandidates.run(Date.now(), projectId, `project-digest:${projectId}`).changes
-      )
-      if (n > 0) notify()
-    }
 
     const hasDigestTable = (): boolean => {
       try {
@@ -291,6 +308,7 @@ const plugin: MemorySQLPlugin = {
       projectId: number,
       patch: Partial<CurationState> & { status: string }
     ): void => {
+      if (!sqlite.open) return
       const prev = getState(projectId)
       stmtUpsertState.run({
         project_id: projectId,
@@ -303,37 +321,59 @@ const plugin: MemorySQLPlugin = {
     }
 
     const notify = (): void => {
+      ctx.events.emit('memories:changed')
       ctx.events.emit('sessions:changed')
     }
 
-    // ---- 项目整理 ---------------------------------------------------------
     const running = new Set<number>()
+    const queued = new Set<number>()
     let chain: Promise<unknown> = Promise.resolve()
-    const enqueue = (projectId: number, opts: { manual?: boolean; force?: boolean; digestManual?: boolean } = {}): void => {
-      if (running.has(projectId)) return
+    const enqueue = (
+      projectId: number,
+      opts: { manual?: boolean; force?: boolean; digestManual?: boolean } = {}
+    ): void => {
+      if (stopped || running.has(projectId) || queued.has(projectId)) return
+      queued.add(projectId)
       chain = chain
-        .then(() => (projectId === GLOBAL_STATE_ID ? curateGlobal(opts) : curateProject(projectId, opts)))
-        .catch((err) => ctx.log.warn('memory-curator queue error:', err))
+        .then(() => {
+          queued.delete(projectId)
+          if (stopped || !sqlite.open) return
+          return projectId === GLOBAL_STATE_ID ? curateGlobal(opts) : curateProject(projectId, opts)
+        })
+        .catch((err) => {
+          queued.delete(projectId)
+          ctx.log.warn('memory-curator queue error:', err)
+        })
     }
 
     const curateProject = async (
       projectId: number,
       opts: { manual?: boolean; force?: boolean; digestManual?: boolean } = {}
     ): Promise<{ ok: boolean; message: string }> => {
+      if (stopped || !sqlite.open) return { ok: false, message: '插件已停止' }
       if (!opts.manual && !enabled()) return { ok: false, message: '记忆自动整理未开启' }
-      if (!opts.manual && !opts.digestManual && !(await isDigestEnabled())) return { ok: false, message: '项目总结未开启' }
+      if (!opts.manual && !opts.digestManual && !(await isDigestEnabled())) {
+        return { ok: false, message: '项目总结未开启' }
+      }
       if (running.has(projectId)) return { ok: false, message: '该项目正在整理中' }
       const refine = tryUseRefine()
       if (!refine?.available()) return { ok: false, message: 'LLM 未配置或不可用' }
       const project = stmtProject.get(projectId) as ProjectInput | undefined
       if (!project) return { ok: false, message: '项目不存在' }
-      const digest = loadLatestDigest(projectId) as
-        | { id: number; summary: string; recent: string; todos: string; decisions: string; created_at: number }
-        | undefined
+      const digest = loadLatestDigest(projectId)
       if (!digest) return { ok: false, message: '该项目还没有总结' }
       const prevState = getState(projectId)
       if (!opts.force && prevState?.last_digest_id === digest.id) {
         return { ok: true, message: '这份总结已整理过' }
+      }
+
+      // If the latest digest fell back to rules (titles only), enrich prompt with real recent session snippets
+      const isRulesDigest = !String(digest.model ?? '').startsWith('llm:')
+      const recentSnippets = isRulesDigest
+        ? loadRecentSessionSnippets(projectId, prevState?.last_run_at ?? null)
+        : []
+      if (isRulesDigest && recentSnippets.length === 0 && !opts.manual) {
+        return { ok: true, message: '最新总结为规则降级版且无新会话正文,暂跳过自动整理' }
       }
 
       running.add(projectId)
@@ -349,15 +389,18 @@ const plugin: MemorySQLPlugin = {
             recent: digest.recent ?? '',
             todos: safeArray<{ content: string; status?: string }>(digest.todos),
             decisions: safeArray<string>(digest.decisions),
-            createdAt: digest.created_at
+            createdAt: digest.created_at,
+            model: digest.model
           },
           projectMemories,
-          globalMemories
+          globalMemories,
+          recentSnippets
         })
         const allowed = new Set(projectMemories.map((r) => r.id))
         const ops = await requestOps(refine, prompt, projectSystemPrompt(), 5000, 'project', (t) =>
           parseProjectOpsDetailed(t, allowed)
         )
+        if (stopped || !sqlite.open) return { ok: false, message: '插件已停止' }
         if (ops.length === 0) {
           setState(projectId, {
             status: 'idle',
@@ -365,7 +408,6 @@ const plugin: MemorySQLPlugin = {
             last_run_at: Date.now(),
             last_error: null
           })
-          retireAutoCandidates(projectId)
           maybeGlobal()
           return { ok: true, message: '没有需要变更的记忆' }
         }
@@ -374,7 +416,9 @@ const plugin: MemorySQLPlugin = {
           scope: 'project',
           projectId,
           ops,
-          cap: maxProject()
+          cap: maxProject(),
+          digestId: digest.id,
+          model: refine.describe?.() ?? 'llm'
         })
         setState(projectId, {
           status: 'idle',
@@ -382,18 +426,16 @@ const plugin: MemorySQLPlugin = {
           last_run_at: Date.now(),
           last_error: null
         })
-        // 自动整理接管后,旧的「项目总结候选」和规则提炼候选不再需要用户逐条确认
-        retireAutoCandidates(projectId)
         if (res.added + res.updated + res.retired > 0) {
           notify()
         }
         ctx.log.info(
-          `memory curated: ${project.name} +${res.added} ~${res.updated} -${res.retired} (skip ${res.skipped})`
+          `memory curated: ${project.name} +${res.added} ~${res.updated} -${res.retired} (skip ${res.skipped}, batch=${res.batchId ?? 'none'})`
         )
         maybeGlobal()
         return {
           ok: true,
-          message: `记忆已整理:新增 ${res.added}、更新 ${res.updated}、停用 ${res.retired}`
+          message: `记忆已整理:新增 ${res.added}、更新 ${res.updated}、归档 ${res.retired}${res.batchId ? ` (批次 #${res.batchId},可撤销)` : ''}`
         }
       } catch (err) {
         const message = String(err instanceof Error ? err.message : err)
@@ -405,8 +447,10 @@ const plugin: MemorySQLPlugin = {
       }
     }
 
-    // ---- 全局整理 ---------------------------------------------------------
-    const curateGlobal = async (opts: { manual?: boolean; force?: boolean } = {}): Promise<{ ok: boolean; message: string }> => {
+    const curateGlobal = async (
+      opts: { manual?: boolean; force?: boolean } = {}
+    ): Promise<{ ok: boolean; message: string }> => {
+      if (stopped || !sqlite.open) return { ok: false, message: '插件已停止' }
       if (!opts.manual && !enabled()) return { ok: false, message: '记忆自动整理未开启' }
       if (running.has(GLOBAL_STATE_ID)) return { ok: false, message: '全局整理进行中' }
       const refine = tryUseRefine()
@@ -427,9 +471,9 @@ const plugin: MemorySQLPlugin = {
         const ops = await requestOps(refine, prompt, globalSystemPrompt(), 3500, 'global', (t) =>
           parseGlobalOpsDetailed(t, allowed)
         )
+        if (stopped || !sqlite.open) return { ok: false, message: '插件已停止' }
         if (ops.length === 0) {
           setState(GLOBAL_STATE_ID, { status: 'idle', last_run_at: Date.now(), last_error: null })
-          if (Number(stmtRetireGlobalDistill.run(Date.now()).changes) > 0) notify()
           return { ok: true, message: '没有需要变更的全局记忆' }
         }
         const res = applyCuration(sqlite, {
@@ -437,18 +481,17 @@ const plugin: MemorySQLPlugin = {
           scope: 'global',
           projectId: null,
           ops,
-          cap: maxGlobal()
+          cap: maxGlobal(),
+          model: refine.describe?.() ?? 'llm'
         })
         setState(GLOBAL_STATE_ID, { status: 'idle', last_run_at: Date.now(), last_error: null })
-        // 全局整理成功后,无主项目会话产生的规则提炼候选同样被接管
-        const globalRetired = Number(stmtRetireGlobalDistill.run(Date.now()).changes)
-        if (res.added + res.updated + res.retired + globalRetired > 0) notify()
+        if (res.added + res.updated + res.retired > 0) notify()
         ctx.log.info(
-          `global memory curated: +${res.added} ~${res.updated} -${res.retired} (skip ${res.skipped})`
+          `global memory curated: +${res.added} ~${res.updated} -${res.retired} (skip ${res.skipped}, batch=${res.batchId ?? 'none'})`
         )
         return {
           ok: true,
-          message: `全局记忆已整理:新增 ${res.added}、更新 ${res.updated}、停用 ${res.retired}`
+          message: `全局记忆已整理:新增 ${res.added}、更新 ${res.updated}、归档 ${res.retired}${res.batchId ? ` (批次 #${res.batchId},可撤销)` : ''}`
         }
       } catch (err) {
         const message = String(err instanceof Error ? err.message : err)
@@ -461,33 +504,25 @@ const plugin: MemorySQLPlugin = {
     }
 
     const maybeGlobal = (): void => {
-      if (!enabled()) return
+      if (stopped || !enabled()) return
       const prev = getState(GLOBAL_STATE_ID)
       const everyMs = globalEveryHours() * 3_600_000
       if (!prev?.last_run_at || Date.now() - prev.last_run_at >= everyMs) enqueue(GLOBAL_STATE_ID)
     }
 
-    // ---- 触发 -------------------------------------------------------------
     ctx.events.on('digest:completed', (...args: unknown[]) => {
       const payload = (args[0] ?? {}) as { projectId?: number; digestId?: number; manual?: boolean }
-      // 无头命令(--digest)与 GUI 并存时不在这个进程里接着整理(见 PluginContext.headless)
-      if (!payload.projectId || ctx.headless || !enabled()) return
+      if (!payload.projectId || ctx.headless || !enabled() || stopped) return
       enqueue(payload.projectId, { digestManual: payload.manual === true })
     })
 
-    // 启动补跑:上次整理之后又产生了新总结的项目(最多等 5 分钟,不抢首屏)
-    const startupTimer = setTimeout(async () => {
-      if (ctx.headless || !enabled() || !hasDigestTable() || !(await isDigestEnabled())) return
+    startupTimer = setTimeout(async () => {
+      if (stopped || ctx.headless || !enabled() || !hasDigestTable() || !(await isDigestEnabled())) return
       for (const row of stmtProjectsWithDigest.all() as Array<{ id: number; digestId: number | null }>) {
         if (!row.digestId) continue
-        // 正在写代码/聊天的项目先不动:让下一次 digest:completed 来触发整理
-        const hot = stmtProjectHot.get(
-          row.id,
-          Math.floor(Date.now() / 1000) - STARTUP_HOT_GRACE_SEC
-        )
+        const hot = stmtProjectHot.get(row.id, Math.floor(Date.now() / 1000) - STARTUP_HOT_GRACE_SEC)
         if (hot) continue
         const st = getState(row.id)
-        // digest 变了要补跑;上次失败过的也重试(否则错误会一直挂到有新总结为止)
         if (st?.last_digest_id !== row.digestId || st?.last_error) {
           enqueue(row.id, { force: st?.last_digest_id === row.digestId })
         }
@@ -496,7 +531,6 @@ const plugin: MemorySQLPlugin = {
     }, 5 * 60_000)
     startupTimer.unref?.()
 
-    // ---- IPC / UI ---------------------------------------------------------
     ctx.ipc.handle('status', async () => {
       if (!hasDigestTable()) {
         return {
@@ -549,32 +583,73 @@ const plugin: MemorySQLPlugin = {
     ctx.ipc.handle('runNow', (payload) => {
       const projectId = Number(((payload ?? {}) as { projectId?: number }).projectId)
       if (!Number.isFinite(projectId) || projectId <= 0) throw new Error('runNow requires {projectId}')
-      const busy = running.has(projectId)
+      const busy = running.has(projectId) || queued.has(projectId)
       if (!busy) enqueue(projectId, { manual: true, force: true })
       return { ok: true, queued: !busy }
     })
 
     ctx.ipc.handle('runAll', () => {
-      let queued = 0
+      let count = 0
       for (const row of stmtProjectsWithDigest.all() as Array<{ id: number; digestId: number | null }>) {
         if (!row.digestId) continue
         const st = getState(row.id)
-        // 已成功的项目不重复烧 token;但上次失败过的要重试(即使 digest 没变,
-        // 否则「上次失败」会永远挂在设置页)
         const needsRetry = st?.last_digest_id !== row.digestId || Boolean(st?.last_error)
-        if (needsRetry && !running.has(row.id)) {
+        if (needsRetry && !running.has(row.id) && !queued.has(row.id)) {
           enqueue(row.id, { manual: true, force: st?.last_digest_id === row.digestId })
-          queued++
+          count++
         }
       }
-      return { ok: true, queued }
+      return { ok: true, queued: count }
     })
 
     ctx.ipc.handle('runGlobal', () => {
-      const busy = running.has(GLOBAL_STATE_ID)
+      const busy = running.has(GLOBAL_STATE_ID) || queued.has(GLOBAL_STATE_ID)
       if (!busy) enqueue(GLOBAL_STATE_ID, { manual: true, force: true })
       return { ok: true, queued: !busy }
     })
+
+    ctx.ipc.handle('batches', (payload) => {
+      if (!hasBatchTables) return []
+      const { projectId, limit = 20 } = (payload ?? {}) as { projectId?: number | null; limit?: number }
+      const cap = Math.min(Math.max(Math.trunc(Number(limit) || 20), 1), 100)
+      const where: string[] = []
+      const params: Array<number> = []
+      if (typeof projectId === 'number' && projectId > 0) {
+        where.push('b.project_id = ?')
+        params.push(projectId)
+      }
+      const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+      return sqlite
+        .prepare(
+          `SELECT b.id, b.scope, b.project_id AS projectId, p.name AS projectName,
+                  b.model, b.added, b.updated, b.archived, b.reverted_at AS revertedAt,
+                  b.created_at AS createdAt
+             FROM memory_curation_batches b
+             LEFT JOIN projects p ON p.id = b.project_id
+            ${whereSql}
+            ORDER BY b.created_at DESC, b.id DESC
+            LIMIT ?`
+        )
+        .all(...params, cap)
+    })
+
+    ctx.ipc.handle('undoBatch', (payload) => {
+      const batchId = Number(((payload ?? {}) as { batchId?: number }).batchId)
+      if (!Number.isFinite(batchId) || Math.trunc(batchId) <= 0) {
+        throw new Error('undoBatch requires valid batchId')
+      }
+      const res = undoCurationBatch(sqlite, Math.trunc(batchId))
+      if (res.ok && res.restored > 0) notify()
+      return res
+    })
+
+    plugin.stop = () => {
+      stopped = true
+      if (startupTimer) {
+        clearTimeout(startupTimer)
+        startupTimer = null
+      }
+    }
   }
 }
 

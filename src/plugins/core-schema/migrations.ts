@@ -208,5 +208,145 @@ UPDATE session_messages
 
 CREATE INDEX idx_messages_updated ON session_messages(updated_at);
 `
+  },
+  {
+    version: 11,
+    up: `
+-- v11: 三层认知记忆架构(L0 交接台 + L1 常驻核心槽 + L2 按需经验库 + 轻量取代链 + 产出物索引)。
+-- 1) memories 扩展分层(tier)、主题键(topic_key)、取代链(superseded_by)、整理批次号与跨端稳定 UID
+ALTER TABLE memories ADD COLUMN tier TEXT NOT NULL DEFAULT 'recall';
+ALTER TABLE memories ADD COLUMN topic_key TEXT;
+ALTER TABLE memories ADD COLUMN superseded_by INTEGER REFERENCES memories(id);
+ALTER TABLE memories ADD COLUMN curation_batch_id INTEGER;
+ALTER TABLE memories ADD COLUMN memory_uid TEXT;
+
+UPDATE memories
+   SET memory_uid = lower(hex(randomblob(16)))
+ WHERE memory_uid IS NULL OR memory_uid = '';
+
+-- 2) L0 工作台交接表(每项目最新未过期交接卡置顶注入,带完整同步三字段)
+CREATE TABLE IF NOT EXISTS project_handoffs (
+  id                INTEGER PRIMARY KEY,
+  handoff_uid       TEXT NOT NULL UNIQUE,
+  project_id        INTEGER REFERENCES projects(id),
+  project_hint      TEXT,
+  done              TEXT NOT NULL,
+  next_steps        TEXT,
+  blockers          TEXT,
+  touched_files     TEXT,
+  agent_type        TEXT,
+  source            TEXT NOT NULL DEFAULT 'agent:mcp',
+  source_session_id INTEGER REFERENCES sessions(id),
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  device_id         TEXT,
+  deleted           INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_handoffs_project ON project_handoffs(project_id, deleted, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_handoffs_updated ON project_handoffs(updated_at);
+
+-- 3) 确定性会话产出物/触达文件索引(零 LLM 从工具调用参数提取,带同步三字段)
+CREATE TABLE IF NOT EXISTS session_artifacts (
+  id         INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  path       TEXT NOT NULL,
+  basename   TEXT NOT NULL,
+  action     TEXT NOT NULL DEFAULT 'touch',
+  tool_name  TEXT,
+  seq        INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  device_id  TEXT,
+  deleted    INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (session_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_basename ON session_artifacts(basename COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_artifacts_path ON session_artifacts(path COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_artifacts_updated ON session_artifacts(updated_at);
+
+-- 4) 无损迁移历史 log_progress 候选到 project_handoffs,并将原候选归档
+INSERT INTO project_handoffs
+  (handoff_uid, project_id, done, agent_type, source, source_session_id, created_at, updated_at, device_id, deleted)
+SELECT lower(hex(randomblob(16))),
+       project_id,
+       content,
+       agent_type,
+       COALESCE(source, 'agent:mcp:log_progress'),
+       source_session_id,
+       updated_at,
+       updated_at,
+       COALESCE(device_id, 'local'),
+       0
+  FROM memories
+ WHERE deleted = 0
+   AND status != 'retired'
+   AND source LIKE 'agent:mcp:log_progress%';
+
+UPDATE memories
+   SET status = 'retired'
+ WHERE deleted = 0
+   AND status != 'retired'
+   AND source LIKE 'agent:mcp:log_progress%';
+
+-- 5) 消灭历史 candidate 死水池:其余未删除 candidate 直接转入 active + recall(可搜、不挤占核心首屏)
+UPDATE memories
+   SET status = 'active', tier = 'recall'
+ WHERE deleted = 0 AND status = 'candidate';
+
+-- 6) 存量活跃记忆分层回填:手写/锁定/MCP 直写/Hermes/画像偏好/高热决策 → core,其余 → recall
+UPDATE memories
+   SET tier = 'core'
+ WHERE deleted = 0
+   AND status = 'active'
+   AND (
+     locked = 1
+     OR source = 'manual'
+     OR source = 'agent:mcp'
+     OR source LIKE 'hermes:%'
+     OR kind IN ('persona', 'preference')
+     OR (kind = 'decision' AND access_count > 0)
+   );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_uid ON memories(memory_uid);
+CREATE INDEX IF NOT EXISTS idx_memories_tier ON memories(scope, project_id, status, tier, kind);
+CREATE INDEX IF NOT EXISTS idx_memories_topic ON memories(scope, project_id, topic_key);
+
+-- 7) 升级 memories_fts 触发器:将 topic_key 一并纳入全文检索
+DROP TRIGGER IF EXISTS memories_fts_ai;
+DROP TRIGGER IF EXISTS memories_fts_au;
+
+CREATE TRIGGER memories_fts_ai AFTER INSERT ON memories BEGIN
+  UPDATE memories
+     SET memory_uid = lower(hex(randomblob(16)))
+   WHERE id = new.id AND (new.memory_uid IS NULL OR new.memory_uid = '');
+  INSERT INTO memories_fts (rowid, content)
+    SELECT new.id,
+           CASE WHEN new.topic_key IS NOT NULL AND new.topic_key != ''
+                THEN new.topic_key || ' ' || new.content
+                ELSE new.content
+           END
+     WHERE new.deleted = 0;
+END;
+
+CREATE TRIGGER memories_fts_au AFTER UPDATE OF content, topic_key, deleted ON memories BEGIN
+  DELETE FROM memories_fts WHERE rowid = old.id;
+  INSERT INTO memories_fts (rowid, content)
+    SELECT new.id,
+           CASE WHEN new.topic_key IS NOT NULL AND new.topic_key != ''
+                THEN new.topic_key || ' ' || new.content
+                ELSE new.content
+           END
+     WHERE new.deleted = 0;
+END;
+
+DELETE FROM memories_fts;
+INSERT INTO memories_fts (rowid, content)
+  SELECT id,
+         CASE WHEN topic_key IS NOT NULL AND topic_key != ''
+              THEN topic_key || ' ' || content
+              ELSE content
+         END
+    FROM memories
+   WHERE deleted = 0;
+`
   }
 ]

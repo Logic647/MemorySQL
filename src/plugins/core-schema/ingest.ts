@@ -6,6 +6,7 @@ import type { RawMessage, RawSession } from '../../shared/types'
 import { firstRealUserMessage } from '../../shared/harness-noise'
 import { canonicalProjectPath, isWindowsProjectPath, projectPathKey } from '../../shared/project-path'
 import type { SummarizerProvider } from '../../main/core/plugin-host'
+import { extractArtifactsFromMessages, normalizeTopicKey } from './artifacts'
 
 const CONTENT_CAP = 100_000
 
@@ -45,6 +46,20 @@ export interface IngestResult {
   sessionIds: number[]
 }
 
+export type MemoryTier = 'core' | 'recall'
+
+export interface HandoffInput {
+  projectId: number | null
+  projectHint?: string | null
+  done: string
+  nextSteps?: string | null
+  blockers?: string | null
+  touchedFiles?: string[] | null
+  agentType?: string | null
+  source?: string
+  sourceSessionId?: number | null
+}
+
 export interface IngestService {
   ingestSessions(sessions: RawSession[]): Promise<IngestResult>
   upsertMemory(input: {
@@ -58,6 +73,10 @@ export interface IngestService {
     /** 缺省按 projectId 推断:有项目 = project,否则 = global */
     scope?: 'global' | 'project'
     locked?: boolean
+    tier?: MemoryTier
+    topicKey?: string | null
+    sourceSessionId?: number | null
+    curationBatchId?: number | null
   }): { id: number; changed: boolean }
   addMemory(input: {
     kind: string
@@ -69,7 +88,13 @@ export interface IngestService {
     tags?: string[]
     scope?: 'global' | 'project'
     locked?: boolean
-  }): { id: number; deduped?: boolean }
+    tier?: MemoryTier
+    topicKey?: string | null
+    supersedesId?: number | null
+    sourceSessionId?: number | null
+    curationBatchId?: number | null
+  }): { id: number; deduped?: boolean; supersededIds?: number[] }
+  saveHandoff(input: HandoffInput): { id: number; uid: string }
 }
 
 export interface IngestDeps {
@@ -463,6 +488,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
           updated_at: now()
         })
         syncMessages(sessionId, s)
+        syncArtifacts(sessionId, s)
         stmtFtsSessionDel.run(sessionId)
         stmtFtsSessionIns.run(sessionId, title, summaryText)
       })
@@ -495,6 +521,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
         }) as { lastInsertRowid: number | bigint }).lastInsertRowid
       )
       insertMessages(newId, s)
+      syncArtifacts(newId, s)
       stmtFtsSessionIns.run(newId, title, summaryText)
     })
     tx()
@@ -588,23 +615,121 @@ export function createIngestService(deps: IngestDeps): IngestService {
     }
   )
 
+  const hasTable = (name: string): boolean =>
+    Boolean(sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?").get(name))
+  const memCols = new Set(
+    (sqlite.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).map((c) => c.name)
+  )
+  const hasTier = memCols.has('tier')
+  const hasArtifacts = hasTable('session_artifacts')
+  const hasHandoffs = hasTable('project_handoffs')
+
+  const stmtArtifactDel = hasArtifacts
+    ? sqlite.prepare('DELETE FROM session_artifacts WHERE session_id = ?')
+    : null
+  const stmtArtifactUpsert = hasArtifacts
+    ? sqlite.prepare(
+        `INSERT INTO session_artifacts (session_id, path, basename, action, tool_name, seq, updated_at, device_id, deleted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+         ON CONFLICT(session_id, path) DO UPDATE SET
+           basename = excluded.basename,
+           action = excluded.action,
+           tool_name = excluded.tool_name,
+           seq = excluded.seq,
+           updated_at = excluded.updated_at,
+           device_id = excluded.device_id,
+           deleted = 0`
+      )
+    : null
+
+  function syncArtifacts(sessionId: number, s: RawSession): void {
+    if (!stmtArtifactDel || !stmtArtifactUpsert) return
+    const items = extractArtifactsFromMessages(s.messages)
+    stmtArtifactDel.run(sessionId)
+    if (items.length === 0) return
+    const ts = now()
+    const dev = deviceIdOf()
+    for (const a of items) {
+      stmtArtifactUpsert.run(sessionId, a.path, a.basename, a.action, a.toolName, a.seq, ts, dev)
+    }
+  }
+
+  function inferDefaultTier(input: {
+    tier?: MemoryTier
+    kind: string
+    source: string
+    locked?: boolean
+  }): MemoryTier {
+    if (input.tier === 'core' || input.tier === 'recall') return input.tier
+    if (
+      input.locked ||
+      input.source === 'manual' ||
+      input.source === 'agent:mcp' ||
+      input.source.startsWith('hermes:') ||
+      input.kind === 'persona' ||
+      input.kind === 'preference'
+    ) {
+      return 'core'
+    }
+    return 'recall'
+  }
+
   // deleted rows stay found: user deletion must not be resurrected by a re-import
   const memoryFind = sqlite.prepare('SELECT id, content, deleted FROM memories WHERE source = ?')
-  // 同内容去重(同 kind / scope / project;已退休的不算重复,便于重新记一条)
+  // 同内容去重(同 kind / scope / project;已归档/退休的不算重复,便于重新记一条)
   const memoryFindDuplicate = sqlite.prepare(
-    `SELECT id FROM memories
-      WHERE deleted = 0 AND status != 'retired' AND kind = ? AND content = ?
-        AND IFNULL(project_id, -1) = IFNULL(?, -1) AND scope = ?
-      LIMIT 1`
+    hasTier
+      ? `SELECT id, tier, locked FROM memories
+          WHERE deleted = 0 AND status = 'active' AND kind = ? AND content = ?
+            AND IFNULL(project_id, -1) = IFNULL(?, -1) AND scope = ?
+          LIMIT 1`
+      : `SELECT id, 'recall' AS tier, locked FROM memories
+          WHERE deleted = 0 AND status != 'retired' AND kind = ? AND content = ?
+            AND IFNULL(project_id, -1) = IFNULL(?, -1) AND scope = ?
+          LIMIT 1`
   )
-  const memoryIns = sqlite.prepare(
-    `INSERT INTO memories
-       (kind, content, source, updated_at, device_id, agent_type, status, tags, project_id, scope, locked)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-  const memoryUpdate = sqlite.prepare(
-    'UPDATE memories SET kind = ?, content = ?, agent_type = ?, updated_at = ? WHERE id = ?'
-  )
+  const memoryFindByTopic = hasTier
+    ? sqlite.prepare(
+        `SELECT id, kind, content, tier, locked FROM memories
+          WHERE deleted = 0 AND status = 'active' AND scope = ?
+            AND IFNULL(project_id, -1) = IFNULL(?, -1) AND topic_key = ?`
+      )
+    : null
+  const memorySupersedeStmt = hasTier
+    ? sqlite.prepare(
+        `UPDATE memories
+            SET status = 'retired', superseded_by = ?, updated_at = ?
+          WHERE id = ? AND deleted = 0 AND status = 'active'`
+      )
+    : null
+  const memoryPromoteStmt = hasTier
+    ? sqlite.prepare(
+        `UPDATE memories
+            SET tier = ?, locked = CASE WHEN ? = 1 THEN 1 ELSE locked END,
+                topic_key = COALESCE(?, topic_key), updated_at = ?
+          WHERE id = ? AND deleted = 0`
+      )
+    : null
+
+  const memoryIns = hasTier
+    ? sqlite.prepare(
+        `INSERT INTO memories
+           (kind, content, source, source_session_id, updated_at, device_id, agent_type, status, tags,
+            project_id, scope, locked, tier, topic_key, curation_batch_id, memory_uid)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+    : sqlite.prepare(
+        `INSERT INTO memories
+           (kind, content, source, updated_at, device_id, agent_type, status, tags, project_id, scope, locked)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+  const memoryUpdate = hasTier
+    ? sqlite.prepare(
+        'UPDATE memories SET kind = ?, content = ?, agent_type = ?, tier = COALESCE(?, tier), topic_key = COALESCE(?, topic_key), updated_at = ? WHERE id = ?'
+      )
+    : sqlite.prepare(
+        'UPDATE memories SET kind = ?, content = ?, agent_type = ?, updated_at = ? WHERE id = ?'
+      )
 
   function insertMemoryRow(input: {
     kind: string
@@ -616,8 +741,40 @@ export function createIngestService(deps: IngestDeps): IngestService {
     projectId?: number | null
     scope?: string
     locked?: boolean
+    tier?: MemoryTier
+    topicKey?: string | null
+    sourceSessionId?: number | null
+    curationBatchId?: number | null
   }): number {
     const scope = input.scope ?? (input.projectId != null ? 'project' : 'global')
+    const tier = inferDefaultTier(input)
+    const topicKey = normalizeTopicKey(input.topicKey)
+    // Legacy compatibility: normalize deprecated 'candidate' to 'active' in v11+
+    const status = hasTier && input.status === 'candidate' ? 'active' : (input.status ?? 'active')
+    if (hasTier) {
+      return Number(
+        (
+          memoryIns.run(
+            input.kind,
+            input.content,
+            input.source,
+            input.sourceSessionId ?? null,
+            now(),
+            deviceIdOf(),
+            input.agentType ?? null,
+            status,
+            input.tags && input.tags.length > 0 ? JSON.stringify(input.tags.slice(0, 10)) : null,
+            input.projectId ?? null,
+            scope,
+            input.locked ? 1 : 0,
+            tier,
+            topicKey,
+            input.curationBatchId ?? null,
+            crypto.randomUUID()
+          ) as { lastInsertRowid: number | bigint }
+        ).lastInsertRowid
+      )
+    }
     return Number(
       (memoryIns.run(
         input.kind,
@@ -626,7 +783,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
         now(),
         deviceIdOf(),
         input.agentType ?? null,
-        input.status ?? 'active',
+        status,
         input.tags && input.tags.length > 0 ? JSON.stringify(input.tags.slice(0, 10)) : null,
         input.projectId ?? null,
         scope,
@@ -638,10 +795,6 @@ export function createIngestService(deps: IngestDeps): IngestService {
   }
 
   return {
-    // summarization happens OUTSIDE the transaction — an LLM call must not
-    // hold the write lock (sync providers just resolve immediately).
-    // The run-lock keeps manual scans and watcher increments from
-    // interleaving their await boundaries.
     async ingestSessions(sessions: RawSession[]): Promise<IngestResult> {
       while (ingestRunning) await ingestRunning
       let resolveLock: () => void = () => {}
@@ -659,9 +812,6 @@ export function createIngestService(deps: IngestDeps): IngestService {
     },
 
     upsertMemory(input): { id: number; changed: boolean } {
-      // source 不是天然唯一的(规则提炼的一个会话会产出多条候选)。只有该
-      // source 恰好对应一行时才原地更新;多行时按新行插入,否则后一条会把
-      // 前一条原地改写掉,「每会话最多 3 条候选」实际只剩最后一条。
       const rows = memoryFind.all(input.source) as Array<{ id: number; content: string; deleted: number }>
       const live = rows.filter((r) => !r.deleted)
       if (live.length === 0) {
@@ -671,7 +821,19 @@ export function createIngestService(deps: IngestDeps): IngestService {
       if (live.length === 1) {
         const existing = live[0]
         if (existing.content === input.content) return { id: existing.id, changed: false }
-        memoryUpdate.run(input.kind, input.content, input.agentType ?? null, now(), existing.id)
+        if (hasTier) {
+          memoryUpdate.run(
+            input.kind,
+            input.content,
+            input.agentType ?? null,
+            input.tier ?? null,
+            normalizeTopicKey(input.topicKey),
+            now(),
+            existing.id
+          )
+        } else {
+          memoryUpdate.run(input.kind, input.content, input.agentType ?? null, now(), existing.id)
+        }
         return { id: existing.id, changed: true }
       }
       const same = live.find((r) => r.content === input.content)
@@ -679,43 +841,133 @@ export function createIngestService(deps: IngestDeps): IngestService {
       return { id: insertMemoryRow(input), changed: true }
     },
 
-    // agent-written memories are individual facts — insert always, never
-    // overwrite by source (unlike file-backed memories which replace by source).
-    // 但**完全同内容**的重复写入要拒绝(2026-11-23 测试报告 P3-7:UI 连续写两次
-    // 产生两条一模一样的记忆;MCP memory_write 的描述早已承诺去重)。
-    addMemory(input): { id: number; deduped?: boolean } {
+    addMemory(input): { id: number; deduped?: boolean; supersededIds?: number[] } {
       const MEMORY_CAP = 4000
       const content =
         input.content.length > MEMORY_CAP
           ? `${input.content.slice(0, MEMORY_CAP)}\n…[truncated]`
           : input.content
       const scope = input.scope ?? (input.projectId != null ? 'project' : 'global')
-      const projectId = input.projectId ?? null
-      const dup = memoryFindDuplicate.get(
-        input.kind,
-        content,
-        projectId,
-        scope
-      ) as { id: number } | undefined
-      if (dup) return { id: dup.id, deduped: true }
-      const id = Number(
-        (
-          memoryIns.run(
-            input.kind,
-            content,
-            input.source,
+      const projectId = scope === 'global' ? null : (input.projectId ?? null)
+      const tier = inferDefaultTier(input)
+      const topicKey = normalizeTopicKey(input.topicKey)
+
+      const dup = memoryFindDuplicate.get(input.kind, content, projectId, scope) as
+        | { id: number; tier: string; locked: number }
+        | undefined
+      if (dup) {
+        if (
+          memoryPromoteStmt &&
+          ((tier === 'core' && dup.tier !== 'core') || (input.locked && !dup.locked) || topicKey)
+        ) {
+          memoryPromoteStmt.run(
+            tier === 'core' ? 'core' : dup.tier,
+            input.locked ? 1 : 0,
+            topicKey,
             now(),
-            deviceIdOf(),
-            input.agentType ?? null,
-            input.status ?? 'active',
-            input.tags && input.tags.length > 0 ? JSON.stringify(input.tags.slice(0, 10)) : null,
-            projectId,
-            scope,
-            input.locked ? 1 : 0
-          ) as { lastInsertRowid: number | bigint }
-        ).lastInsertRowid
-      )
-      return { id }
+            dup.id
+          )
+        }
+        return { id: dup.id, deduped: true }
+      }
+
+      const addTx = sqlite.transaction(() => {
+        const toSupersede = new Set<number>()
+        if (hasTier && input.supersedesId && input.supersedesId > 0) {
+          const target = sqlite
+            .prepare(
+              `SELECT id, locked, source FROM memories
+                WHERE id = ? AND deleted = 0 AND status = 'active'
+                  AND scope = ? AND IFNULL(project_id, -1) = IFNULL(?, -1)`
+            )
+            .get(input.supersedesId, scope, projectId) as
+            | { id: number; locked: number; source: string | null }
+            | undefined
+          if (target) toSupersede.add(target.id)
+        }
+        if (hasTier && topicKey && memoryFindByTopic) {
+          const topicRows = memoryFindByTopic.all(scope, projectId, topicKey) as Array<{
+            id: number
+            kind: string
+            content: string
+            tier: string
+            locked: number
+          }>
+          for (const tr of topicRows) {
+            // Auto-curator does not supersede user-locked memories via topic_key;
+            // explicit user/MCP writes can evolve their own topic slot.
+            const isAutoCurator = input.source.startsWith('llm-curator')
+            if (isAutoCurator && tr.locked === 1) continue
+            toSupersede.add(tr.id)
+          }
+        }
+
+        const newId = insertMemoryRow({
+          ...input,
+          content,
+          scope,
+          projectId,
+          tier,
+          topicKey
+        })
+        const supersededIds: number[] = []
+        if (memorySupersedeStmt && toSupersede.size > 0) {
+          const ts = now()
+          for (const oldId of toSupersede) {
+            if (oldId === newId) continue
+            const r = memorySupersedeStmt.run(newId, ts, oldId)
+            if (r.changes > 0) supersededIds.push(oldId)
+          }
+        }
+        return { id: newId, ...(supersededIds.length > 0 ? { supersededIds } : {}) }
+      })
+      return addTx()
+    },
+
+    saveHandoff(input: HandoffInput): { id: number; uid: string } {
+      const done = input.done.trim().slice(0, 3000)
+      if (!done) throw new Error('handoff done 不能为空')
+      if (!hasHandoffs) {
+        const fallback = this.addMemory({
+          kind: 'fact',
+          content: `[进度] ${done}`,
+          source: input.source ?? 'agent:mcp:log_progress',
+          agentType: input.agentType ?? undefined,
+          projectId: input.projectId,
+          scope: input.projectId != null ? 'project' : 'global',
+          tier: 'core'
+        })
+        return { id: fallback.id, uid: `legacy-${fallback.id}` }
+      }
+      const uid = crypto.randomUUID()
+      const ts = now()
+      const files =
+        input.touchedFiles && input.touchedFiles.length > 0
+          ? JSON.stringify(input.touchedFiles.map((f) => f.trim()).filter(Boolean).slice(0, 30))
+          : null
+      const res = sqlite
+        .prepare(
+          `INSERT INTO project_handoffs
+             (handoff_uid, project_id, project_hint, done, next_steps, blockers, touched_files,
+              agent_type, source, source_session_id, created_at, updated_at, device_id, deleted)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+        )
+        .run(
+          uid,
+          input.projectId ?? null,
+          input.projectHint?.trim() || null,
+          done,
+          input.nextSteps?.trim().slice(0, 2000) || null,
+          input.blockers?.trim().slice(0, 2000) || null,
+          files,
+          input.agentType?.trim() || null,
+          input.source ?? 'agent:mcp',
+          input.sourceSessionId ?? null,
+          ts,
+          ts,
+          deviceIdOf()
+        ) as { lastInsertRowid: number | bigint }
+      return { id: Number(res.lastInsertRowid), uid }
     }
   }
 }

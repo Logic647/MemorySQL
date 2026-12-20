@@ -513,11 +513,20 @@ describe('memory_write attribution + dedup', () => {
     // 经 MCP 明确写下的结论默认锁定:auto-curator 只能改未锁定的行
     expect(row.locked).toBe(1)
 
-    const dup = await call('memory_write', { kind: 'fact', content: '偏好中文注释' })
+    const dup = await call('memory_write', { kind: 'fact', content: '偏好中文注释', project: 'MemorySQL' })
     expect(dup).toContain('已存在相同内容的记忆')
     expect(
-      (db.prepare(`SELECT COUNT(*) n FROM memories WHERE content = '偏好中文注释'`).get() as { n: number }).n
+      (
+        db
+          .prepare(`SELECT COUNT(*) n FROM memories WHERE content = '偏好中文注释' AND project_id = 1 AND status = 'active'`)
+          .get() as { n: number }
+      ).n
     ).toBe(1)
+
+    // 已归档(retired)的同内容行不再阻塞重新写入
+    db.prepare(`UPDATE memories SET status = 'retired' WHERE content = '偏好中文注释'`).run()
+    const rewrite = await call('memory_write', { kind: 'preference', content: '偏好中文注释', project: 'MemorySQL' })
+    expect(rewrite).toContain('已写入记忆')
   })
 })
 
@@ -573,27 +582,40 @@ describe('project 未匹配时不静默兜底', () => {
 })
 
 describe('memory_log_progress + brief', () => {
-  it('writes a candidate progress memory linked to the project', async () => {
+  it('writes a L0 handoff card linked to the project', async () => {
     const out = await call('memory_log_progress', {
       project: 'MemorySQL',
-      done: '矩阵 v2 六工具落地',
+      done: '矩阵 v3 九工具落地',
       next: '下一步写交接简报测试',
-      issues: 'LLM 冲突检测未做',
+      issues: 'LLM 冲突检测待验收',
+      files: ['src/plugins/core-schema/mcp-tools.ts'],
       agent: 'codex'
     })
-    expect(out).toContain('已记录收工进度')
+    expect(out).toContain('已记录工作台交接')
     const row = db
-      .prepare(`SELECT status, project_id, agent_type FROM memories WHERE source LIKE 'agent:mcp:log_progress%'`)
-      .get() as { status: string; project_id: number | null; agent_type: string | null }
-    expect(row.status).toBe('candidate')
+      .prepare(`SELECT project_id, agent_type, done, next_steps, blockers, touched_files FROM project_handoffs WHERE deleted = 0`)
+      .get() as {
+        project_id: number | null
+        agent_type: string | null
+        done: string
+        next_steps: string | null
+        blockers: string | null
+        touched_files: string | null
+      }
     expect(row.project_id).toBe(1)
     expect(row.agent_type).toBe('codex')
+    expect(row.done).toContain('矩阵 v3 九工具落地')
+    expect(row.next_steps).toContain('交接简报测试')
+    expect(row.blockers).toContain('LLM 冲突检测')
+    expect(JSON.parse(row.touched_files ?? '[]')).toContain('src/plugins/core-schema/mcp-tools.ts')
   })
 
-  it('brief assembles sessions, tail, memories and pending progress', async () => {
+  it('brief assembles handoff card, memories, sessions and tail', async () => {
     await call('memory_log_progress', { project: 'MemorySQL', done: '写了一半的功能' })
     const brief = await call('memory_get_project_brief', { project: 'MemorySQL' })
     expect(brief).toContain('# 项目交接简报: MemorySQL')
+    expect(brief).toContain('## 当前工作台交接')
+    expect(brief).toContain('写了一半的功能')
     expect(brief).toContain('## 全局记忆')
     expect(brief).toContain('## 项目记忆: MemorySQL')
     expect(brief).toContain('全局记忆内容示例部署流程')
@@ -601,8 +623,6 @@ describe('memory_log_progress + brief', () => {
     expect(brief).toContain('#10')
     expect(brief).toContain('上一棒进行到哪')
     expect(brief).toContain('memories_fts 触发器就位')
-    expect(brief).toContain('待确认进度')
-    expect(brief).toContain('写了一半的功能')
   })
 })
 

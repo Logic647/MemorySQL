@@ -77,11 +77,11 @@ const PLUGIN_DESC: Record<string, string> = {
   'privacy-export': '出口脱敏 —— 导出分享前自动遮蔽密钥',
   'sync-archive': '归档备份 —— .msqlv 一键导出/导入',
   'sync-folder': '增量同步 —— 通过网盘文件夹多机合并',
-  'memory-core': '记忆管理 —— 增删改、冲突检测',
-  'memory-dispatch': '记忆分发 —— 生成各 agent 可用的记忆文件',
+  'memory-core': '分层记忆管理 —— 核心/经验分层、踩坑规程、产出物回填与冲突检测',
+  'memory-dispatch': '记忆分发 —— 生成全局 MEMORY.md 与按项目拆分记忆文件',
   'project-devlog': '自动项目日志 —— 按项目生成 Markdown 日志文件(vault/devlog)',
   'project-digest': '项目总结 —— 滚动总结+待办(hindsight 式),LLM 可选、默认关闭',
-  'memory-curator': '项目记忆自动整理 —— 从项目总结提炼全局/项目记忆,用户可编辑锁定',
+  'memory-curator': '项目记忆自动整理 —— 按核心/经验分层整理记忆,每批可一键撤销',
   'semantic-search': '语义检索 —— 本地向量模型,字面未命中时补足召回',
   'summarizer-llm': 'LLM 摘要引擎(可选,自动降级)',
   'summarizer-rules': '本地规则摘要(默认,零依赖)'
@@ -710,9 +710,9 @@ export default function SettingsView() {
             <section>
               <h3>项目记忆(LLM 自动整理)</h3>
               <p className="hint">
-                每次某个项目的总结完成后,LLM 把总结与最近进展提炼成「全局记忆 / 项目记忆」(画像、偏好、事实、决策),
-                下次 memory_get_context 会先给记忆再看总结。<strong>自动整理直接生效</strong>,你编辑过的条目会自动锁定、不再被覆盖;
-                总结和记忆素材经脱敏后发送到「LLM 引擎」所选 provider,未配置 LLM 时不会执行。
+                每次某个项目的总结完成后,LLM 把总结、工作台交接与最近进展提炼成「全局记忆 / 项目记忆」(画像、偏好、决策、踩坑与规程、事实),
+                并区分「常驻核心(始终注入)」与「按需经验(按任务混合召回)」。<strong>自动整理直接生效且每批均可一键撤销</strong>(在「记忆」页「整理记录」中回滚),
+                你编辑过的条目会自动锁定、不再被覆盖;素材经脱敏后发送到「LLM 引擎」所选 provider,未配置 LLM 时不会执行。
               </p>
               <MemoryCuratorSection />
             </section>

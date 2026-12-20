@@ -6,16 +6,6 @@ import memoryCore from '../src/plugins/memory-core/index'
 import { EventBus } from '../src/main/core/event-bus'
 import type { PluginContext } from '../src/main/core/plugin-host'
 
-/**
- * 规则提炼的多条候选必须真的并存。
- *
- * 事故(2026-12-11 审计):一个会话最多产出 3 条候选,但 common 用同一个
- * `source = distill:<agent>:<sessionId>`,而 upsertMemory 以 source 为唯一键
- * 原地覆盖 → 一个会话最终只剩最后一条,而且被覆盖掉的往往是最具体的
- * 偏好/决策(画像句排在最后)。真库 171 个 distill source 对应 171 行,
- * 多候选从未并存过。
- */
-
 let db: Database.Database
 let events: EventBus
 
@@ -23,6 +13,7 @@ const pluginCtx = (handlers: Map<string, (payload: unknown) => unknown>): Plugin
   const memories = createIngestService({ sqlite: db, getSummarizer: () => null, onIngest: () => {} })
   return {
     id: 'memory-core',
+    headless: true,
     log: { info: () => {}, warn: () => {}, error: () => {} },
     db: { migrate: () => {}, sqlite: db },
     settings: { get: (_k: string, d: unknown) => d, set: () => {} },
@@ -48,75 +39,76 @@ beforeEach(() => {
 
 afterEach(() => db.close())
 
-function seedSession(id: number, userMessages: string[]): void {
-  db.prepare(
-    `INSERT INTO sessions (id, agent_type, external_id, project_id, content_hash, updated_at, device_id)
-     VALUES (?, 'zcode', ?, 1, 'h', 1, 'local')`
-  ).run(id, `ext-${id}`)
-  userMessages.forEach((content, i) => {
-    db.prepare(
-      `INSERT INTO session_messages (session_id, seq, role, content, ts) VALUES (?, ?, 'user', ?, ?)`
-    ).run(id, i, content, 1000 + i)
-  })
-}
-
-describe('规则提炼:每会话多候选并存', () => {
-  it('会话后来才归属项目时,已提炼的候选跟着改 scope/project(不再永久停在 global)', () => {
+describe('session_artifacts 入库索引、source_session_id 项目同步与 upsertMemory', () => {
+  it('会话后来才归属项目时,关联了 source_session_id 的记忆同步归入该项目', () => {
     db.prepare(
       `INSERT INTO sessions (id, agent_type, external_id, project_id, content_hash, updated_at, device_id)
        VALUES (8, 'zcode', 'ext-8', NULL, 'h', 1, 'local')`
     ).run()
     db.prepare(
-      `INSERT INTO session_messages (session_id, seq, role, content, ts) VALUES (8, 0, 'user', '记住:以后都先写测试。', 1)`
+      `INSERT INTO memories (kind, content, source, source_session_id, status, scope, project_id, updated_at, device_id)
+       VALUES ('pitfall', '迁移脚本不能写死绝对路径', 'agent:mcp', 8, 'active', 'global', NULL, 1, 'local')`
     ).run()
-    events.emit('ingest:result', [8])
-    const before = db
-      .prepare(`SELECT scope, project_id FROM memories WHERE source LIKE 'distill:zcode:8:%'`)
-      .all() as Array<{ scope: string; project_id: number | null }>
-    expect(before.length).toBeGreaterThan(0)
-    expect(before.every((r) => r.scope === 'global' && r.project_id == null)).toBe(true)
 
     db.prepare(`UPDATE sessions SET project_id = 1 WHERE id = 8`).run()
     events.emit('ingest:result', [8])
 
-    const after = db
-      .prepare(`SELECT scope, project_id FROM memories WHERE source LIKE 'distill:zcode:8:%'`)
-      .all() as Array<{ scope: string; project_id: number | null }>
-    expect(after.every((r) => r.scope === 'project' && r.project_id === 1)).toBe(true)
+    const row = db
+      .prepare(`SELECT scope, project_id FROM memories WHERE source_session_id = 8`)
+      .get() as { scope: string; project_id: number | null }
+    expect(row.scope).toBe('project')
+    expect(row.project_id).toBe(1)
   })
 
-  it('一个会话产出 3 条候选 → 落库 3 行,source 各带序号', () => {
-    seedSession(7, [
-      '决定:统一用 SQLite 存本地数据。',
-      '记住:以后都先跑 typecheck 再提交。',
-      '别啰嗦了',
-      '好',
-      '嗯',
-      '继续',
-      '行'
+  it('ingestSessions 自动写入 session_artifacts,旧正则不再向 memories 灌入垃圾候选', async () => {
+    const ingest = createIngestService({
+      sqlite: db,
+      getSummarizer: () => null,
+      onIngest: (ids) => events.emit('ingest:result', ids)
+    })
+    await ingest.ingestSessions([
+      {
+        agentType: 'codex',
+        externalId: 'art-1',
+        cwd: 'C:\\demo',
+        messages: [
+          { role: 'user', content: '决定:重构记忆层,顺便记住别再跑旧正则提炼。' },
+          {
+            role: 'tool',
+            toolName: 'edit_file',
+            content: '{"Path":"C:\\\\demo\\\\src\\\\core\\\\memory.ts"}'
+          },
+          { role: 'assistant', content: '已修改完成。' }
+        ]
+      }
     ])
-    events.emit('ingest:result', [7])
 
-    const rows = db
-      .prepare(`SELECT source, kind, content, status FROM memories WHERE source LIKE 'distill:%' ORDER BY source`)
-      .all() as Array<{ source: string; kind: string; content: string; status: string }>
-    expect(rows.length).toBeGreaterThanOrEqual(2)
-    expect(rows.length).toBeLessThanOrEqual(3)
-    expect(new Set(rows.map((r) => r.source)).size).toBe(rows.length)
-    expect(rows.every((r) => r.status === 'candidate')).toBe(true)
-    for (const r of rows) expect(r.source).toMatch(/^distill:zcode:7:\d+$/)
+    // 旧正则 distill 已下线:不应往 memories 表写任何 distill:* 行
+    const distillCount = (
+      db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE source LIKE 'distill:%'`).get() as { n: number }
+    ).n
+    expect(distillCount).toBe(0)
 
-    // 再触发一次不会重复产出(按 source 前缀判定已蒸馏)
-    events.emit('ingest:result', [7])
-    const again = db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE source LIKE 'distill:%'`).get() as {
-      n: number
-    }
-    expect(again.n).toBe(rows.length)
+    // 确定性工程信号 session_artifacts 已自动建立索引
+    const arts = db
+      .prepare(
+        `SELECT a.path, a.basename, a.action, s.project_id
+           FROM session_artifacts a
+           JOIN sessions s ON s.id = a.session_id
+          WHERE a.deleted = 0`
+      )
+      .all() as Array<{ path: string; basename: string; action: string; project_id: number | null }>
+    expect(arts).toHaveLength(1)
+    expect(arts[0]).toMatchObject({
+      path: 'C:\\demo\\src\\core\\memory.ts',
+      basename: 'memory.ts',
+      action: 'edit',
+      project_id: 1
+    })
   })
 
   it('upsertMemory 遇到同 source 多行时按新行插入,不再原地改写(防御性)', () => {
     const memories = createIngestService({ sqlite: db, getSummarizer: () => null, onIngest: () => {} })
-    // 存量数据里同一 source 已有多行(同步合并等路径可以造出来)
     db.prepare(
       `INSERT INTO memories (kind, content, source, status, updated_at, device_id) VALUES
          ('fact', 'first', 'custom:same', 'active', 1, 'local'),
@@ -130,14 +122,12 @@ describe('规则提炼:每会话多候选并存', () => {
     expect(rows.map((r) => r.content)).toEqual(['first', 'second', 'third'])
     expect(c.changed).toBe(true)
 
-    // 同内容不重复插入
     const dup = memories.upsertMemory({ kind: 'fact', content: 'second', source: 'custom:same' })
     expect(dup.changed).toBe(false)
     expect(
       (db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE source = 'custom:same'`).get() as { n: number }).n
     ).toBe(3)
 
-    // 同一 source 只有一行时,内容变了仍然原地更新(原语义不变)
     const e = memories.upsertMemory({ kind: 'fact', content: 'old', source: 'custom:single' })
     const f = memories.upsertMemory({ kind: 'fact', content: 'new', source: 'custom:single' })
     expect(f.id).toBe(e.id)

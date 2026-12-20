@@ -407,10 +407,11 @@ describe('插件接线', () => {
     let r = (await runAll())[String(pid)]
     expect(r.message).toContain('llm:glm-4.7-flash')
     // 两条候选(kind 不同、内容相同)按「同源同内容」去重为一条,kind 取合法值
-    const mems = wrapper.sqlite.prepare('SELECT kind, content, status FROM memories WHERE source = ?').all(`project-digest:${pid}`) as Array<{ kind: string; status: string }>
+    const mems = wrapper.sqlite.prepare('SELECT kind, content, status, tier FROM memories WHERE source = ?').all(`project-digest:${pid}`) as Array<{ kind: string; status: string; tier: string }>
     expect(mems).toHaveLength(1)
     expect(mems[0].kind).toBe('preference')
-    expect(mems[0].status).toBe('candidate')
+    expect(mems[0].status).toBe('active')
+    expect(mems[0].tier).toBe('recall')
     // 另一个项目总结 → 候选不重复入库
     const pid2 = seedProject('demo2', 1)
     r = (await runAll())[String(pid2)]

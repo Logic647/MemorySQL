@@ -102,9 +102,22 @@ export function createSemanticCore(deps: {
      ON CONFLICT(key) DO UPDATE SET value = excluded.value`
   )
 
+  const hasMemTopic = (sqlite.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).some(
+    (c) => c.name === 'topic_key'
+  )
   // incremental candidates: only rows touched since the watermark are read
   // into memory (the old full-table scan ran on every 30s debounce tick)
-  const CANDIDATE_MEMORY = `
+  const CANDIDATE_MEMORY = hasMemTopic
+    ? `
+    SELECT 'memory' AS kind, id AS "refId",
+           CASE WHEN topic_key IS NOT NULL AND topic_key != ''
+                THEN topic_key || ': ' || content
+                ELSE content
+           END AS text,
+           updated_at AS "updatedAt"
+      FROM memories
+      WHERE deleted = 0 AND status = 'active' AND updated_at >= ?`
+    : `
     SELECT 'memory' AS kind, id AS "refId", content AS text, updated_at AS "updatedAt" FROM memories
       WHERE deleted = 0 AND status = 'active' AND updated_at >= ?`
   const CANDIDATE_SESSION = `

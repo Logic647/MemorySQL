@@ -1,6 +1,6 @@
 # MCP 目录登记素材
 
-> 用于 PulseMCP、mcp.so 等目录的登记提交。**数据与 `src/plugins/core-schema/mcp-tools.ts` 及 `src/plugins/project-digest/index.ts` 逐一核对**(2026-12-20 更新:8 个 MCP 工具、25 家 agent 自动捕获、三平台安装包),发新版本后重新核对工具数与 schema。目录提交状态与各目录即贴表单见文末。
+> 用于 PulseMCP、mcp.so 等目录的登记提交。**数据与 `src/plugins/core-schema/mcp-tools.ts` 及 `src/plugins/project-digest/index.ts` 逐一核对**(2026-12-20 更新:9 个 MCP 工具、25 家 agent 自动捕获、三平台安装包),发新版本后重新核对工具数与 schema。目录提交状态与各目录即贴表单见文末。
 
 ## 基本信息
 
@@ -11,18 +11,19 @@
 - **Transport**:Streamable HTTP(stateless),默认 `http://127.0.0.1:8642/mcp`,仅监听 127.0.0.1;stdio agent 用随包分发的 `scripts/mcp-bridge.mjs` 桥接
 - **平台**:Windows(`exe` 安装包 / winget / scoop / 免安装版)、macOS(`arm64` + `x64` dmg 与 updater zip)、Linux(`AppImage` / `deb` / `tar.gz`)
 
-## 工具清单(8 个)
+## 工具清单(9 个)
 
 | 工具 | 说明 |
 |---|---|
-| `memory_get_context(project?, agent?, include_last_session?)` | 续接包:开发者画像 + 全局/项目长期记忆 + 项目滚动总结 + 最近会话(带 id)+ 上一棒交接摘要 |
-| `memory_get_project_brief(project?, agent?)` | 项目交接简报:滚动总结置顶引用、最近会话、上一棒 tail、活跃记忆、待确认进度 |
+| `memory_get_context(project?, agent?, task?, include_last_session?)` | 三层续接包:L0 工作台交接卡(或最近会话快照)+ L1 常驻核心记忆 + L2 `task` RRF 混合召回 + 项目滚动总结 + 最近会话 |
+| `memory_get_project_brief(project?, agent?)` | 项目交接简报:L0 交接卡置顶、核心记忆、滚动总结引用、最近会话与上一棒 tail |
 | `memory_get_project_digest(project?)` | 项目滚动总结:项目总览 + 最近进展(详细)+ 待办 + 决策 + 覆盖范围(需在设置中开启或手动触发) |
 | `memory_list_sessions(project?, agent?, since?, include_subagents?, limit?, offset?)` | 会话枚举(带 id,默认折叠子代理会话并提示数量) |
-| `memory_get_session(id, tail?, full?)` | 完整消息时间线回读(支持子代理会话,full 模式去截断) |
-| `memory_search(query, kind?, agent?, project?, since?, limit?)` | 全文检索会话/消息/记忆(trigram 中文友好)+ 本地语义召回补足 |
-| `memory_write(kind, content, scope?, project?, agent?, tags?)` | 写入长期记忆(全局/项目 scope、归因、标签、去重、默认锁定防覆盖) |
-| `memory_log_progress(project, done, next?, issues?, agent?)` | 结构化收工汇报 → 候选记忆(人工确认后转正)→ 交接简报立即可见 |
+| `memory_get_session(id, tail?, before_seq?, full?)` | 完整消息时间线回读(支持子代理会话、向前翻页、full 模式与触达文件列表) |
+| `memory_search(query, kind?, agent?, project?, since?, limit?)` | FTS5 trigram + 本地语义双路 RRF 混合检索会话/消息/记忆 + `session_artifacts` 文件路径索引 |
+| `memory_write(kind, content, scope?, project?, tier?, topic_key?, supersedes_id?, agent?, tags?)` | 写入分层长期记忆(含 `pitfall` 踩坑规程、`core/recall`、`topic_key` 自动取代链、默认锁定) |
+| `memory_manage(action, id, content?, kind?, tier?, topic_key?, reason?)` | 维护已有记忆:`update`(演进取代旧版本)/`archive`/`restore`/`pin`/`unpin`(保护手写锁定记忆) |
+| `memory_log_progress(project, done, next?, issues?, files?, agent?)` | 结构化收工交接 → 写入 L0 `project_handoffs` 工作台交接卡(7 天内续接置顶可见) |
 
 ## 一键连接(向导内置)
 
@@ -49,8 +50,8 @@
 **Website**: https://memorysql.top
 **GitHub Repo**: https://github.com/Logic647/MemorySQL
 **One-liner**: Local-first knowledge base for personal developers — auto-captures sessions
-from 25 AI coding agents, maintains developer persona & rolling project digests, and exposes
-8 MCP tools so any agent can "connect and continue" with full context.
+from 25 AI coding agents, maintains three-tier cognitive memories & working handoffs, and exposes
+9 MCP tools so any agent can "connect and continue" with full context.
 **Description**: MemorySQL is a local-first desktop app (Windows, macOS arm64/x64, Linux)
 for personal developers. It auto-captures sessions from 25 AI coding agents (Codex, ZCode,
 Claude Code, Gemini, Antigravity, Cursor, OpenCode, Hermes, Qwen Code, Kimi CLI, CodeBuddy,
@@ -58,9 +59,11 @@ WorkBuddy, Qoder, DeepSeek Harness, Copilot CLI, Goose, Droid, Cline, Pi, omp, O
 Build, MiniMax Code, MiMo Code, DevEco Code), maintains persona + global/project memories +
 rolling project digests, and runs a local MCP server (`http://127.0.0.1:8642/mcp`, Streamable
 HTTP; stdio agents via bundled `mcp-bridge.mjs`).
-8 MCP tools: `memory_get_context`, `memory_get_project_brief`, `memory_get_project_digest`,
-`memory_list_sessions`, `memory_get_session`, `memory_search` (FTS5 trigram + offline
-sqlite-vec ONNX semantic recall), `memory_write`, `memory_log_progress`.
+9 MCP tools: `memory_get_context` (L0 handoff + L1 core + L2 task-aware RRF recall),
+`memory_get_project_brief`, `memory_get_project_digest`, `memory_list_sessions`,
+`memory_get_session`, `memory_search` (FTS5 trigram + offline sqlite-vec RRF hybrid search +
+`session_artifacts`), `memory_write` (tiered + `pitfall` + `topic_key` supersession),
+`memory_manage`, `memory_log_progress`.
 Sessions and memories live on-device in SQLite (`memory.db`), generated devlogs/dispatches/digests
 are written to `vault/` Markdown, and export/LLM paths pass through mandatory redaction. MIT.
 **Transport**: Streamable HTTP (stateless), localhost-only (+ stdio bridge)

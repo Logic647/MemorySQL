@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { canonicalProjectPath, isWindowsProjectPath, projectPathKey } from '../../shared/project-path'
 
@@ -47,14 +48,35 @@ export interface BundleMemory {
   source: string | null
   updated_at: number
   device_id: string | null
-  // v2 fields (older bundles lack them → merge falls back to the old
-  // global/active/unlocked defaults, which keeps bundle format compatible)
+  // v2 fields
   scope?: string | null
   status?: string | null
   locked?: number | null
   agent_type?: string | null
   project_path?: string | null
   project_name?: string | null
+  // v4 (schema v11) fields: stable UID + tier + topic_key + tombstone
+  memory_uid?: string | null
+  tier?: string | null
+  topic_key?: string | null
+  deleted?: number | null
+}
+
+export interface BundleHandoff {
+  handoff_uid: string
+  project_path?: string | null
+  project_name?: string | null
+  project_hint?: string | null
+  done: string
+  next_steps?: string | null
+  blockers?: string | null
+  touched_files?: string | null
+  agent_type?: string | null
+  source?: string | null
+  created_at: number
+  updated_at: number
+  device_id?: string | null
+  deleted?: number | null
 }
 
 export interface BundleProject {
@@ -71,6 +93,7 @@ export interface SyncBundle {
   sessions: BundleSession[]
   messages: BundleMessage[]
   memories: BundleMemory[]
+  handoffs?: BundleHandoff[]
   projects: BundleProject[]
 }
 
@@ -442,68 +465,227 @@ export function mergeBundle(db: Database.Database, bundle: SyncBundle): MergeRep
       }
     }
 
-    // ---- memories (content union) ---------------------------------------
-    // 记忆分层(2026-11-12)起,bundle 携带 scope/项目/锁定/状态:
-    //   项目记忆在接收端按 path 落到本地项目(找不到就按 path 兜底建一个,
-    //   与 projects 段同口径);否则会全部落成 global,分层直接失效。
-    //   locked 必须携带,否则另一台机器的 curator 会覆盖用户锁定的条目;
-    //   status 必须携带,否则 retired 的条目会在对端复活成 active。
-    const memExists = db.prepare('SELECT id FROM memories WHERE deleted = 0 AND content = ?')
+    // ---- memories (memory_uid LWW + tombstone protection) ---------------
+    const memCols = new Set(
+      (db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).map((c) => c.name)
+    )
+    const hasMemV11 = memCols.has('memory_uid')
+    const hasHandoffs = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_handoffs'").get()
+    )
+
+    interface LocalMemory {
+      id: number
+      updated_at: number
+      locked: number
+      deleted: number
+    }
+    const memFindByUid = hasMemV11
+      ? db.prepare('SELECT id, updated_at, locked, deleted FROM memories WHERE memory_uid = ? LIMIT 1')
+      : null
+    // Match WITHOUT `AND deleted = 0` so local tombstones are NEVER resurrected by old bundles
+    const memFindByContent = db.prepare(
+      `SELECT id, updated_at, locked, deleted FROM memories
+        WHERE content = ?
+        ORDER BY deleted DESC, updated_at DESC LIMIT 1`
+    )
     const memProjIns = db.prepare(
       'INSERT INTO projects (path, name, updated_at, device_id) VALUES (?, ?, ?, ?)'
     )
-    const memIns = db.prepare(
-      `INSERT INTO memories
-         (kind, content, source, status, locked, scope, project_id, agent_type, updated_at, device_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
+    const memIns = hasMemV11
+      ? db.prepare(
+          `INSERT INTO memories
+             (kind, content, source, status, locked, scope, project_id, agent_type,
+              tier, topic_key, memory_uid, deleted, updated_at, device_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+      : db.prepare(
+          `INSERT INTO memories
+             (kind, content, source, status, locked, scope, project_id, agent_type, deleted, updated_at, device_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+    const memLwwUpd = hasMemV11
+      ? db.prepare(
+          `UPDATE memories
+              SET kind = ?, content = ?, status = ?, locked = ?, scope = ?, project_id = ?,
+                  tier = ?, topic_key = ?, deleted = ?, updated_at = ?, device_id = ?
+            WHERE id = ?`
+        )
+      : db.prepare(
+          `UPDATE memories
+              SET kind = ?, content = ?, status = ?, locked = ?, scope = ?, project_id = ?,
+                  deleted = ?, updated_at = ?, device_id = ?
+            WHERE id = ?`
+        )
+
     const basename = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() || p
-    for (const m of bundle.memories) {
-      if (memExists.get(m.content)) continue
-      let projectId: number | null = null
-      let scope = m.scope === 'project' ? 'project' : 'global'
-      if (scope === 'project') {
-        const mProjPath = m.project_path ? canonicalProjectPath(m.project_path) : null
-        if (mProjPath && isAbsolutePath(mProjPath)) {
-          // 不带 `AND deleted = 0`:若本地已有同路径但已软删的项目行,复用其 id,
-          // 否则 INSERT 会触发 `UNIQUE constraint failed: projects.path` 把整笔同步回滚
-          const local = findProjectByCanonical(mProjPath, true)
-          if (local) {
-            projectId = local.id
-          } else {
-            // bundle.projects 段只带水位内的项目;记忆引用的项目可能不在其中,
-            // 这里按规范化后的 path 兜底建一行(名字优先取 bundle 里的,再退到目录名)
-            projectId = Number(
-              (
-                memProjIns.run(
-                  mProjPath,
-                  m.project_name || basename(mProjPath),
-                  m.updated_at,
-                  bundle.device
-                ) as { lastInsertRowid: number | bigint }
-              ).lastInsertRowid
-            )
-            report.projectsAdded++
-          }
-        } else {
-          // 远端是项目记忆但没带有效绝对路径:落成全局而不是丢数据或写相对路径
-          scope = 'global'
-        }
-      }
-      const status = m.status === 'candidate' || m.status === 'retired' ? m.status : 'active'
-      memIns.run(
-        m.kind,
-        m.content,
-        m.source,
-        status,
-        m.locked ? 1 : 0,
-        scope,
-        projectId,
-        m.agent_type ?? null,
-        m.updated_at,
-        m.device_id ?? bundle.device
+    const resolveSyncProjectId = (
+      rawPath: string | null | undefined,
+      projName: string | null | undefined,
+      updatedAt: number
+    ): number | null => {
+      const mProjPath = rawPath ? canonicalProjectPath(rawPath) : null
+      if (!mProjPath || !isAbsolutePath(mProjPath)) return null
+      const local = findProjectByCanonical(mProjPath, true)
+      if (local) return local.id
+      const id = Number(
+        (
+          memProjIns.run(
+            mProjPath,
+            projName || basename(mProjPath),
+            updatedAt,
+            bundle.device
+          ) as { lastInsertRowid: number | bigint }
+        ).lastInsertRowid
       )
-      report.memoriesAdded++
+      report.projectsAdded++
+      return id
+    }
+
+    for (const m of bundle.memories) {
+      const remoteDeleted = m.deleted ? 1 : 0
+      const local =
+        ((m.memory_uid && memFindByUid
+          ? (memFindByUid.get(m.memory_uid) as LocalMemory | undefined)
+          : undefined) ?? (memFindByContent.get(m.content) as LocalMemory | undefined))
+
+      let scope = m.scope === 'project' ? 'project' : 'global'
+      let projectId: number | null = null
+      if (scope === 'project') {
+        projectId = resolveSyncProjectId(m.project_path, m.project_name, m.updated_at)
+        if (projectId == null) scope = 'global'
+      }
+
+      const status = m.status === 'retired' ? 'retired' : hasMemV11 ? 'active' : (m.status === 'candidate' ? 'candidate' : 'active')
+      const tier = m.tier === 'core' ? 'core' : m.tier === 'recall' ? 'recall' : (m.locked ? 'core' : 'recall')
+
+      if (local) {
+        // Tombstone wins: never resurrect locally deleted memories from peer bundles
+        if (local.deleted === 1) continue
+        if (m.updated_at > local.updated_at) {
+          const nextLocked = Math.max(local.locked, m.locked ? 1 : 0)
+          if (hasMemV11) {
+            memLwwUpd.run(
+              m.kind,
+              m.content,
+              status,
+              nextLocked,
+              scope,
+              projectId,
+              tier,
+              m.topic_key ?? null,
+              remoteDeleted,
+              m.updated_at,
+              m.device_id ?? bundle.device,
+              local.id
+            )
+          } else {
+            memLwwUpd.run(
+              m.kind,
+              m.content,
+              status,
+              nextLocked,
+              scope,
+              projectId,
+              remoteDeleted,
+              m.updated_at,
+              m.device_id ?? bundle.device,
+              local.id
+            )
+          }
+        }
+        continue
+      }
+
+      // Skip inserting brand-new tombstones if row never existed locally (or insert tombstone to block older replays)
+      if (hasMemV11) {
+        memIns.run(
+          m.kind,
+          m.content,
+          m.source,
+          status,
+          m.locked ? 1 : 0,
+          scope,
+          projectId,
+          m.agent_type ?? null,
+          tier,
+          m.topic_key ?? null,
+          m.memory_uid || crypto.randomUUID(),
+          remoteDeleted,
+          m.updated_at,
+          m.device_id ?? bundle.device
+        )
+      } else {
+        memIns.run(
+          m.kind,
+          m.content,
+          m.source,
+          status,
+          m.locked ? 1 : 0,
+          scope,
+          projectId,
+          m.agent_type ?? null,
+          remoteDeleted,
+          m.updated_at,
+          m.device_id ?? bundle.device
+        )
+      }
+      if (!remoteDeleted) report.memoriesAdded++
+    }
+
+    // ---- handoffs (L0 Working Handoff LWW by handoff_uid) ---------------
+    if (hasHandoffs && Array.isArray(bundle.handoffs) && bundle.handoffs.length > 0) {
+      const hFind = db.prepare('SELECT id, updated_at, deleted FROM project_handoffs WHERE handoff_uid = ? LIMIT 1')
+      const hIns = db.prepare(
+        `INSERT INTO project_handoffs
+           (handoff_uid, project_id, project_hint, done, next_steps, blockers, touched_files,
+            agent_type, source, created_at, updated_at, device_id, deleted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      const hUpd = db.prepare(
+        `UPDATE project_handoffs
+            SET project_id = COALESCE(?, project_id), done = ?, next_steps = ?, blockers = ?,
+                touched_files = ?, deleted = ?, updated_at = ?, device_id = ?
+          WHERE id = ?`
+      )
+      for (const h of bundle.handoffs) {
+        if (!h?.handoff_uid || !h.done) continue
+        const pid = resolveSyncProjectId(h.project_path, h.project_name, h.updated_at)
+        const remoteDel = h.deleted ? 1 : 0
+        const existing = hFind.get(h.handoff_uid) as { id: number; updated_at: number; deleted: number } | undefined
+        if (existing) {
+          if (existing.deleted === 1) continue
+          if (h.updated_at > existing.updated_at) {
+            hUpd.run(
+              pid,
+              h.done,
+              h.next_steps ?? null,
+              h.blockers ?? null,
+              h.touched_files ?? null,
+              remoteDel,
+              h.updated_at,
+              h.device_id ?? bundle.device,
+              existing.id
+            )
+          }
+          continue
+        }
+        hIns.run(
+          h.handoff_uid,
+          pid,
+          h.project_hint ?? null,
+          h.done,
+          h.next_steps ?? null,
+          h.blockers ?? null,
+          h.touched_files ?? null,
+          h.agent_type ?? null,
+          h.source ?? 'agent:mcp',
+          h.created_at,
+          h.updated_at,
+          h.device_id ?? bundle.device,
+          remoteDel
+        )
+      }
     }
   })
 

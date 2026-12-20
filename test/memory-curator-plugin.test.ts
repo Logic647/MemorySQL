@@ -162,11 +162,15 @@ describe('memory-curator plugin', () => {
     const added = projectRows.find((r) => r.content === '新项目事实')
     expect(added?.source).toBe('llm-curator:project:1')
     expect(added?.status).toBe('active')
-    // 规则提炼候选被自动整理接管;收工汇报候选保留(仍是总结素材)
+    // 自动整理不再静默 retire 未被 LLM 指定的候选/历史条目;所有变更写入可撤销批次
     const distilled = projectRows.find((r) => r.content === '规则提炼的旧候选')
-    expect(distilled?.status).toBe('retired')
+    expect(distilled?.status).toBe('candidate')
     const progress = projectRows.find((r) => r.content === '收工汇报候选')
     expect(progress?.status).toBe('candidate')
+    const batches = (await handlers.get('batches')!({ projectId: 1 })) as Array<{ id: number; added: number; updated: number }>
+    expect(batches.length).toBeGreaterThanOrEqual(1)
+    expect(batches[0].added).toBe(1)
+    expect(batches[0].updated).toBe(1)
     // 状态表记录 digest id,重复事件不会再次调用
     const state = db.prepare(`SELECT * FROM memory_curation_state WHERE project_id = 1`).get() as Record<string, unknown>
     expect(state.last_digest_id).toBe(1)

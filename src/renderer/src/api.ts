@@ -77,6 +77,62 @@ export interface DigestLatest {
   createdAt: number
 }
 
+// memory-core / core-schema 分层记忆与工作台交接卡
+export type MemoryTier = 'core' | 'recall'
+
+export interface MemoryRow {
+  id: number
+  kind: string
+  content: string
+  source: string | null
+  status: string
+  agentType: string | null
+  tags?: string | null
+  projectId: number | null
+  projectName: string | null
+  scope: 'global' | 'project'
+  locked: number
+  tier: MemoryTier
+  topicKey: string | null
+  supersededBy: number | null
+  sourceSessionId: number | null
+  curationBatchId: number | null
+  memoryUid: string | null
+  accessCount: number
+  lastAccessAt: number | null
+  updated_at: number
+}
+
+export interface HandoffRow {
+  id: number
+  handoffUid: string
+  projectId: number | null
+  projectName: string | null
+  projectHint: string | null
+  done: string
+  nextSteps: string | null
+  blockers: string | null
+  touchedFiles: string | null
+  agentType: string | null
+  source: string | null
+  sourceSessionId: number | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CurationBatchRow {
+  id: number
+  scope: 'global' | 'project'
+  projectId: number | null
+  projectName: string | null
+  model: string | null
+  added: number
+  updated: number
+  archived: number
+  revertedAt: number | null
+  createdAt: number
+}
+
 // memory-curator(项目/全局记忆自动整理)
 export interface CuratorProjectState {
   projectId: number
@@ -165,21 +221,37 @@ export const api = {
   overview: (): Promise<Overview> =>
     window.memorysql.invoke('core-schema:stats:overview') as Promise<Overview>,
   memories: (opts?: {
+    limit?: number
     offset?: number
     scope?: 'global' | 'project'
     projectId?: number
     kind?: string
     status?: string
-  }): Promise<Array<Record<string, unknown>>> =>
-    window.memorysql.invoke('core-schema:memories:list', opts ?? {}) as Promise<
-      Array<Record<string, unknown>>
-    >,
+    tier?: MemoryTier
+    includeArchived?: boolean
+  }): Promise<MemoryRow[]> =>
+    window.memorysql.invoke('core-schema:memories:list', opts ?? {}) as Promise<MemoryRow[]>,
   memoriesProjects: (): Promise<Array<{ id: number; name: string; count: number }>> =>
     window.memorysql.invoke('core-schema:memories:projects') as Promise<
       Array<{ id: number; name: string; count: number }>
     >,
+  handoffsList: (opts?: { projectId?: number | null; limit?: number }): Promise<HandoffRow[]> =>
+    window.memorysql.invoke('core-schema:handoffs:list', opts ?? {}) as Promise<HandoffRow[]>,
+  handoffsSave: (input: {
+    id?: number
+    projectId?: number | null
+    done: string
+    nextSteps?: string | null
+    blockers?: string | null
+    touchedFiles?: string[] | null
+  }): Promise<{ id: number; handoffUid?: string }> =>
+    window.memorysql.invoke('core-schema:handoffs:save', input) as Promise<{ id: number; handoffUid?: string }>,
+  handoffsDelete: (id: number): Promise<{ ok: boolean }> =>
+    window.memorysql.invoke('core-schema:handoffs:delete', { id }) as Promise<{ ok: boolean }>,
   memoriesSetLocked: (id: number, locked: boolean): Promise<{ ok: boolean }> =>
     window.memorysql.invoke('memory-core:setLocked', { id, locked }) as Promise<{ ok: boolean }>,
+  memoriesSetTier: (id: number, tier: MemoryTier): Promise<{ ok: boolean }> =>
+    window.memorysql.invoke('memory-core:setTier', { id, tier }) as Promise<{ ok: boolean }>,
   // memory-curator(从项目总结自动整理全局/项目记忆)
   curatorStatus: (): Promise<CuratorStatusInfo> =>
     window.memorysql.invoke('memory-curator:status') as Promise<CuratorStatusInfo>,
@@ -192,6 +264,14 @@ export const api = {
     window.memorysql.invoke('memory-curator:runAll') as Promise<{ ok: boolean; queued?: number }>,
   curatorRunGlobal: (): Promise<{ ok: boolean; queued?: boolean }> =>
     window.memorysql.invoke('memory-curator:runGlobal') as Promise<{ ok: boolean; queued?: boolean }>,
+  curatorBatches: (opts?: { projectId?: number | null; limit?: number }): Promise<CurationBatchRow[]> =>
+    window.memorysql.invoke('memory-curator:batches', opts ?? {}) as Promise<CurationBatchRow[]>,
+  curatorUndoBatch: (batchId: number): Promise<{ ok: boolean; restored: number; message: string }> =>
+    window.memorysql.invoke('memory-curator:undoBatch', { batchId }) as Promise<{
+      ok: boolean
+      restored: number
+      message: string
+    }>,
   captureStatus: (pluginId: string): Promise<CaptureStatus> =>
     window.memorysql.invoke(`${pluginId}:status`) as Promise<CaptureStatus>,
   scanNow: (pluginId: string): Promise<CaptureStatus> =>
@@ -291,18 +371,24 @@ export const api = {
     scope?: 'global' | 'project'
     projectId?: number | null
     locked?: boolean
+    tier?: MemoryTier
+    topicKey?: string | null
+    supersedesId?: number | null
   }): Promise<{ id: number }> =>
     window.memorysql.invoke('memory-core:save', input) as Promise<{ id: number }>,
   memoriesDelete: (id: number): Promise<{ ok: boolean }> =>
     window.memorysql.invoke('memory-core:delete', { id }) as Promise<{ ok: boolean }>,
   memoriesSetStatus: (id: number, status: string): Promise<{ ok: boolean }> =>
     window.memorysql.invoke('memory-core:setStatus', { id, status }) as Promise<{ ok: boolean }>,
-  memoriesDetectConflicts: (): Promise<{
+  memoriesDetectConflicts: (opts?: {
+    scope?: 'all' | 'global' | 'project'
+    projectId?: number | null
+  }): Promise<{
     ok: boolean
     message: string
     conflicts: Array<{ aId: number; bId: number; reason: string; aExcerpt: string; bExcerpt: string }>
   }> =>
-    window.memorysql.invoke('memory-core:detectConflicts') as Promise<{
+    window.memorysql.invoke('memory-core:detectConflicts', opts ?? {}) as Promise<{
       ok: boolean
       message: string
       conflicts: Array<{ aId: number; bId: number; reason: string; aExcerpt: string; bExcerpt: string }>

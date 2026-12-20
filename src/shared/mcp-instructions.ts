@@ -15,17 +15,18 @@
  */
 
 /** initialize 返回的 instructions:客户端会(或可以)把它放进系统提示 */
-export const MEMORYSQL_INSTRUCTIONS = `MemorySQL 是用户本机的长期记忆库(MCP 服务),跨会话、跨 agent 共享。**不要等用户说「用 memorysql / 记忆库 / 续接」才用** —— 按下面的时机主动调用:
+export const MEMORYSQL_INSTRUCTIONS = `MemorySQL 是用户本机的分层长期记忆库(MCP 服务),跨会话、跨 agent 共享。**不要等用户说「用 memorysql / 记忆库 / 续接」才用** —— 按下面的时机主动调用:
 
-1. **任何新任务的第一步**(在改代码、翻文件、猜方案之前):memory_get_context({ project: "<当前工作目录名>" })。一次拿到全局画像/偏好/事实/决策、项目记忆、项目滚动总结(总览 + 最近进展)、最近会话与上一棒交接摘要。每个会话最多一次。
-2. 用户问「上次怎么做的 / 为什么这样定 / 之前踩过什么坑」:先 memory_search({ query }),不要凭印象回答;要细节再 memory_get_session({ id })。
-3. 做了架构决策、发现用户偏好、确认了事实:**当场** memory_write 一条(一条只写一件事,短句;带 project = 项目记忆,不带 = 全局记忆)。
-4. 收工、或要把活交给下一个 agent 之前:memory_log_progress({ project, done, next?, issues? }) 汇报「做了什么 / 下一步 / 卡在哪」。
+1. **任何新任务的第一步**(在改代码、翻文件、猜方案之前):memory_get_context({ project: "<当前工作目录名>", task: "<本轮任务简述>" })。一次拿到 L0 当前工作台交接(上一棒进展与改动文件)、L1 全局/项目常驻核心记忆、L2 按 task 混合召回的历史踩坑经验与产出物路径、项目滚动总结与最近会话。每个会话最多一次。
+2. 用户问「上次怎么做的 / 为什么这样定 / 之前踩过什么坑 / 某文件哪次改的」:先 memory_search({ query }),不要凭印象回答;要细节再 memory_get_session({ id })。
+3. 拍板了架构决策(decision)、**排障踩坑得出了以后要避开的教训(pitfall)**、发现用户偏好(preference)或确认了关键事实(fact):**当场** memory_write 一条(带 project = 项目记忆,可传 topic_key 自动取代同主题旧记忆);发现已有记忆过时用 memory_manage({ action: "update" | "archive" | "pin", id }) 维护。
+4. 收工、或要把活交给下一个 agent 之前:memory_log_progress({ project, done, next?, issues?, files? }) 写入工作台交接卡(下次续接首屏置顶可见)。
 
 工具选择速查:
 - 想知道「这个项目在做什么、还剩什么」→ memory_get_project_digest(最省 token)
 - 要接手别人做了一半的活 → memory_get_project_brief
-- 要找具体某句话的出处 → memory_search → memory_get_session
+- 要找具体某句话或产出文件的出处 → memory_search → memory_get_session
+- 要修正/归档/置顶某条 #id 记忆 → memory_manage
 - 子代理/辅助对话会话不在默认清单里,但拿到编号就能 memory_get_session({ id }) 读到 —— 清单里没有 ≠ 不存在
 - 如果 tools/list 里没有 memory_get_project_digest(用户关掉了「项目总结」插件),用
   memory_get_project_brief 代替 —— 它始终可用,且带规则汇编的最近进展。

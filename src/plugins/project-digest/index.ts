@@ -166,20 +166,38 @@ const plugin: MemorySQLPlugin = {
       fixFirstUser(rows)
       return rows
     }
-    const stmtPendingProgress = sqlite.prepare(`
-      SELECT content FROM memories
-      WHERE status = 'candidate' AND deleted = 0 AND source LIKE 'agent:mcp:log_progress%'
-        -- 只取本项目的收工汇报:未匹配项目的汇报是 scope=global,混进来会把
-        -- 别的项目/无主项目的进度写进本项目总结(与 devlog 同口径)
-        AND project_id = ?
-      ORDER BY updated_at DESC LIMIT 8
-    `)
-    const stmtInsertCandidate = sqlite.prepare(`
-      INSERT INTO memories (kind, content, source, updated_at, device_id, status, project_id, scope)
-      VALUES (?, ?, ?, ?, ?, 'candidate', ?, 'project')
-    `)
+    const hasHandoffs = Boolean(
+      sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_handoffs'").get()
+    )
+    const hasMemTier = (sqlite.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).some(
+      (c) => c.name === 'tier'
+    )
+    const stmtPendingProgress = hasHandoffs
+      ? sqlite.prepare(`
+          SELECT ('[交接] 完成: ' || done
+                  || CASE WHEN next_steps IS NOT NULL AND next_steps != '' THEN ' | 下一步: ' || next_steps ELSE '' END
+                  || CASE WHEN blockers IS NOT NULL AND blockers != '' THEN ' | 问题: ' || blockers ELSE '' END) AS content
+          FROM project_handoffs
+          WHERE deleted = 0 AND project_id = ? AND created_at >= ?
+          ORDER BY created_at DESC, id DESC LIMIT 8
+        `)
+      : sqlite.prepare(`
+          SELECT content FROM memories
+          WHERE status = 'candidate' AND deleted = 0 AND source LIKE 'agent:mcp:log_progress%'
+            AND project_id = ?
+          ORDER BY updated_at DESC LIMIT 8
+        `)
+    const stmtInsertCandidate = hasMemTier
+      ? sqlite.prepare(`
+          INSERT INTO memories (kind, content, source, updated_at, device_id, status, tier, project_id, scope)
+          VALUES (?, ?, ?, ?, ?, 'active', 'recall', ?, 'project')
+        `)
+      : sqlite.prepare(`
+          INSERT INTO memories (kind, content, source, updated_at, device_id, status, project_id, scope)
+          VALUES (?, ?, ?, ?, ?, 'candidate', ?, 'project')
+        `)
     const stmtCandidateDup = sqlite.prepare(
-      `SELECT 1 FROM memories WHERE deleted = 0 AND source = ? AND content = ?`
+      `SELECT 1 FROM memories WHERE deleted = 0 AND status != 'retired' AND project_id = ? AND content = ?`
     )
     const stmtProjectsWithSessions = sqlite.prepare(`
       SELECT p.id FROM projects p
@@ -344,11 +362,14 @@ const plugin: MemorySQLPlugin = {
           }
           if (stopped || !sqlite.open) break
           if (!result) {
+            const progressRows = hasHandoffs
+              ? (stmtPendingProgress.all(projectId, Date.now() - 7 * 86_400_000) as Array<{ content: string }>)
+              : (stmtPendingProgress.all(projectId) as Array<{ content: string }>)
             result = buildRulesDigest(
               project.name,
               sessions,
               prev,
-              (stmtPendingProgress.all(projectId) as Array<{ content: string }>).map((r) => r.content),
+              progressRows.map((r) => r.content),
               llmBroken ? 'fallback' : 'unconfigured'
             )
           }
@@ -379,13 +400,13 @@ const plugin: MemorySQLPlugin = {
             device_id: deviceId
           })
           lastDigestId = Number(inserted.lastInsertRowid)
-          // 候选记忆:同源同内容去重后进入现有「候选 → 用户确认」链路
+          // 总结附带的经验条目直接进入 L2 按需经验库(tier='recall',可搜但不抢核心首屏)
           const source = `project-digest:${projectId}`
           for (const c of result.candidates) {
-            const content = c.content.trim()
-            if (!content || stmtCandidateDup.get(source, content)) continue
-            const kind = ['fact', 'preference', 'decision'].includes(c.kind) ? c.kind : 'fact'
-            stmtInsertCandidate.run(kind, redact(content.slice(0, 1000)), source, now, deviceId, projectId)
+            const content = redact(c.content.trim().slice(0, 1000))
+            if (!content || stmtCandidateDup.get(projectId, content)) continue
+            const kind = ['fact', 'preference', 'decision', 'pitfall'].includes(c.kind) ? c.kind : 'fact'
+            stmtInsertCandidate.run(kind, content, source, now, deviceId, projectId)
           }
           // 每轮推进水位(而非只在整个触发结束):中途失败/退出也已消化完的部分不重复处理
           setState(projectId, {

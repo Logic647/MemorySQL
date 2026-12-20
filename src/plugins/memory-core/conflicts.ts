@@ -4,6 +4,10 @@ export interface ConflictItem {
   id: number
   kind: string
   content: string
+  scope?: 'global' | 'project' | string
+  projectName?: string | null
+  tier?: string | null
+  topicKey?: string | null
 }
 
 export interface ConflictPair {
@@ -20,48 +24,96 @@ const clip = (t: string, max: number): string => {
 /**
  * 冲突检测专用的系统提示词。
  *
- * 不传 system 时 `llm-refine` 会落到会话摘要器的 SYSTEM_PROMPT(要求输出
- * `{title, summary}` 对象),与下面的用户提示词(要求 `[{a,b,reason}]` 数组)
- * 直接打架 —— 模型遵守 system 时解析器只能得到空数组,表现成「未发现矛盾」的
- * 假阴性。所以这里必须显式传。
+ * 必须显式传入,避免回落到会话摘要器的 `{title, summary}` 系统提示词。
  */
 export const CONFLICT_SYSTEM =
-  '你是知识库记忆的矛盾审查器。只输出一个 JSON 数组,元素形如 {"a":id,"b":id,"reason":"矛盾原因"};没有矛盾时只输出 []。不要输出标题、摘要、解释或任何其它文字。'
+  '你是知识库记忆的矛盾审查器。只输出一个 JSON 数组,元素形如 {"a":id,"b":id,"reason":"矛盾原因"};没有矛盾时只输出 []。不要输出思考过程、代码块、标题或任何其它文字。'
 
-/**
- * LLM-based memory conflict detection (the last M6 governance item). The LLM
- * only *reports* suspicious pairs — nothing is auto-retired; the user decides
- * in the UI. Falls back gracefully when no LLM is configured (caller checks).
- */
 export function buildConflictPrompt(items: ConflictItem[]): string {
   const list = items
-    // 逐字段脱敏:对整段提示词 redact 会把 JSON 引号里的凭据连同结构一起吃掉
-    .map((i) => JSON.stringify({ id: i.id, kind: i.kind, content: redact(clip(i.content, 160)) }))
+    // 逐字段脱敏并附带作用域与项目名,防止模型把不同项目的技术栈差异误报成矛盾
+    .map((i) =>
+      JSON.stringify({
+        id: i.id,
+        scope: i.scope === 'project' ? `project:${redact(i.projectName ?? '未知项目')}` : 'global',
+        kind: i.kind,
+        ...(i.tier ? { tier: i.tier } : {}),
+        ...(i.topicKey ? { topic: redact(clip(i.topicKey, 60)) } : {}),
+        content: redact(clip(i.content, 180))
+      })
+    )
     .join('\n')
   return [
-    '下面是知识库中的若干条记忆(JSON)。请找出**互相矛盾**的记录对:',
-    '同一事实/状态的新旧两个版本(如"服务器用 SSH 推送" vs "服务器改用 HTTPS 推送")、互斥的结论、冲突的偏好。',
-    '单纯的补充、细化、不同主题或不同项目之间的差异**不算**矛盾。',
+    '下面是知识库中的若干条活跃记忆(每行一个 JSON)。请找出**同一作用域内互相矛盾**的记录对:',
+    '同一项目(或同在 global)下同一事实/决策/规范的新旧互斥版本(如"服务器用 SSH 推送" vs "服务器改用 HTTPS 推送")或直接冲突的偏好。',
+    '注意:不同项目(`scope` 不同)之间的技术栈或规范差异**绝对不算**矛盾;单纯的补充或细化也不算矛盾。',
     '只输出 JSON 数组,格式 [{"a":id,"b":id,"reason":"矛盾原因"}],按严重程度排序;没有矛盾输出 []。不要输出其它文字。',
     '',
     list
   ].join('\n')
 }
 
-export function parseConflictResponse(text: string, validIds: Set<number>): ConflictPair[] {
-  const cleaned = text.replace(/```json|```/g, '').trim()
-  const start = cleaned.indexOf('[')
-  const end = cleaned.lastIndexOf(']')
-  if (start < 0 || end <= start) return []
-  let items: Array<{ a?: unknown; b?: unknown; reason?: unknown }>
-  try {
-    items = JSON.parse(cleaned.slice(start, end + 1)) as typeof items
-  } catch {
-    return []
+function stripThinkBlocks(raw: string): string {
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<think>[\s\S]*$/gi, ' ')
+    .replace(/```json|```/gi, '')
+    .trim()
+}
+
+function balancedBracketEnd(s: string, start: number): number {
+  let depth = 0
+  let inStr = false
+  let esc = false
+  for (let i = start; i < s.length; i++) {
+    const c = s[i]
+    if (esc) {
+      esc = false
+      continue
+    }
+    if (c === '\\') {
+      esc = true
+      continue
+    }
+    if (c === '"') {
+      inStr = !inStr
+      continue
+    }
+    if (inStr) continue
+    if (c === '[') depth++
+    else if (c === ']') {
+      depth--
+      if (depth === 0) return i
+    }
   }
+  return -1
+}
+
+export function parseConflictResponse(text: string, validIds: Set<number>): ConflictPair[] {
+  const cleaned = stripThinkBlocks(text)
+  if (!cleaned) return []
+
+  let items: Array<{ a?: unknown; b?: unknown; reason?: unknown }> | null = null
+  for (let i = 0; i < cleaned.length; i++) {
+    if (cleaned[i] !== '[') continue
+    const end = balancedBracketEnd(cleaned, i)
+    if (end < 0) break
+    try {
+      const parsed = JSON.parse(cleaned.slice(i, end + 1)) as unknown
+      if (Array.isArray(parsed)) {
+        items = parsed as Array<{ a?: unknown; b?: unknown; reason?: unknown }>
+        break
+      }
+    } catch {
+      /* continue scanning for next balanced JSON array */
+    }
+  }
+  if (!items) return []
+
   const seen = new Set<string>()
   const out: ConflictPair[] = []
   for (const it of items) {
+    if (!it || typeof it !== 'object') continue
     const a = Number(it.a)
     const b = Number(it.b)
     const reason = typeof it.reason === 'string' ? it.reason.trim() : ''

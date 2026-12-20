@@ -4,6 +4,35 @@
 
 ---
 
+## 2026-12-20 · 记忆层重构(方案 A:三层认知记忆 + L0 工作台交接卡 + 轻量取代链 + 可撤销整理)
+
+结合本机真库诊断(`log_progress` 22 条积压在 `candidate`、`distill` 69 退/0 活跃、82% 记忆 `access_count=0`、47.5% digest 为 `rules` 降级版)与主流 agent 记忆实践(MemGPT/Letta、Claude Code、claude-mem、Hindsight 等),完成整套记忆层重构,并**一并清零全仓审查留待本批次处理的全部 6 项记忆层缺陷**:
+
+### 一、数据模型与无损迁移(`core-schema` v11 + `memory-curator` v2)
+- **三层结构与取代链(`src/plugins/core-schema/migrations.ts`)**:`memories` 扩展 `tier('core'|'recall')`、`topic_key`、`superseded_by`、`curation_batch_id`、`memory_uid`(同步稳定键),`memories_fts` 重建并联合索引 `topic_key || ' ' || content`,触发器自动为裸 `INSERT` 补齐 `memory_uid`;新建 `project_handoffs`(L0 工作台交接卡表,7 天 TTL,带 `handoff_uid` 与完整同步字段)与 `session_artifacts`(确定性文件产出物索引表)。
+- **无损迁移策略**:自动把历史 `log_progress` 候选转存为 `project_handoffs` 并在 `memories` 中归档;废除 `candidate` 手动审批队列,其余存量候选全部平滑转正为 `status='active', tier='recall'`;锁定/手写/MCP/Hermes/画像/偏好及被访问过的决策自动升级为 `tier='core'`。
+- **确定性工程信号替代旧正则(`src/plugins/core-schema/artifacts.ts`,删除 `src/plugins/memory-core/distill.ts`)**:下线高误报的正则 `distill.ts`,改为在 `ingest.ts` 入库时零 LLM 从所有 `role='tool'` 消息参数确定性提取读/改/写文件路径入 `session_artifacts`,并在 `memory-core` 启动时(仅 GUI、`!ctx.headless`)对存量历史会话做一次一次性回填。
+
+### 二、MCP 工具矩阵 v3(8 → 9 工具,全向后兼容)
+- **`memory_get_context` (`src/plugins/core-schema/mcp-tools.ts`)**:置顶注入 L0 7 天内最新交接卡(无交接卡或已过期时自动回退到**确定性最近会话工作台快照**:最近诉求 + 最近结论 + `session_artifacts` 改动文件);随后注入 L1 `core` 常驻核心槽(不衰减);新增可选 `task` 参数触发 L2 动态混合召回(FTS5 + `sqlite-vec` 双路 RRF 融合 + `>= 0.6 * top1` 阈值 + `session_artifacts`),稀疏库(core ≤ 6)保留适量 recall 补足。
+- **`memory_write` & 新增 `memory_manage`**:新增 `pitfall`(踩坑与规程)第 5 类型,支持 `tier`、`topic_key`(同作用域自动归档旧记忆并写 `superseded_by`)、`supersedes_id`;MCP 查重仅认 `status='active'` 行(解决旧 `retired` 行阻塞重写的问题);新增第 9 工具 `memory_manage`(`update|archive|restore|pin|unpin`),对界面手写锁定记忆(`source='manual', locked=1`)实行保护。
+- **`memory_log_progress` & `memory_search`**:`memory_log_progress` 升级直写 `project_handoffs`(含 `files` 数组);`memory_search` 升级为 FTS5 + 语义双路 RRF 融合并附带 `session_artifacts` 命中;修复 `search.ts` 多词/两字中文查询在 FTS5 trigram 短语模式下的漏召回(增补按命中词数降序的词级回退)。同步更新 `mcp-instructions.ts` 与 `rules-writer.ts`。
+
+### 三、可撤销整理、冲突审查、按项目分发、同步与前端界面
+- **`memory-curator` v2(`curate.ts`、`index.ts`、`migrations.ts`)**:修复 `curate.ts:400` 6 参 `stmtUpdate` `RangeError`;新增 `memory_curation_batches` + `memory_curation_changes` 记录每批新增/更新/取代/归档前快照并提供 `undoCurationBatch` 一键撤销;新增 `op: 'supersede'` 与 5 类/分层支持;剥离 `<think>` 块防止误判 `looksLikeNoChange`;移除破坏性的批量 `retire` 候选 SQL;当最新 digest 为 `rules` 降级版时自动抽取最近 10 场主会话首尾对话作素材;补 `queued` 去重与 `stop()` 清理。
+- **`memory-core` & `memory-dispatch` & `semantic-search` & `sync-folder`**:`conflicts.ts` 补作用域/项目名隔离与 `<think>` 安全解析;`memory-dispatch` 新增按项目拆分的 `projects/<slug>.md`(L0 交接 + L1 核心 + L2 经验,全量出口 `redact()`);`semantic-search` 仅在存在 `topic_key` 时拼入前缀(避免无 key 时英文前缀稀释中文相似度)并监听 `memories:changed`;`sync-folder` 升级为 `memory_uid` LWW + 墓碑防复活(本地 `deleted=1` 不被更旧活跃包复活)+ `bundle.handoffs` 按 `handoff_uid` 同步。
+- **前端界面(`MemoriesView.tsx`、`api.ts`、`SettingsView.tsx`、`styles.css`)**:新增 L0 工作台交接卡展示/增删改区、服务端分页感知的 4 层级页签(全部有效 / 常驻核心 / 按需经验 / 已归档,修复旧客户端过滤 `retired` 问题)、5 类记忆编辑与一键置顶/移回/主题键/取代链标记、`loadSeqRef`/`loadingMoreRef` 竞态锁、以及「整理记录」一键撤销面板。
+
+### 四、验证
+- `npm run typecheck` → 0 错误;
+- `npm test` → **87 passed / 3 skipped (90 文件 · 977 passed / 7 skipped)**,含重写 `distill.test.ts`/`memory-distill-sources.test.ts` 与新增 `memory-v3-refactor.test.ts`(7 组端到端回归);
+- `npm run upstream:check` → 🟢 **8 正常 · 🔴 0 漂移 · 🟣 0 检查器故障**;
+- `npm run build` → main / preload / renderer 构建通过;
+- 隔离临时 `MEMORYSQL_DATA_DIR` 执行 `npx electron . --scan` → exit 0(捕获本机全部 9 家已装 agent 会话,0 条旧正则候选);
+- 真实历史库副本(`out/review-2026-12-11/real-db-copy.db`)执行 `Db.migrate()` `v10→v11` 干跑 → 零报错:22 条积压 `log_progress` 无损迁入 `project_handoffs`,其余 9 条 `candidate` 转正入 `recall`,471 条活跃记忆自动分层为 **95 条 `core` + 376 条 `recall`**,`missingUid=0`,`ftsRows=850`,从 20 场真实会话零 LLM 抽取出 **276 条** `session_artifacts`。
+
+---
+
 ## 2026-12-20 · 全仓审查 P1 + P2 + P3 修复批次(记忆层留待后续重构)
 
 对全仓 6 个分域(`src/main`、`core-schema`/同步、25 家捕获插件与契约、AI/总结/语义、渲染层、打包/CI/站点/看板/脚本/文档)执行只读深度复审,确认 **0 P0 · 18 P1 · 28 P2 · 12 P3**。按用户决策**一并处理全部非记忆层的 P1 + P2 + P3**,严格保持记忆层(`src/plugins/memory-{core,curator,dispatch}`、`src/renderer/src/MemoriesView.tsx`)不动以留待后续记忆层重构:

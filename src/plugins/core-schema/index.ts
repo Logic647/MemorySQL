@@ -4,9 +4,11 @@ import type { SessionSummaryRow, MessageRow, SearchHit } from '../../shared/type
 import { isHarnessNoiseUserMessage } from '../../shared/harness-noise'
 import { CORE_MIGRATIONS } from './migrations'
 import { normalizeProjects } from './project-merge'
-import { createIngestService, type IngestService } from './ingest'
+import { createIngestService, type IngestService, type HandoffInput, type MemoryTier } from './ingest'
 import { createSearchService, type SearchService } from './search'
 import { createMcpTools } from './mcp-tools'
+
+export type { HandoffInput, MemoryTier }
 
 export interface MemoriesService {
   upsertMemory(input: {
@@ -19,6 +21,10 @@ export interface MemoriesService {
     projectId?: number | null
     scope?: 'global' | 'project'
     locked?: boolean
+    tier?: MemoryTier
+    topicKey?: string | null
+    sourceSessionId?: number | null
+    curationBatchId?: number | null
   }): { id: number; changed: boolean }
   addMemory(input: {
     kind: string
@@ -30,7 +36,13 @@ export interface MemoriesService {
     tags?: string[]
     scope?: 'global' | 'project'
     locked?: boolean
-  }): { id: number; deduped?: boolean }
+    tier?: MemoryTier
+    topicKey?: string | null
+    supersedesId?: number | null
+    sourceSessionId?: number | null
+    curationBatchId?: number | null
+  }): { id: number; deduped?: boolean; supersededIds?: number[] }
+  saveHandoff?(input: HandoffInput): { id: number; uid: string }
 }
 
 const plugin: MemorySQLPlugin = {
@@ -91,7 +103,11 @@ const plugin: MemorySQLPlugin = {
       sqlite: ctx.db.sqlite,
       search,
       memories: ingest,
-      services: ctx.services
+      services: ctx.services,
+      onMemoryMutated: () => {
+        ctx.events.emit('memories:changed')
+        ctx.events.emit('sessions:changed')
+      }
     })
     for (const tool of mcpTools) {
       ctx.mcp.registerTool(tool)
@@ -384,18 +400,24 @@ const plugin: MemorySQLPlugin = {
     })
 
     ctx.ipc.handle('memories:list', (payload) => {
-      // paged: the memory list grows without bound (distill candidates, MCP
-      // writes), so the renderer fetches it in chunks.
-      // scope/project filters are pushed into SQL: the memory page now has a
-      // global/project switch, and filtering 2000 loaded rows client-side would
-      // make "项目记忆" look empty on large libraries.
-      const { limit = 500, offset = 0, scope, projectId, kind, status } = (payload ?? {}) as {
+      const {
+        limit = 500,
+        offset = 0,
+        scope,
+        projectId,
+        kind,
+        status,
+        tier,
+        includeArchived
+      } = (payload ?? {}) as {
         limit?: number
         offset?: number
         scope?: string
         projectId?: number
         kind?: string
         status?: string
+        tier?: string
+        includeArchived?: boolean
       }
       const cap = Math.min(Math.max(Math.trunc(Number(limit) || 500), 1), 2000)
       const where = ['m.deleted = 0']
@@ -412,38 +434,158 @@ const plugin: MemorySQLPlugin = {
         where.push('m.kind = ?')
         params.push(kind)
       }
+      if (tier === 'core' || tier === 'recall') {
+        where.push('m.tier = ?')
+        params.push(tier)
+      }
       if (status) {
         where.push('m.status = ?')
         params.push(status)
+      } else if (includeArchived === false) {
+        where.push("m.status = 'active'")
       }
       return ctx.db.sqlite
         .prepare(
           `SELECT m.id, m.kind, m.content, m.source, m.status, m.agent_type AS agentType,
                   m.tags, m.project_id AS projectId, p.name AS projectName,
-                  m.scope, m.locked, m.access_count AS accessCount, m.last_access_at AS lastAccessAt,
+                  m.scope, m.locked, m.tier, m.topic_key AS topicKey,
+                  m.superseded_by AS supersededBy, m.source_session_id AS sourceSessionId,
+                  m.curation_batch_id AS curationBatchId, m.memory_uid AS memoryUid,
+                  m.access_count AS accessCount, m.last_access_at AS lastAccessAt,
                   m.updated_at
              FROM memories m
              LEFT JOIN projects p ON p.id = m.project_id
             WHERE ${where.join(' AND ')}
-            ORDER BY m.kind, m.updated_at DESC, m.id DESC
+            ORDER BY CASE m.tier WHEN 'core' THEN 0 ELSE 1 END,
+                     m.locked DESC,
+                     m.kind,
+                     m.updated_at DESC,
+                     m.id DESC
             LIMIT ? OFFSET ?`
         )
         .all(...params, cap, Math.max(Math.trunc(Number(offset) || 0), 0))
     })
 
-    // 记忆页的项目筛选器:只列真正有项目记忆的项目(按条数降序)。
-    // retired 不计入:自动整理会持续停用旧候选,侧栏计数要和默认列表一致。
+    // 记忆页的项目筛选器:列出有活跃项目记忆或交接卡的项目(按活跃记忆条数降序)。
     ctx.ipc.handle('memories:projects', () => {
       return ctx.db.sqlite
         .prepare(
-          `SELECT p.id, p.name, COUNT(m.id) AS count
+          `SELECT p.id, p.name,
+                  (SELECT COUNT(*) FROM memories m
+                    WHERE m.project_id = p.id AND m.deleted = 0 AND m.scope = 'project' AND m.status = 'active') AS count
              FROM projects p
-             JOIN memories m ON m.project_id = p.id AND m.deleted = 0 AND m.scope = 'project' AND m.status != 'retired'
             WHERE p.deleted = 0
-            GROUP BY p.id
+              AND (
+                EXISTS (SELECT 1 FROM memories m WHERE m.project_id = p.id AND m.deleted = 0 AND m.scope = 'project' AND m.status = 'active')
+                OR EXISTS (SELECT 1 FROM project_handoffs h WHERE h.project_id = p.id AND h.deleted = 0)
+              )
             ORDER BY count DESC, p.name`
         )
         .all() as Array<{ id: number; name: string; count: number }>
+    })
+
+    // L0 工作台交接卡 IPC(记忆页展示/编辑/清理)
+    ctx.ipc.handle('handoffs:list', (payload) => {
+      const { projectId, limit = 20 } = (payload ?? {}) as { projectId?: number | null; limit?: number }
+      const cap = Math.min(Math.max(Math.trunc(Number(limit) || 20), 1), 100)
+      const where = ['h.deleted = 0']
+      const params: Array<string | number> = []
+      if (typeof projectId === 'number' && projectId > 0) {
+        where.push('h.project_id = ?')
+        params.push(projectId)
+      }
+      return ctx.db.sqlite
+        .prepare(
+          `SELECT h.id, h.handoff_uid AS handoffUid, h.project_id AS projectId, p.name AS projectName,
+                  h.project_hint AS projectHint, h.done, h.next_steps AS nextSteps,
+                  h.blockers, h.touched_files AS touchedFiles, h.agent_type AS agentType,
+                  h.source, h.source_session_id AS sourceSessionId,
+                  h.created_at AS createdAt, h.updated_at AS updatedAt
+             FROM project_handoffs h
+             LEFT JOIN projects p ON p.id = h.project_id
+            WHERE ${where.join(' AND ')}
+            ORDER BY h.created_at DESC, h.id DESC
+            LIMIT ?`
+        )
+        .all(...params, cap)
+    })
+
+    ctx.ipc.handle('handoffs:save', (payload) => {
+      const { id, projectId, done, nextSteps, blockers, touchedFiles } = (payload ?? {}) as {
+        id?: number
+        projectId?: number | null
+        done?: string
+        nextSteps?: string | null
+        blockers?: string | null
+        touchedFiles?: string[] | null
+      }
+      const cleanDone = (done ?? '').trim()
+      if (!cleanDone) throw new Error('交接卡「已完成」不能为空')
+      if (id && id > 0) {
+        const filesJson =
+          touchedFiles && touchedFiles.length > 0
+            ? JSON.stringify(touchedFiles.map((f) => f.trim()).filter(Boolean).slice(0, 30))
+            : null
+        ctx.db.sqlite
+          .prepare(
+            `UPDATE project_handoffs
+                SET project_id = COALESCE(?, project_id),
+                    done = ?,
+                    next_steps = ?,
+                    blockers = ?,
+                    touched_files = COALESCE(?, touched_files),
+                    updated_at = ?
+              WHERE id = ? AND deleted = 0`
+          )
+          .run(
+            projectId ?? null,
+            cleanDone.slice(0, 3000),
+            nextSteps?.trim().slice(0, 2000) || null,
+            blockers?.trim().slice(0, 2000) || null,
+            filesJson,
+            Date.now(),
+            id
+          )
+        ctx.events.emit('memories:changed')
+        ctx.events.emit('sessions:changed')
+        return { id }
+      }
+      const res = ingest.saveHandoff({
+        projectId: projectId ?? null,
+        done: cleanDone,
+        nextSteps: nextSteps ?? null,
+        blockers: blockers ?? null,
+        touchedFiles: touchedFiles ?? null,
+        source: 'manual'
+      })
+      ctx.events.emit('memories:changed')
+      ctx.events.emit('sessions:changed')
+      return res
+    })
+
+    ctx.ipc.handle('handoffs:delete', (payload) => {
+      const { id } = (payload ?? {}) as { id?: number }
+      if (!id) throw new Error('handoffs:delete requires id')
+      ctx.db.sqlite
+        .prepare('UPDATE project_handoffs SET deleted = 1, updated_at = ? WHERE id = ?')
+        .run(Date.now(), id)
+      ctx.events.emit('memories:changed')
+      ctx.events.emit('sessions:changed')
+      return { ok: true }
+    })
+
+    ctx.ipc.handle('artifacts:bySession', (payload) => {
+      const { sessionId } = (payload ?? {}) as { sessionId?: number }
+      if (!sessionId) return []
+      return ctx.db.sqlite
+        .prepare(
+          `SELECT id, path, basename, action, tool_name AS toolName, seq
+             FROM session_artifacts
+            WHERE session_id = ? AND deleted = 0
+            ORDER BY CASE action WHEN 'write' THEN 0 WHEN 'edit' THEN 1 WHEN 'touch' THEN 2 ELSE 3 END, seq ASC
+            LIMIT 100`
+        )
+        .all(sessionId)
     })
 
     ctx.ipc.handle('stats:overview', () => {
