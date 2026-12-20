@@ -75,6 +75,11 @@ function startServer(): void {
         )
         return
       }
+      if (req.url === '/mcp' && req.method !== 'POST') {
+        // MCP Streamable HTTP 规范(2025-03-26/2025-06-18):不支持服务端主动 SSE 流时对 GET/DELETE 返回 405
+        res.writeHead(405, { Allow: 'POST' }).end()
+        return
+      }
       if (req.method !== 'POST' || req.url !== '/mcp') {
         res.writeHead(404).end()
         return

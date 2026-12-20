@@ -350,6 +350,11 @@ async function checkJsonl(c: AgentContract, root: string): Promise<CheckResult> 
       const m = await import('../src/plugins/capture-copilot/copilot-parser.ts')
       return m.parseCopilotSessionDir(path.dirname(fp))
     },
+    antigravity: async (fp) => {
+      const m = await import('../src/plugins/capture-antigravity/antigravity-parser.ts')
+      // fp = <root>/brain/<id>/.system_generated/logs/transcript[_full].jsonl
+      return m.parseAntigravitySessionDir(path.dirname(path.dirname(path.dirname(fp))))
+    },
     dsh: async (fp) => {
       const m = await import('../src/plugins/capture-dsh/dsh-parser.ts')
       const text = m.decodeDshFile(fp)

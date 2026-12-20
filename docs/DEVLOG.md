@@ -4,6 +4,43 @@
 
 ---
 
+## 2026-12-20 · Google Antigravity 完整适配(会话捕获 + Streamable HTTP MCP + 规则 + 进程检测 + 契约台账)
+
+早期调研(0.5.1 HANDOFF / 11-10 magpie survey)认为 Antigravity 桌面版正文加密、MCP 仅支持 stdio 桥。本次在 Windows 真机(`~/.gemini/antigravity`、`~/.gemini/antigravity-cli`、`~/.gemini/config`)实测确认 **Antigravity 2.x(App / IDE / `agy` CLI)** 已全面支持明文转录落盘与 Streamable HTTP MCP,据此完成端到端适配:
+
+### 一、会话捕获插件 `src/plugins/capture-antigravity/`
+
+- **双根覆盖**:默认扫描 `~/.gemini/antigravity`(桌面 App / 统一会话)并自动带上 `~/.gemini/antigravity-cli`(`agy` CLI),按 `externalId` 去重(优先 `endedAt` 更新 / 消息更多者);不导入密钥文件,不改动任何源目录文件。
+- **纯 Node 转录解析(`antigravity-parser.ts`)**:
+  - 优先读 `<root>/brain/<id>/.system_generated/logs/transcript_full.jsonl`(完整明文,assistant 长回复不截断),缺则回落 `transcript.jsonl`;watch 正则精确匹配主转录文件与 `annotations/<id>.pbtxt`,排除 `logs/chunks/` 分片副本。
+  - `USER_INPUT`:剥除 `<USER_REQUEST>` 外壳与 `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` 元标签。
+  - `PLANNER_RESPONSE`:保留正文与 `tool_calls`(将二次 JSON 编码的 `args` 字符串值还原为可读对象,转 `role: 'tool'`),跳过 `thinking` 与无正文/无工具调用的 `CANCELED` 项;`GENERIC`(工具长输出)与 `SYSTEM_MESSAGE` 不进消息正文,但 `GENERIC` 仍推进 `endedAt`。
+  - **`step_index` 回退裁枝**(真机实测 `7c377a2f` 暴露):用户在会话里编辑重发消息时,append-only 日志会以更小的 `step_index` 追加新分支;解析器遇到 `step_index <= 已有步骤` 时裁掉 `>= step_index` 的旧分支,防止被改掉的旧提示和取消回复混进时间线。
+- **只读 SQLite 元数据与 sidecar 增强(`antigravity-meta.ts`)**:
+  - 经 `openForeignDb` 只读读取 `<root>/conversation_summaries.db`(遇 `-wal` 无 `-shm` 自动走快照):取 `conversation_summaries`(title / `workspace_uris` 的 `file://` URI 解码 → `cwd` / `project_id` / `parent_conversation_id` / `nesting_depth` / `last_modified_time`)、`conversation_parents`(补充父子关系)与 `conversations_fts`(`chunk_index=-1` 的 `archived` 归档标记)。
+  - 兜底:`annotations/<id>.pbtxt` 补 title/archived;`~/.gemini/config/projects/<project_id>.json` 的 `gitFolder.folderUri` / `folderUri` 补 `cwd`。
+- **Gemini CLI 扫描隔离**:`capture-gemini/gemini-parser.ts` 的 `findGeminiFiles` 跳过 `~/.gemini` 下的 `antigravity` / `antigravity-cli` / `config`,避免两家同居 `~/.gemini/` 时 Antigravity 的上百个配置/插件 JSON 抢占 `upstream:check` 对 Gemini CLI 的 8 样本额度。
+
+### 二、MCP 直连、使用规则、早启进程检测与界面
+
+- **MCP Streamable HTTP 直连(`agent-connect.ts` + `mcp-server/index.ts`)**:
+  - Antigravity 2.x 内置文档(`agy-customizations/docs/mcp_servers.md`)明确支持 Streamable HTTP(`~/.gemini/config/mcp_config.json` 写 `mcpServers.memorysql = { url }`,兼容旧键 `serverUrl`,移除 legacy SSE);连接向导新增 `antigravity` 连接器(只认 `antigravity` / `antigravity-cli` / `config/mcp_config.json`,不误认只有 `~/.gemini` 的 Gemini CLI),写后按台账回读校验 `$.mcpServers.memorysql.url`。
+  - `mcp-server/index.ts` 补齐 Streamable HTTP 规范:对 `/mcp` 的非 `POST` 请求(`GET`/`DELETE`)返回 `405 Method Not Allowed`(`Allow: POST`),而非 `404`。
+- **使用规则(`upstream-agents.ts`)**:登记项目级 `['AGENTS.md', 'GEMINI.md']` 与用户级 `['.gemini/config/AGENTS.md', '.gemini/config/GEMINI.md', '.gemini/AGENTS.md', '.gemini/GEMINI.md']`(`evidence: 'docs'`,依据内置 `agy-customizations` 与官网 `antigravity.google/docs/rules`)。
+- **早启进程检测(`shared/agent-processes.ts`)**:Windows 真机实测进程名 `Antigravity.exe` → 登记 `'antigravity'` 及重连指引。
+- **界面与台账**:`shared/types.ts`、`shared/builtin-plugins.ts`、`main/index.ts`、`renderer/src/{App,SettingsView,plugin-groups,styles}`、`import-chat` 全线登记;`upstream/check.ts` 注册 `antigravity` 解析器,`upstream/ledger.json` 重导出至 **25 家 agent**,顺带清理 `claudecode`/`gemini` 条目里过时的 Antigravity stdio 旧注记。
+
+### 三、验证
+
+- `npm run ledger:export` → 25 家 agent 同步;
+- `npm run typecheck` → 0 错误;
+- `npm test` → **83 passed / 3 skipped (893 passed / 7 skipped)**,新增 `test/antigravity-capture.test.ts`(14 条回归);
+- `npm run upstream:check` → 🟢 **8 正常 · 🔴 0 漂移 · 🟣 0 检查器故障**,其中 `antigravity` 🟢 正常解析本机 `brain` 样本;
+- `npm run build` → main/preload/renderer 构建通过;
+- 真机无头验收:隔离临时 `MEMORYSQL_DATA_DIR` 执行 `npx electron . --scan`(exit 0),`capture-antigravity` 捕获本机全部 **4/4** 真实会话(含当前会话 `Antigravity Program Adaptation` → 自动归属 `H:\桌面\MemorySQL` / `MemorySQL` 项目,155 消息;旧会话 `7c377a2f` 回退旧分支已裁干净)。
+
+---
+
 ## 2026-12-20 · 对照 magpie 插件适配反馈修桌面端 + 更新统计不再有任何关闭口
 
 同一天的两件事。

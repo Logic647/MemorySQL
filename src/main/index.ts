@@ -59,6 +59,7 @@ import captureMinimax from '../plugins/capture-minimax'
 import captureDeveco from '../plugins/capture-deveco'
 import captureMimocode from '../plugins/capture-mimocode'
 import captureCopilot from '../plugins/capture-copilot'
+import captureAntigravity from '../plugins/capture-antigravity'
 import mcpServer from '../plugins/mcp-server'
 import privacyExport from '../plugins/privacy-export'
 import syncArchive from '../plugins/sync-archive'
@@ -117,6 +118,7 @@ const BUILTIN_PLUGINS = [
   captureDeveco,
   captureMimocode,
   captureCopilot,
+  captureAntigravity,
   captureWatcher,
   importChat,
   mcpServer,

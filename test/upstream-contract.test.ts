@@ -97,7 +97,7 @@ describe('台账自洽性(防台账腐化)', () => {
   })
 
   it('jsonl 源必须声明 parser 名', () => {
-    const known = ['claude', 'codex', 'qwen', 'kimi', 'workbuddy', 'qoder', 'dsh', 'droid', 'pi', 'grok', 'minimax', 'copilot']
+    const known = ['claude', 'codex', 'qwen', 'kimi', 'workbuddy', 'qoder', 'dsh', 'droid', 'pi', 'grok', 'minimax', 'copilot', 'antigravity']
     for (const a of AGENTS) {
       if (a.source.kind === 'jsonl') {
         expect(known, `${a.id} 的 parser 未在 check.ts 注册`).toContain(a.source.jsonl.parser)

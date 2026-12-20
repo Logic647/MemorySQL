@@ -553,6 +553,22 @@ startup_timeout_sec = 30`,
     snippet: (url) =>
       `// ~/.config/mimocode/mimocode.json(opencode 形状,type 必填):\n{\n  "mcp": {\n    "memorysql": { "type": "remote", "url": "${url}", "enabled": true }\n  }\n}`,
     verify: ledgerVerify('mimocode')
+  },
+  {
+    id: 'antigravity',
+    label: 'Antigravity',
+    detect: (home) =>
+      fs.existsSync(path.join(home, '.gemini', 'antigravity')) ||
+      fs.existsSync(path.join(home, '.gemini', 'antigravity-cli')) ||
+      fs.existsSync(path.join(home, '.gemini', 'config', 'mcp_config.json')),
+    configPath: (home) => path.join(home, '.gemini', 'config', 'mcp_config.json'),
+    apply: (configPath, url) =>
+      mergeJson(configPath, (root) => {
+        setNested(root, ['mcpServers', 'memorysql'], { url })
+      }),
+    snippet: (url) =>
+      `agy mcp add --type http memorysql ${url}\n// 或 ~/.gemini/config/mcp_config.json(Streamable HTTP;老版本 IDE 可把 url 改为 serverUrl):\n{\n  "mcpServers": {\n    "memorysql": { "url": "${url}" }\n  }\n}`,
+    verify: ledgerVerify('antigravity')
   }
 ]
 

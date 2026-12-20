@@ -27,6 +27,7 @@ export type AgentType =
   | 'deveco'
   | 'mimocode'
   | 'copilot'
+  | 'antigravity'
   | (string & {})
 export type MessageRole = 'user' | 'assistant' | 'tool' | 'system'
 

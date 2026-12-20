@@ -246,7 +246,7 @@ export const AGENTS: AgentContract[] = [
       jsonpath: '$.mcpServers.memorysql',
       requiredKeys: ['type', 'url'],
       valueHints: { type: 'http' },
-      note: '现走 HTTP 直连(type=http);Antigravity 一路仍限 stdio,需 resources/mcp-bridge.mjs 桥'
+      note: '现走 HTTP 直连(type=http)'
     },
     rules: { project: ['CLAUDE.md'], user: ['.claude/CLAUDE.md'], evidence: 'convention' },
     riskKeywords: DEFAULT_RISK_KEYWORDS
@@ -328,7 +328,7 @@ export const AGENTS: AgentContract[] = [
       jsonpath: '$.mcpServers.memorysql',
       requiredKeys: ['command', 'args'],
       note:
-        'Antigravity MCP 走 ~/.gemini/config/mcp_config.json,仅支持 stdio(serverUrl 标 SSE,与本项目 Streamable HTTP 不兼容),推荐 stdio 桥'
+        'Gemini CLI MCP 走 ~/.gemini/settings.json 的 stdio 桥;Google Antigravity 独立使用 ~/.gemini/config/mcp_config.json(Streamable HTTP)'
     },
     rules: { project: ['GEMINI.md'], evidence: 'convention', note: 'gemini-cli 通行约定;NAS 未配 auth,金丝雀待跑' },
     riskKeywords: DEFAULT_RISK_KEYWORDS
@@ -1016,6 +1016,55 @@ export const AGENTS: AgentContract[] = [
       note: 'opencode 形状;上游 README 写明 .mimocode/mimocode.jsonc(项目级)/全局 ~/.config/mimocode/mimocode.jsonc,JSONC 含注释时连接器会拒写并提示手工'
     },
     rules: { project: ['AGENTS.md'], evidence: 'source', note: 'OpenCode fork 沿用 AGENTS.md 约定(上游开源可查);装好后金丝雀复核' },
+    riskKeywords: DEFAULT_RISK_KEYWORDS
+  },
+  {
+    id: 'antigravity',
+    name: 'Antigravity',
+    agentType: 'antigravity',
+    upstream: {
+      kind: 'none',
+      note: 'Google Antigravity 闭源(桌面 App / IDE / agy CLI),更新日志发布在 antigravity.google/docs/changelog.md,无 GitHub release/npm —— 仅黑盒守'
+    },
+    monitor: 'blackbox_only',
+    localRoots: ['.gemini/antigravity/brain', '.gemini/antigravity-cli/brain'],
+    source: {
+      kind: 'jsonl',
+      jsonl: {
+        fileMatch: '**/.system_generated/logs/transcript_full.jsonl',
+        requiredPaths: ['type', 'created_at'],
+        parser: 'antigravity',
+        fileSuffixes: ['transcript_full.jsonl', 'transcript.jsonl'],
+        note:
+          '**2026-12-20 Windows 真机实测**:Antigravity 2.x(App 与 agy CLI)在 ' +
+          '`~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl`(完整明文,优先;compact `transcript.jsonl` 兜底)落盘对话,' +
+          '不再仅存加密 `.pb`;同根 `conversation_summaries.db`(conversation_summaries / conversations_fts / conversation_parents)与 ' +
+          '`annotations/<id>.pbtxt` 提供标题、workspace_uris(file:// URI → cwd)、子代理与归档标记,' +
+          '`~/.gemini/config/projects/<project_id>.json` 作项目路径兜底。' +
+          '编辑/重发消息会导致 append-only 日志里 `step_index` 回退,解析器按回退裁掉旧分支'
+      }
+    },
+    mcp: {
+      file: '.gemini/config/mcp_config.json',
+      jsonpath: '$.mcpServers.memorysql',
+      requiredKeys: ['url'],
+      note:
+        'Antigravity 2.x 内置文档(`agy-customizations/docs/mcp_servers.md`)明确支持 Streamable HTTP: ' +
+        '`mcpServers.<name>.url`(兼容旧键 `serverUrl`;已移除 legacy HTTP+SSE)。CLI 可用 `agy mcp add --type http memorysql <url>`'
+    },
+    rules: {
+      project: ['AGENTS.md', 'GEMINI.md'],
+      user: [
+        '.gemini/config/AGENTS.md',
+        '.gemini/config/GEMINI.md',
+        '.gemini/AGENTS.md',
+        '.gemini/GEMINI.md'
+      ],
+      evidence: 'docs',
+      note:
+        '内置文档 `agy-customizations/SKILL.md`、`docs/rules.md` 与官网 `antigravity.google/docs/rules` 均确认:' +
+        '项目级向上发现 AGENTS.md / GEMINI.md;全局发现 ~/.gemini/config/AGENTS.md(及 GEMINI.md / ~/.gemini/ 下同名文件)'
+    },
     riskKeywords: DEFAULT_RISK_KEYWORDS
   }
 ]

@@ -59,6 +59,7 @@ const PLUGIN_DESC: Record<string, string> = {
   'capture-cursor': 'Cursor 会话捕获(实验性)',
   'capture-opencode': 'OpenCode / Copilot CLI 会话捕获',
   'capture-dsh': 'DeepSeek Harness(dsh)会话捕获',
+  'capture-antigravity': 'Google Antigravity 会话捕获(桌面 App / IDE / CLI)',
   'capture-watcher': '项目文件监听(AGENTS.md 等只读导入)',
   'import-chat': '对话导入 —— 粘贴/导入对话文本,覆盖加密与云端 agent',
   'mcp-server': 'MCP 服务端 —— 所有 agent 的连接入口',
@@ -1699,7 +1700,8 @@ const CAPTURE_AGENTS: CaptureAgent[] = [
   { id: 'capture-minimax', label: 'MiniMax Code', pathKey: 'sourceRoot' },
   { id: 'capture-deveco', label: 'DevEco Code', pathKey: 'sourceRoot' },
   { id: 'capture-mimocode', label: 'MiMo Code', pathKey: 'sourceRoot' },
-  { id: 'capture-copilot', label: 'GitHub Copilot CLI', pathKey: 'sourceRoot' }
+  { id: 'capture-copilot', label: 'GitHub Copilot CLI', pathKey: 'sourceRoot' },
+  { id: 'capture-antigravity', label: 'Antigravity', pathKey: 'sourceRoot' }
 ]
 
 function AgentCaptureSection() {
@@ -1948,7 +1950,8 @@ const CONNECT_AGENTS = [
   { id: 'omo', label: 'OmO' },
   { id: 'deveco', label: 'DevEco Code' },
   { id: 'mimocode', label: 'MiMo Code' },
-  { id: 'copilot', label: 'Copilot CLI' }
+  { id: 'copilot', label: 'Copilot CLI' },
+  { id: 'antigravity', label: 'Antigravity' }
 ]
 
 function AgentConnectSection() {

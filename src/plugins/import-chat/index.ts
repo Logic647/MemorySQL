@@ -25,6 +25,7 @@ const ASSISTANT_TOKENS = new Set([
   'kimi',
   'deepseek',
   'copilot',
+  'antigravity',
   '模型',
   '机器人'
 ])

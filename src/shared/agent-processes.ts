@@ -30,7 +30,9 @@ export const AGENT_PROCESSES: readonly AgentProcess[] = [
   // %LOCALAPPDATA%\Programs\@opencode-aidesktop\OpenCode.exe
   { agent: 'OpenCode', names: ['opencode'], reconnect: '重启 OpenCode 或新开会话' },
   // G:\Hermes Agent CN Desktop\hermes-agent-cn-desktop.exe(国际版的名字没见过,不登记)
-  { agent: 'Hermes', names: ['hermes-agent-cn-desktop'], reconnect: '重启 Hermes 或新开会话' }
+  { agent: 'Hermes', names: ['hermes-agent-cn-desktop'], reconnect: '重启 Hermes 或新开会话' },
+  // %LOCALAPPDATA%\Programs\antigravity\Antigravity.exe(2026-12-20 Windows 真机实测)
+  { agent: 'Antigravity', names: ['antigravity'], reconnect: '重启 Antigravity 或在 MCP Servers 面板刷新' }
 ]
 
 export interface RunningProcess {
