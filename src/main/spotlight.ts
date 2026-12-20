@@ -1,8 +1,18 @@
-import { app, BrowserWindow, globalShortcut, Menu, nativeImage, nativeTheme, screen, Tray } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  globalShortcut,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  screen,
+  shell,
+  Tray
+} from 'electron'
 import path from 'node:path'
 import type { SettingsStore } from './core/settings'
 import { THEME_KEY, normalizeThemeSetting, resolveTheme, themeBackground } from './core/theme'
-import { withinRoot } from './core/safe-path'
+import { isTrustedRendererUrl, parseDevRendererUrl, withinRoot } from './core/safe-path'
 
 export interface SpotlightController {
   toggle(): void
@@ -88,29 +98,33 @@ export function setupSpotlight(deps: {
       }
     })
     spotlight.setAlwaysOnTop(true, 'screen-saver')
-    if (process.env.ELECTRON_RENDERER_URL) {
-      // 开发模式的渲染服务地址来自环境变量:必须是 http/https,且不能指向
-      // 环回/私网地址(只允许本机开发端口)
-      const url = process.env.ELECTRON_RENDERER_URL
-      let parsed: URL
-      try {
-        parsed = new URL(url)
-      } catch {
-        throw new Error(`ELECTRON_RENDERER_URL 不是合法 URL: ${url}`)
+    const outDir = path.dirname(import.meta.dirname)
+    const rendererDir = path.join(outDir, 'renderer')
+    spotlight.webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url) || url.startsWith('mailto:')) {
+        void shell.openExternal(url)
       }
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        throw new Error(`ELECTRON_RENDERER_URL 只允许 http/https: ${parsed.protocol}`)
+      return { action: 'deny' }
+    })
+    spotlight.webContents.on('will-navigate', (e, url) => {
+      if (!isTrustedRendererUrl(url, rendererDir)) {
+        e.preventDefault()
+        if (/^https?:\/\//i.test(url) || url.startsWith('mailto:')) {
+          void shell.openExternal(url)
+        }
       }
+    })
+    const devUrl = parseDevRendererUrl(process.env.ELECTRON_RENDERER_URL)
+    if (devUrl) {
       spotlight
-        .loadURL(`${parsed.origin}/?spotlight=1`)
+        .loadURL(`${devUrl.origin}/?spotlight=1`)
         .catch((err) => console.error('[spotlight] loadURL 失败:', err))
     } else {
       // 渲染层入口在构建产物目录内(out/renderer/index.html),以模块所在目录
       // 为基准校验,不做任何用户输入拼接
-      const outDir = path.dirname(import.meta.dirname)
       const indexFile = withinRoot(
         outDir,
-        path.join(outDir, 'renderer', 'index.html'),
+        path.join(rendererDir, 'index.html'),
         '渲染层入口'
       )
       spotlight
@@ -149,6 +163,12 @@ export function setupSpotlight(deps: {
   }
 
   const openSessionInMain = (id: number): void => {
+    if (id === 0) {
+      showMain()
+      if (!win.isDestroyed()) win.webContents.send('push:open-memories')
+      spotlight?.hide()
+      return
+    }
     if (!id || Number.isNaN(id)) return
     showMain()
     if (!win.isDestroyed()) win.webContents.send('push:open-session', id)

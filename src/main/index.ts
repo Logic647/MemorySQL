@@ -1,11 +1,18 @@
 import { app, BrowserWindow, ipcMain, nativeTheme, shell } from 'electron'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { resolveAppEnv, defaultDataDir } from './core/env'
-import { withinRoot } from './core/safe-path'
+import {
+  isTrustedRendererUrl,
+  parseDevRendererUrl,
+  resolveAllowedOpenDir,
+  withinRoot
+} from './core/safe-path'
 import { applyPendingImport } from './core/pending-import'
 import {
+  CLI_PARSE_ERROR,
   DISPATCH,
   EXPORT_ARCHIVE_DEST,
   GENERATE_DEVLOG,
@@ -588,21 +595,31 @@ function registerHostChannels(
   hostChannels.set('memorysql:host:agentConnect', async (payload) => {
     const { agent } = (payload ?? {}) as { agent?: string }
     const port = await actualMcpPort()
-    return connectAgent(String(agent ?? ''), port, process.env.APPDATA, process.env.LOCALAPPDATA)
+    const appData = app.getPath('appData')
+    const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local')
+    return connectAgent(String(agent ?? ''), port, appData, localAppData)
   })
   hostChannels.set('memorysql:host:agentSnippet', async (payload) => {
     const { agent } = (payload ?? {}) as { agent?: string }
     const port = await actualMcpPort()
-    return agentSnippet(String(agent ?? ''), port, process.env.APPDATA, process.env.LOCALAPPDATA)
+    const appData = app.getPath('appData')
+    const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local')
+    return agentSnippet(String(agent ?? ''), port, appData, localAppData)
   })
   hostChannels.set('memorysql:host:openPluginsDir', () => {
-    void shell.openPath(path.join(env.dataDir, 'plugins'))
+    const pluginsDir = path.join(env.dataDir, 'plugins')
+    fs.mkdirSync(pluginsDir, { recursive: true })
+    void shell.openPath(pluginsDir)
     return { ok: true }
   })
   // ---- curated paths + about page ---------------------------------------
   hostChannels.set('memorysql:host:paths', () => {
-    const backupDir = String(settings.get('sync-archive:backupDir', '') || '').trim() || path.join(env.dataDir, 'backups')
-    const dispatchDir = String(settings.get('memory-dispatch:dispatchDir', '') || '').trim() || path.join(env.vaultDir, 'dispatch')
+    const rawBackup = String(settings.get('sync-archive:backupDir', '') || '').trim()
+    const backupDir = rawBackup ? path.resolve(env.dataDir, rawBackup) : path.join(env.dataDir, 'backups')
+    const rawDispatch = String(settings.get('memory-dispatch:dispatchDir', '') || '').trim()
+    const dispatchDir = rawDispatch
+      ? path.resolve(env.dataDir, rawDispatch)
+      : path.join(env.vaultDir, 'dispatch')
     return {
       dataDir: env.dataDir,
       backupsDir: backupDir,
@@ -613,11 +630,12 @@ function registerHostChannels(
   })
   hostChannels.set('memorysql:host:openPath', (payload) => {
     const p = String((payload as { path?: string })?.path ?? '')
-    // 字符串前缀不认路径分隔符:`<dataDir>\..\..\Windows` 与 `<dataDir>-evil`
-    // 都能通过。统一走 withinRoot(等于 root 或以 root+sep 开头)。
-    // vaultDir 本来就在 dataDir 内,无需单列。
-    const target = withinRoot(env.dataDir, p, '打开路径')
-    if (!fs.existsSync(target)) throw new Error(`目录不存在: ${target}`)
+    const target = resolveAllowedOpenDir(p, {
+      dataDir: env.dataDir,
+      vaultDir: env.vaultDir,
+      customBackupDir: String(settings.get('sync-archive:backupDir', '') || ''),
+      customDispatchDir: String(settings.get('memory-dispatch:dispatchDir', '') || '')
+    })
     void shell.openPath(target)
     return { ok: true }
   })
@@ -737,28 +755,41 @@ function registerHostChannels(
     return { ok: true }
   })
   // storage relocation: snapshot db into the target, copy vault+settings,
-  // drop a one-shot marker and relaunch. The old dir is left untouched.
-  hostChannels.set('memorysql:host:dataDir', (payload: { dir?: string; reset?: boolean }) => {
+  // drop a one-shot marker (persisted into .datadir.json on boot) and relaunch.
+  hostChannels.set('memorysql:host:dataDir', async (payload: { dir?: string; reset?: boolean }) => {
     const defaultDir = defaultDataDir()
     if (payload?.reset) {
+      fs.mkdirSync(defaultDir, { recursive: true })
       fs.writeFileSync(
         path.join(defaultDir, '.datadir-pending'),
         JSON.stringify({ target: null }),
         'utf-8'
       )
+      await host.stopAll()
+      db.close()
+      running = null
       app.relaunch()
       app.exit(0)
       return { ok: true, relaunching: true }
     }
-    const target = path.resolve((payload?.dir ?? '').trim())
+    const rawDir = typeof payload?.dir === 'string' ? payload.dir.trim() : ''
+    if (!rawDir) throw new Error('请选择一个不同的目录')
+    const target = path.resolve(rawDir)
     if (!target || target === path.resolve(env.dataDir)) throw new Error('请选择一个不同的目录')
     if (path.resolve(target) === path.resolve(defaultDir) && env.dataDirIsCustom === false) {
       throw new Error('该目录已是默认位置')
     }
+    if (fs.existsSync(path.join(target, 'memory.db'))) {
+      throw new Error('目标目录已存在 memory.db,请选择空目录或先备份移走该文件')
+    }
     fs.mkdirSync(path.join(target, 'vault'), { recursive: true })
     db.sqlite.exec(`VACUUM INTO '${path.join(target, 'memory.db').replace(/'/g, "''")}'`)
-    fs.cpSync(env.vaultDir, path.join(target, 'vault'), { recursive: true })
-    if (fs.existsSync(env.settingsPath)) fs.copyFileSync(env.settingsPath, path.join(target, 'settings.json'))
+    if (fs.existsSync(env.vaultDir)) {
+      fs.cpSync(env.vaultDir, path.join(target, 'vault'), { recursive: true })
+    }
+    if (fs.existsSync(env.settingsPath)) {
+      fs.copyFileSync(env.settingsPath, path.join(target, 'settings.json'))
+    }
     // 数据目录后来多了两项,迁移清单必须跟着走:外部插件(用户自装)与
     // 语义组件缓存(约 100MB,不搬就要重新下载)。漏搬的表现是「迁移后
     // 自装插件全消失」,而 settings 里的开关还留着。
@@ -766,11 +797,15 @@ function registerHostChannels(
       const src = path.join(env.dataDir, sub)
       if (fs.existsSync(src)) fs.cpSync(src, path.join(target, sub), { recursive: true })
     }
+    fs.mkdirSync(defaultDir, { recursive: true })
     fs.writeFileSync(
       path.join(defaultDir, '.datadir-pending'),
       JSON.stringify({ target }),
       'utf-8'
     )
+    await host.stopAll()
+    db.close()
+    running = null
     app.relaunch()
     app.exit(0)
     return { ok: true, relaunching: true }
@@ -779,6 +814,8 @@ function registerHostChannels(
 
 function createWindow(host: PluginHost, events: EventBus, settings: SettingsStore): BrowserWindow {
   const theme = currentResolvedTheme(normalizeThemeSetting(settings.get(THEME_KEY, 'system')))
+  const outDir = path.dirname(import.meta.dirname)
+  const rendererDir = path.join(outDir, 'renderer')
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
@@ -786,7 +823,9 @@ function createWindow(host: PluginHost, events: EventBus, settings: SettingsStor
     // --hidden (login item): stay in the tray only; tray click / hotkey shows
     show: !LAUNCH_HIDDEN,
     title: 'MemorySQL',
-    icon: path.join(app.getAppPath(), 'build', 'icon.png'),
+    icon: app.isPackaged
+      ? path.join(process.resourcesPath, 'icon.png')
+      : path.join(app.getAppPath(), 'build', 'icon.png'),
     backgroundColor: themeBackground(theme),
     autoHideMenuBar: true,
     // integrated title bar: native white strip removed; system window
@@ -801,13 +840,28 @@ function createWindow(host: PluginHost, events: EventBus, settings: SettingsStor
         }),
     webPreferences: {
       preload: withinRoot(
-        path.dirname(import.meta.dirname),
-        path.join(path.dirname(import.meta.dirname), 'preload', 'index.cjs'),
+        outDir,
+        path.join(outDir, 'preload', 'index.cjs'),
         '预加载脚本'
       ),
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false
+    }
+  })
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url) || url.startsWith('mailto:')) {
+      void shell.openExternal(url)
+    }
+    return { action: 'deny' }
+  })
+  win.webContents.on('will-navigate', (e, url) => {
+    if (!isTrustedRendererUrl(url, rendererDir)) {
+      e.preventDefault()
+      if (/^https?:\/\//i.test(url) || url.startsWith('mailto:')) {
+        void shell.openExternal(url)
+      }
     }
   })
 
@@ -820,7 +874,14 @@ function createWindow(host: PluginHost, events: EventBus, settings: SettingsStor
     if (!win.isDestroyed()) win.webContents.send('push:digest', args[0] ?? null)
   })
 
-  ipcMain.handle('memorysql:invoke', (_event, channel: string, payload: unknown) => {
+  const assertTrustedSender = (event: Electron.IpcMainInvokeEvent): void => {
+    if (event.senderFrame && !isTrustedRendererUrl(event.senderFrame.url ?? '', rendererDir)) {
+      throw new Error('Untrusted IPC sender')
+    }
+  }
+
+  ipcMain.handle('memorysql:invoke', (event, channel: string, payload: unknown) => {
+    assertTrustedSender(event)
     // host (infra) channels share the renderer bridge but bypass plugin space
     if (typeof channel === 'string' && channel.startsWith('memorysql:host:')) {
       const handler = hostChannels.get(channel)
@@ -829,27 +890,41 @@ function createWindow(host: PluginHost, events: EventBus, settings: SettingsStor
     }
     return host.invoke(channel, payload)
   })
-  ipcMain.handle('memorysql:channels', () => host.listChannels())
-  ipcMain.handle('memorysql:mcp-tools', () => host.mcpToolDefs().map((t) => t.name))
+  ipcMain.handle('memorysql:channels', (event) => {
+    assertTrustedSender(event)
+    return host.listChannels()
+  })
+  ipcMain.handle('memorysql:mcp-tools', (event) => {
+    assertTrustedSender(event)
+    return host.mcpToolDefs().map((t) => t.name)
+  })
 
   // 加载失败必须留痕:过去 `void win.loadURL(...)` 把 rejection 丢掉,
   // 产物缺失/URL 配错时用户只看到一个空白窗口,主进程里也没有任何提示。
-  const rendererUrl = process.env.ELECTRON_RENDERER_URL
   win.webContents.on('did-fail-load', (_e, code, desc, url) => {
     console.error(`[window] 页面加载失败 ${code} ${desc} ${url}`)
   })
-  if (rendererUrl) {
-    win.loadURL(rendererUrl).catch((err) => console.error('[window] loadURL 失败:', err))
+  const devUrl = parseDevRendererUrl(process.env.ELECTRON_RENDERER_URL)
+  if (devUrl) {
+    win.loadURL(devUrl.href).catch((err) => console.error('[window] loadURL 失败:', err))
   } else {
-    win.loadFile(path.join(import.meta.dirname, '../renderer/index.html')).catch((err) => {
+    const indexFile = withinRoot(outDir, path.join(rendererDir, 'index.html'), '渲染层入口')
+    win.loadFile(indexFile).catch((err) => {
       console.error('[window] loadFile 失败(渲染层产物缺失?):', err)
     })
   }
   return win
 }
 
+let mainWin: BrowserWindow | null = null
+
 app.whenReady().then(async () => {
   try {
+    if (CLI_PARSE_ERROR) {
+      console.error(CLI_PARSE_ERROR)
+      app.exit(2)
+      return
+    }
     if (
       HEADLESS_SCAN ||
       SYNC_FOLDER !== null ||
@@ -873,15 +948,17 @@ app.whenReady().then(async () => {
       return
     }
     app.on('second-instance', () => {
-      for (const w of BrowserWindow.getAllWindows()) {
-        if (w.isMinimized()) w.restore()
-        w.show()
-        w.focus()
+      // 只恢复主窗口,绝不能把隐藏在后台的 always-on-top spotlight 秒搜窗也拉出来
+      if (mainWin && !mainWin.isDestroyed()) {
+        if (mainWin.isMinimized()) mainWin.restore()
+        mainWin.show()
+        mainWin.focus()
       }
     })
     const boot = await bootstrap({ deferStart: true })
     running = { host: boot.host, db: boot.db }
     const win = createWindow(boot.host, boot.events, boot.settings)
+    mainWin = win
     const spotlight = setupSpotlight({ win, settings: boot.settings })
     registerHostChannels(boot.host, boot.settings, boot.env, boot.db, spotlight)
     // 系统主题变化(设置=跟随系统时)以及任何外部改动,统一走同一条广播
@@ -945,15 +1022,25 @@ app.whenReady().then(async () => {
   }
 })
 
-app.on('window-all-closed', () => {
+let stopped = false
+app.on('before-quit', (e) => {
+  if (stopped || !running) return
+  e.preventDefault()
+  stopped = true
+  const active = running
   void (async () => {
     try {
-      await running?.host.stopAll()
-      running?.db.close()
+      await active.host.stopAll()
+      active.db.close()
     } catch (err) {
       console.error('shutdown error:', err)
     } finally {
+      running = null
       app.quit()
     }
   })()
+})
+
+app.on('window-all-closed', () => {
+  app.quit()
 })

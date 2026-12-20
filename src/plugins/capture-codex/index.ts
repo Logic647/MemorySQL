@@ -34,6 +34,17 @@ const plugin: MemorySQLPlugin = {
     requires: ['core-schema']
   },
 
+  isAvailable(settings) {
+    try {
+      const configured = settings.get<string | undefined>('capture-codex:sourceRoot', undefined)
+      const defaultRoot = path.join(os.homedir(), '.codex', 'sessions')
+      const root = configured && fs.existsSync(configured) ? configured : defaultRoot
+      return fs.existsSync(root)
+    } catch {
+      return true
+    }
+  },
+
   init(ctx) {
     // a configured root recorded on another machine must not wedge detection
     const configured = ctx.settings.get<string | undefined>('sourceRoot', undefined)
@@ -66,9 +77,10 @@ const plugin: MemorySQLPlugin = {
         const res = await ingest.ingestSessions(sessions)
         const allFailed = parseFailures.length > 0 && sessions.length === 0
         const n = lastStatus.consecutiveFailures + (allFailed ? 1 : 0)
+        const exists = fs.existsSync(sourceRoot)
         lastStatus = {
           ...lastStatus,
-          available: true,
+          available: exists || sessions.length > 0,
           sessionsFound: res.scanned,
           sessionsImported: res.imported + res.updated,
           sessionsNew: res.imported,
@@ -110,6 +122,7 @@ const plugin: MemorySQLPlugin = {
         [sourceRoot],
         (changed) => {
           void (async () => {
+            if (!fs.existsSync(changed)) return
             try {
               const s = parseFile(changed)
               if (s) {
@@ -125,6 +138,10 @@ const plugin: MemorySQLPlugin = {
                 lastSuccessAt: Date.now()
               }
             } catch (err) {
+              if (!fs.existsSync(changed)) {
+                ctx.log.info(`watched file disappeared (rotation/cleanup): ${path.basename(changed)}`)
+                return
+              }
               // 同 capture-factory:增量失败必须落到状态,不能只写日志
               const n = lastStatus.consecutiveFailures + 1
               lastStatus = {

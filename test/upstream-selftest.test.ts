@@ -246,4 +246,83 @@ describe('检查器自测:能抓到上游漂移', () => {
       }
     }
   })
+
+  describe('P1-15: JSONL 陌生/变异 schema 必须判红(消除 legitSkips 永真漏洞)', () => {
+    it('陌生 JSONL schema(解析出 0 条且不匹配已知头信封)→ 必须判 drift 而非假绿', async () => {
+      const root = path.join(tmp, 'claude-alien')
+      fs.mkdirSync(root, { recursive: true })
+      fs.writeFileSync(
+        path.join(root, 'alien-session.jsonl'),
+        [
+          JSON.stringify({ v: 2, eventKind: 'prompt', speaker: 'human', body: '你好' }),
+          JSON.stringify({ v: 2, eventKind: 'reply', speaker: 'bot', body: '在的' })
+        ].join('\n'),
+        'utf-8'
+      )
+      const r = await checkOne({ ...AGENT_BY_ID.get('claudecode')!, localRoots: [root] })
+      expect(r.verdict, `陌生 JSONL 竟判为 ${r.verdict}: ${r.detail}`).toBe('drift')
+    })
+
+    it('主轮次字段改名(有 system 头但 user 轮失去 message 字段)→ 必须判 drift', async () => {
+      const root = path.join(tmp, 'claude-mutated-turn')
+      fs.mkdirSync(root, { recursive: true })
+      fs.writeFileSync(
+        path.join(root, 'mutated.jsonl'),
+        [
+          JSON.stringify({ type: 'system', subtype: 'init' }),
+          JSON.stringify({ type: 'user', renamedPayload: { text: '你好' } })
+        ].join('\n'),
+        'utf-8'
+      )
+      const r = await checkOne({ ...AGENT_BY_ID.get('claudecode')!, localRoots: [root] })
+      expect(r.verdict).toBe('drift')
+    })
+
+    it('合法的仅快照/子代理存根(file-history-snapshot / isSidechain)→ 仍判 ok', async () => {
+      const root = path.join(tmp, 'claude-legit-stub')
+      fs.mkdirSync(root, { recursive: true })
+      fs.writeFileSync(
+        path.join(root, 'stub.jsonl'),
+        JSON.stringify({ type: 'file-history-snapshot', snapshot: {} }) + '\n',
+        'utf-8'
+      )
+      const r = await checkOne({ ...AGENT_BY_ID.get('claudecode')!, localRoots: [root] })
+      expect(r.verdict, r.detail).toBe('ok')
+    })
+
+    it('findMany 跳过 .system_generated/logs/chunks,且 sqlite localRoots 指向目录时判 absent 而非 drift', async () => {
+      const agyRoot = path.join(tmp, 'agy-chunks-only')
+      const chunksDir = path.join(agyRoot, 's1', '.system_generated', 'logs', 'chunks')
+      fs.mkdirSync(chunksDir, { recursive: true })
+      fs.writeFileSync(path.join(chunksDir, '0000_transcript_full.jsonl'), '{"alien":1}\n', 'utf-8')
+      const rAgy = await checkOne({ ...AGENT_BY_ID.get('antigravity')!, localRoots: [agyRoot] })
+      expect(rAgy.verdict).not.toBe('drift')
+
+      const emptyDir = path.join(tmp, 'sqlite-dir-not-file')
+      fs.mkdirSync(emptyDir, { recursive: true })
+      const rSql = await checkOne({ ...AGENT_BY_ID.get('opencode')!, localRoots: [emptyDir] })
+      expect(rSql.verdict).toBe('absent')
+
+      // 有 -wal 无 -shm 的外部库:检查后外部目录绝不能多出 -shm 文件
+      const walDir = path.join(tmp, 'wal-no-shm')
+      fs.mkdirSync(walDir, { recursive: true })
+      const walDbPath = path.join(walDir, 'opencode.db')
+      const wdb = new Database(walDbPath)
+      wdb.pragma('journal_mode = WAL')
+      wdb.exec('CREATE TABLE session_v2 (id TEXT, directory TEXT, title TEXT, time_created INT, time_updated INT)')
+      wdb.exec('CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INT, data TEXT)')
+      // 拷贝出 db + wal,不带 shm
+      const snapDir = path.join(tmp, 'wal-only-copy')
+      fs.mkdirSync(snapDir, { recursive: true })
+      const targetDb = path.join(snapDir, 'opencode.db')
+      fs.copyFileSync(walDbPath, targetDb)
+      if (fs.existsSync(`${walDbPath}-wal`)) fs.copyFileSync(`${walDbPath}-wal`, `${targetDb}-wal`)
+      else fs.writeFileSync(`${targetDb}-wal`, '')
+      wdb.close()
+
+      const rWal = await checkOne({ ...AGENT_BY_ID.get('opencode')!, localRoots: [targetDb] })
+      expect(rWal.verdict, rWal.detail).toBe('ok')
+      expect(fs.existsSync(`${targetDb}-shm`)).toBe(false)
+    })
+  })
 })

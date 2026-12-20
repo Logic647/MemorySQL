@@ -19,7 +19,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import { AGENTS, type AgentContract } from '../src/shared/upstream-agents.ts'
+import { AGENTS, type AgentContract, type JsonlExpect } from '../src/shared/upstream-agents.ts'
 
 /**
  * 注意 import 带 `.ts` 扩展名:这是为了同时满足两边 ——
@@ -103,6 +103,69 @@ const RESOLVERS: Record<string, () => Promise<string | null>> = {
     const home = process.env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh')
     const root = m.dshSessionsRoot(home)
     return fs.existsSync(root) ? root : null
+  },
+  /**
+   * DevEco Code:数据根下查找实际的 `*.db` 文件;目录存在但尚无库文件时返回 null,
+   * 避免把空目录当成 SQLite 文件传给 checkSqlite。
+   */
+  deveco: async () => {
+    const home = os.homedir()
+    const localBase =
+      process.platform === 'win32'
+        ? process.env.LOCALAPPDATA?.trim() || path.join(home, 'AppData', 'Local')
+        : path.join(home, '.local', 'share')
+    const roots = [path.join(home, '.local', 'share', 'deveco'), path.join(localBase, 'deveco')]
+    for (const dir of new Set(roots)) {
+      try {
+        const files = fs
+          .readdirSync(dir)
+          .filter((f) => f.endsWith('.db') && !f.endsWith('-wal') && !f.endsWith('-shm'))
+        const pick = files.find((f) => f.toLowerCase().includes('deveco')) ?? files[0]
+        if (pick) {
+          const full = path.join(dir, pick)
+          if (fs.statSync(full).isFile()) return full
+        }
+      } catch {
+        /* no deveco dir */
+      }
+    }
+    return null
+  },
+  /**
+   * Cursor:定位真实的 `state.vscdb`(优先 globalStorage,其次 workspaceStorage)。
+   * 没有实际库文件时返回 null,不把目录传给 SQLite 检查。
+   */
+  cursor: async () => {
+    const home = os.homedir()
+    const userDirs = [
+      ...(process.env.APPDATA?.trim() ? [path.join(process.env.APPDATA.trim(), 'Cursor', 'User')] : []),
+      path.join(home, 'AppData', 'Roaming', 'Cursor', 'User'),
+      path.join(home, 'Library', 'Application Support', 'Cursor', 'User'),
+      path.join(home, '.config', 'Cursor', 'User')
+    ]
+    for (const userDir of new Set(userDirs)) {
+      const globalDb = path.join(userDir, 'globalStorage', 'state.vscdb')
+      try {
+        if (fs.statSync(globalDb).isFile()) return globalDb
+      } catch {
+        /* try workspaceStorage */
+      }
+      try {
+        const wsDir = path.join(userDir, 'workspaceStorage')
+        for (const e of fs.readdirSync(wsDir, { withFileTypes: true })) {
+          if (!e.isDirectory()) continue
+          const db = path.join(wsDir, e.name, 'state.vscdb')
+          try {
+            if (fs.statSync(db).isFile()) return db
+          } catch {
+            /* continue */
+          }
+        }
+      } catch {
+        /* no workspaceStorage */
+      }
+    }
+    return null
   }
 }
 
@@ -125,6 +188,15 @@ type RootResolution =
   | { path: null; error?: undefined }
   | { path: null; error: string }
 
+function matchesSourceKind(contract: AgentContract, candidate: string): boolean {
+  try {
+    const st = fs.statSync(candidate)
+    return contract.source.kind === 'sqlite' ? st.isFile() : st.isDirectory() || st.isFile()
+  } catch {
+    return false
+  }
+}
+
 async function resolveRoot(contract: AgentContract): Promise<RootResolution> {
   for (const r of contract.localRoots) {
     if (typeof r !== 'string') {
@@ -132,7 +204,7 @@ async function resolveRoot(contract: AgentContract): Promise<RootResolution> {
       if (!fn) continue
       try {
         const hit = await fn()
-        if (hit && fs.existsSync(hit)) return { path: hit }
+        if (hit && matchesSourceKind(contract, hit)) return { path: hit }
       } catch (e) {
         // 解析器崩了 ≠ 没装。上抛,由 checkOne 归为 checker_error
         return {
@@ -143,7 +215,7 @@ async function resolveRoot(contract: AgentContract): Promise<RootResolution> {
       continue
     }
     const abs = path.isAbsolute(r) ? r : path.join(os.homedir(), r)
-    if (fs.existsSync(abs)) return { path: abs }
+    if (matchesSourceKind(contract, abs)) return { path: abs }
   }
   return { path: null }
 }
@@ -179,18 +251,89 @@ function base(c: AgentContract, source: string): CheckResult {
   }
 }
 
+function openReadonlyChecked(file: string): Database.Database {
+  const db = new Database(file, { readonly: true, fileMustExist: true })
+  db.pragma('busy_timeout = 3000')
+  db.prepare('SELECT COUNT(*) FROM sqlite_master').get()
+  const check = db.pragma('quick_check') as Array<{ quick_check: string }>
+  if (!check.every((r) => r.quick_check === 'ok')) {
+    db.close()
+    throw new Error(`quick_check failed: ${check.map((r) => r.quick_check).join('; ')}`)
+  }
+  return db
+}
+
+/**
+ * 与 `src/main/core/sqlite-ro.ts` 同口径的无副作用只读打开(此文件由 `node --experimental-strip-types`
+ * 直接运行,不能静态 import 含 TS parameter property 的 `sqlite-ro.ts`):
+ *   - 源库处于「有 -wal、没 -shm」时直接走临时目录快照,绝不往外部 agent 目录创建 `-shm`;
+ *   - 直连失败(被锁/繁忙)时回退两次临时快照,结束后 `cleanup()` 彻底清理。
+ */
+function openCheckDb(
+  dbPath: string
+):
+  | { ok: true; db: Database.Database; cleanup: () => void }
+  | { ok: false; reason: 'missing' | 'unopenable'; cause?: unknown } {
+  if (!fs.existsSync(dbPath)) return { ok: false, reason: 'missing' }
+  let lastErr: unknown
+  const directIsSideEffectFree = !fs.existsSync(`${dbPath}-wal`) || fs.existsSync(`${dbPath}-shm`)
+  if (directIsSideEffectFree) {
+    try {
+      const db = openReadonlyChecked(dbPath)
+      return { ok: true, db, cleanup: () => db.close() }
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'memorysql-check-'))
+    try {
+      for (const suffix of ['', '-wal', '-shm']) {
+        const src = `${dbPath}${suffix}`
+        if (fs.existsSync(src)) fs.copyFileSync(src, path.join(tmpDir, `state.db${suffix}`))
+      }
+      const db = openReadonlyChecked(path.join(tmpDir, 'state.db'))
+      return {
+        ok: true,
+        db,
+        cleanup: () => {
+          try {
+            db.close()
+          } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true })
+          }
+        }
+      }
+    } catch (err) {
+      lastErr = err
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }
+  return { ok: false, reason: 'unopenable', cause: lastErr }
+}
+
 function checkSqlite(c: AgentContract, dbPath: string): CheckResult {
   const b = base(c, dbPath)
   if (c.source.kind !== 'sqlite') return b
   const exp = c.source.sqlite
 
-  // 只读打开;库可能正被该 agent 运行实例占用
-  let db: Database.Database
-  try {
-    db = new Database(dbPath, { readonly: true, fileMustExist: true })
-  } catch (e) {
-    return { ...b, verdict: 'drift', detail: `无法打开库(可能被占用): ${String(e).slice(0, 120)}` }
+  const opened = openCheckDb(dbPath)
+  if (!opened.ok) {
+    if (opened.reason === 'missing') {
+      return {
+        ...b,
+        verdict: c.monitor === 'blackbox_only' ? 'blackbox_only' : 'absent',
+        detail: '外部库不存在(尚未创建会话)'
+      }
+    }
+    const errText = String(opened.cause instanceof Error ? opened.cause.message : opened.cause ?? '未知错误')
+    return {
+      ...b,
+      verdict: 'drift',
+      detail: `无法打开库(可能被占用或损坏): ${errText.slice(0, 120)}`
+    }
   }
+  const { db, cleanup } = opened
   try {
     const present = tableNames(db)
     b.tables = present
@@ -244,7 +387,7 @@ function checkSqlite(c: AgentContract, dbPath: string): CheckResult {
         migrationWatermark(db, present)
     }
   } finally {
-    db.close()
+    cleanup()
   }
 }
 
@@ -284,6 +427,7 @@ function findMany(root: string, exts: string[], limit: number, depth = 0): strin
   }
   const out: string[] = []
   for (const e of entries) {
+    if (e.isDirectory() && e.name === 'chunks') continue
     const p = path.join(root, e.name)
     if (e.isFile() && exts.some((x) => p.toLowerCase().endsWith(x))) {
       out.push(p)
@@ -370,15 +514,192 @@ async function checkJsonl(c: AgentContract, root: string): Promise<CheckResult> 
     }
   }
 
+function hasDotPath(obj: Record<string, unknown>, dotPath: string): boolean {
+  let cur: unknown = obj
+  for (const seg of dotPath.split('.')) {
+    if (!cur || typeof cur !== 'object' || !(seg in (cur as Record<string, unknown>))) return false
+    cur = (cur as Record<string, unknown>)[seg]
+  }
+  return cur !== undefined
+}
+
+const CLAUDE_STUB_TYPES = new Set([
+  'summary',
+  'system',
+  'file-history-snapshot',
+  'queue-operation',
+  'progress',
+  'custom-title',
+  'agent-name',
+  'last-prompt'
+])
+
+/**
+ * 判断一个解析出 0 条会话的 JSONL 文件是否属于「合法的空/头行/子代理存根」:
+ * 只有真为空文件,或行结构明确匹配该 agent 的已知头/系统/子代理信封(且无未解析成功的正常轮次)
+ * 才算 legitSkips;陌生 JSON 结构或改名后的消息形状返回 false → 触发 drift。
+ */
+function isLegitZeroTurnJsonl(exp: JsonlExpect, text: string): boolean {
+  // dsh 已在 load() 内经 classifyDshText 校验过 session 头,无头已直接 throw
+  if (exp.parser === 'dsh') return true
+
+  const nonEmptyLines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  if (nonEmptyLines.length === 0) return true
+
+  const objs: Array<Record<string, unknown>> = []
+  for (const line of nonEmptyLines) {
+    try {
+      const parsed: unknown = JSON.parse(line)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+      objs.push(parsed as Record<string, unknown>)
+    } catch {
+      return false
+    }
+  }
+  if (objs.length === 0) return false
+
+  switch (exp.parser) {
+    case 'claude':
+    case 'qoder': {
+      const hasUnparsedMainTurn = objs.some(
+        (o) =>
+          !o.isSidechain &&
+          (o.type === 'user' || o.type === 'assistant' || (o.type === 'message' && (o.role === 'user' || o.role === 'assistant')))
+      )
+      if (hasUnparsedMainTurn) return false
+      return objs.some(
+        (o) => o.isSidechain === true || (typeof o.type === 'string' && CLAUDE_STUB_TYPES.has(o.type))
+      )
+    }
+    case 'workbuddy': {
+      const hasUnparsedTurn = objs.some(
+        (o) => (!o.type || o.type === 'message') && (o.role === 'user' || o.role === 'assistant')
+      )
+      if (hasUnparsedTurn) return false
+      return objs.some(
+        (o) => typeof o.type === 'string' && o.type !== 'message' && ['system', 'tool', 'summary', 'meta', 'status'].includes(o.type)
+      )
+    }
+    case 'codex': {
+      const hasUnparsedTurn = objs.some(
+        (o) =>
+          (o.type === 'response_item' &&
+            typeof o.payload === 'object' &&
+            o.payload !== null &&
+            ((o.payload as Record<string, unknown>).role === 'user' ||
+              (o.payload as Record<string, unknown>).role === 'assistant')) ||
+          o.role === 'user' ||
+          o.role === 'assistant'
+      )
+      if (hasUnparsedTurn) return false
+      return objs.some(
+        (o) =>
+          typeof o.timestamp === 'string' &&
+          typeof o.type === 'string' &&
+          ['session_meta', 'turn_context', 'event_msg', 'compacted'].includes(o.type)
+      )
+    }
+    case 'antigravity': {
+      const hasUnparsedTurn = objs.some(
+        (o) =>
+          (o.type === 'USER_INPUT' && !(typeof o.content === 'string' && o.content.trim() === '')) ||
+          (o.type === 'PLANNER_RESPONSE' && o.status !== 'CANCELED')
+      )
+      if (hasUnparsedTurn) return false
+      return objs.some(
+        (o) =>
+          typeof o.created_at === 'string' &&
+          typeof o.type === 'string' &&
+          (o.type === 'SYSTEM_MESSAGE' ||
+            o.type === 'GENERIC' ||
+            (o.type === 'PLANNER_RESPONSE' && o.status === 'CANCELED'))
+      )
+    }
+    case 'copilot': {
+      const hasUnparsedTurn = objs.some(
+        (o) => o.type === 'user.message' || o.type === 'assistant.message'
+      )
+      if (hasUnparsedTurn) return false
+      return objs.some(
+        (o) =>
+          typeof o.timestamp === 'string' &&
+          typeof o.data === 'object' &&
+          o.data !== null &&
+          typeof o.type === 'string' &&
+          o.type.startsWith('session.')
+      )
+    }
+    case 'pi': {
+      const header = objs.find((o) => o.type === 'session' && typeof o.id === 'string')
+      if (!header) return false
+      if (header.parentSession) return true
+      return !objs.some((o) => o.type === 'message')
+    }
+    case 'droid': {
+      const header = objs.find((o) => o.type === 'session_start' && typeof o.id === 'string')
+      if (!header) return false
+      if (typeof header.forkedAtMessageId === 'string' && header.forkedAtMessageId.trim()) return true
+      return !objs.some((o) => o.type === 'message')
+    }
+    case 'grok': {
+      return (
+        !objs.some((o) => {
+          const upd = (o.params as { update?: { sessionUpdate?: unknown } } | undefined)?.update
+          return upd?.sessionUpdate === 'user_message_chunk' || upd?.sessionUpdate === 'agent_message_chunk'
+        }) &&
+        objs.some(
+          (o) =>
+            typeof o.params === 'object' &&
+            o.params !== null &&
+            typeof (o.params as Record<string, unknown>).update === 'object'
+        )
+      )
+    }
+    case 'minimax': {
+      const hasTurn = objs.some((o) => {
+        const m = o.message as Record<string, unknown> | undefined
+        return m && (m.role === 'user' || m.role === 'assistant')
+      })
+      if (hasTurn) return false
+      return objs.some(
+        (o) => typeof o.message_id === 'string' && typeof o.message === 'object' && o.message !== null
+      )
+    }
+    case 'qwen':
+    case 'kimi': {
+      const hasTurn = objs.some(
+        (o) =>
+          !o.isSidechain &&
+          (o.role === 'user' || o.role === 'assistant' || o.type === 'user' || o.type === 'assistant')
+      )
+      if (hasTurn) return false
+      return objs.some(
+        (o) =>
+          o.isSidechain === true ||
+          (typeof o.role === 'string' && (o.role === 'system' || o.role === 'tool' || o.role.startsWith('_'))) ||
+          (typeof o.type === 'string' && ['system', 'summary', 'metadata'].includes(o.type))
+      )
+    }
+    default: {
+      if (exp.requiredPaths.length > 0) {
+        return objs.some((o) => exp.requiredPaths.every((p) => hasDotPath(o, p)))
+      }
+      return false
+    }
+  }
+}
+
   const load = parsers[exp.parser]
   if (!load) return { ...b, verdict: 'checker_error', detail: `未注册的 parser: ${exp.parser}` }
 
   // 解析器对「合法的空结果」返回 null/[] 是正常状态,不是漂移:
   //   - dsh 的子 agent 会话(delegationDepth>0)与空会话按设计跳过
   //   - 一个 sessions 根下可能有成百个独立会话文件,其中一部分必然是空的/子会话
-  // 所以必须**试多个文件**,且「全部样本都被解析器按设计跳过」要算通过。
-  // 只看第一个文件会让判定取决于目录遍历顺序(实测 a-child/z-parent 红、
-  // a-parent/z-child 绿),那是检查器的 bug 伪装成上游问题。
+  // 但非空文件若连已知头/系统/子代理信封都对不上(或含主对话轮次却解析出 0 条),
+  // 绝不能计入 legitSkips,否则 checkJsonl 末尾的漂移分支会退化成死代码。
   let lastError: unknown = null
   let legitSkips = 0
   for (const file of files) {
@@ -390,8 +711,9 @@ async function checkJsonl(c: AgentContract, root: string): Promise<CheckResult> 
         const sampled = files.length > 1 ? `(${files.length} 个样本中首个可解析)` : ''
         return { ...b, verdict: 'ok', detail: `解析 ${path.basename(file)} → ${got} 条${sampled}` }
       }
-      // 解析器明确返回空 = 该样本按设计没有可采内容(子 agent / 空会话)
-      legitSkips += 1
+      if (isLegitZeroTurnJsonl(exp, text)) {
+        legitSkips += 1
+      }
     } catch (e) {
       lastError = e
       const msg = e instanceof Error ? e.message : String(e)

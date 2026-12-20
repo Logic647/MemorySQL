@@ -20,6 +20,8 @@ import path from 'node:path'
 /** 导出端给密钥打的码(sync-archive/index.ts 的 scrub) */
 export const REDACTED = '[REDACTED]'
 
+const DB_SWAPPED_MARKER = '.db-swapped'
+
 /**
  * 设置合并:递归遍历归档设置;值是打码标记(或空串)而本机同一路径有非空值时,保留本机值。
  * 其余键一律以归档为准(它就是"迁移到新机器"要带过去的东西)。
@@ -64,6 +66,20 @@ function readJson(file: string): Record<string, unknown> | null {
   }
 }
 
+function findExistingDbBackup(dbPath: string): string | undefined {
+  const dir = path.dirname(dbPath)
+  const prefix = `${path.basename(dbPath)}.pre-import-`
+  try {
+    const matches = fs
+      .readdirSync(dir)
+      .filter((f) => f.startsWith(prefix))
+      .sort()
+    return matches.length > 0 ? path.join(dir, matches[matches.length - 1]) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export interface PendingImportResult {
   /** 这次启动是否真的执行了替换 */
   applied: boolean
@@ -77,6 +93,12 @@ export interface PendingImportResult {
 /**
  * 幂等:没有 `.import-pending.json` 时什么都不做;执行完删标记与 staging。
  * 全过程不抛异常(导入失败不该让应用起不来),错误通过返回值带出并写日志。
+ *
+ * 容错与防卡死:
+ *  - 若库换入后在换 vault/settings 时抛错(如资源管理器占用 vault/),立即把新库退回
+ *    `stagedDb` 并恢复 `dbBackup -> dbPath`,保证下次启动仍能干净重试;
+ *  - 若进程在库换入后硬崩溃(来不及回滚),下次启动发现 `.db-swapped` 或已有 `pre-import-*`
+ *    留档且 `dbPath` 已就位时,直接续接完成剩余 vault/settings 换入,绝不因 `stagedDb` 已移走而永久卡死。
  */
 export function applyPendingImport(opts: {
   dataDir: string
@@ -91,11 +113,18 @@ export function applyPendingImport(opts: {
   try {
     const { stagingDir } = JSON.parse(fs.readFileSync(markerPath, 'utf-8')) as { stagingDir: string }
     const stagedDb = path.join(stagingDir, 'memory.db')
+    const swappedMarker = path.join(stagingDir, DB_SWAPPED_MARKER)
     const result: PendingImportResult = { applied: false }
-    if (!fs.existsSync(stagedDb)) {
-      // 暂存库不在 = 这次导入什么都不能换(库/vault/settings 一起不导入)。
-      // 过去直接删标记、只返回 applied:false 且无 error —— 调用方不打日志,
-      // 用户看不到任何提示、也没有下次重试的机会,而旧数据仍原样留着。
+
+    const priorBackup = !fs.existsSync(stagedDb) ? findExistingDbBackup(dbPath) : undefined
+    const resumingPartialSwap =
+      !fs.existsSync(stagedDb) &&
+      fs.existsSync(stagingDir) &&
+      fs.existsSync(dbPath) &&
+      (fs.existsSync(swappedMarker) || priorBackup !== undefined)
+
+    if (!fs.existsSync(stagedDb) && !resumingPartialSwap) {
+      // 暂存库不在且没有半程换装痕迹 = 这次导入什么都不能换(库/vault/settings 一起不导入)。
       const retryable = fs.existsSync(stagingDir)
       if (!retryable) fs.rmSync(markerPath, { force: true })
       return {
@@ -105,18 +134,37 @@ export function applyPendingImport(opts: {
           : `归档导入未完成:暂存目录已不存在(${stagingDir}),本次导入已放弃`
       }
     }
-    {
-      // WAL/SHM 必须跟着旧库一起走,否则新库会读到旧库的尾部日志
-      for (const suffix of ['-wal', '-shm']) {
-        if (fs.existsSync(dbPath + suffix)) fs.rmSync(dbPath + suffix)
-      }
-      if (fs.existsSync(dbPath)) {
-        result.dbBackup = `${dbPath}.${stamp}`
-        fs.renameSync(dbPath, result.dbBackup)
-      }
-      fs.renameSync(stagedDb, dbPath)
 
-      const stagedVault = path.join(stagingDir, 'vault')
+    let dbSwappedThisRun = false
+    let vaultSwappedThisRun = false
+    const stagedVault = path.join(stagingDir, 'vault')
+
+    try {
+      if (resumingPartialSwap) {
+        if (fs.existsSync(swappedMarker)) {
+          const recorded = fs.readFileSync(swappedMarker, 'utf-8').trim()
+          if (recorded) result.dbBackup = recorded
+        } else if (priorBackup) {
+          result.dbBackup = priorBackup
+        }
+      } else {
+        // WAL/SHM 必须跟着旧库一起走,否则新库会读到旧库的尾部日志
+        for (const suffix of ['-wal', '-shm']) {
+          if (fs.existsSync(dbPath + suffix)) fs.rmSync(dbPath + suffix, { force: true })
+        }
+        if (fs.existsSync(dbPath)) {
+          result.dbBackup = `${dbPath}.${stamp}`
+          fs.renameSync(dbPath, result.dbBackup)
+        }
+        fs.renameSync(stagedDb, dbPath)
+        dbSwappedThisRun = true
+        try {
+          fs.writeFileSync(swappedMarker, result.dbBackup ?? '', 'utf-8')
+        } catch {
+          /* 面包屑写失败不影响主流程 */
+        }
+      }
+
       if (fs.existsSync(stagedVault)) {
         if (fs.existsSync(vaultDir)) {
           // 过去是 rm -rf:本机生成的 devlog/dispatch 直接没了。改成留档
@@ -124,6 +172,7 @@ export function applyPendingImport(opts: {
           fs.renameSync(vaultDir, result.vaultBackup)
         }
         fs.renameSync(stagedVault, vaultDir)
+        vaultSwappedThisRun = true
       }
 
       const stagedSettings = path.join(stagingDir, 'settings.json')
@@ -140,7 +189,44 @@ export function applyPendingImport(opts: {
         fs.writeFileSync(settingsPath, `${JSON.stringify(merged, null, 2)}\n`, 'utf-8')
       }
       result.applied = true
+    } catch (swapErr) {
+      // 半程换装异常回滚:把已换入的 vault/db 退回 staging 并还原备份,避免下次启动卡在缺 stagedDb
+      if (vaultSwappedThisRun) {
+        try {
+          if (fs.existsSync(vaultDir) && !fs.existsSync(stagedVault)) {
+            fs.renameSync(vaultDir, stagedVault)
+          }
+          if (result.vaultBackup && fs.existsSync(result.vaultBackup) && !fs.existsSync(vaultDir)) {
+            fs.renameSync(result.vaultBackup, vaultDir)
+          }
+        } catch {
+          /* best-effort vault rollback */
+        }
+      } else if (result.vaultBackup && fs.existsSync(result.vaultBackup) && !fs.existsSync(vaultDir)) {
+        try {
+          fs.renameSync(result.vaultBackup, vaultDir)
+        } catch {
+          /* best-effort vault backup restore */
+        }
+      }
+      if (dbSwappedThisRun) {
+        try {
+          if (fs.existsSync(dbPath) && !fs.existsSync(stagedDb)) {
+            fs.renameSync(dbPath, stagedDb)
+          }
+          if (result.dbBackup && fs.existsSync(result.dbBackup) && !fs.existsSync(dbPath)) {
+            fs.renameSync(result.dbBackup, dbPath)
+          }
+          if (fs.existsSync(stagedDb)) {
+            fs.rmSync(swappedMarker, { force: true })
+          }
+        } catch {
+          /* 若回滚也失败,保留 swappedMarker 供下次启动走 resumingPartialSwap */
+        }
+      }
+      throw swapErr
     }
+
     fs.rmSync(markerPath, { force: true })
     fs.rmSync(stagingDir, { recursive: true, force: true })
     return result

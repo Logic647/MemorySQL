@@ -17,6 +17,17 @@ export function piAgentDir(home = os.homedir(), env = process.env): string {
   return path.join(home, '.pi', 'agent')
 }
 
+export function piEnvSessionDir(home = os.homedir(), env = process.env): string | null {
+  const raw = env.PI_CODING_AGENT_SESSION_DIR?.trim()
+  if (!raw) return null
+  const cleaned = raw.replace(/[/\\]+$/, '')
+  return cleaned.startsWith('~') ? path.join(home, cleaned.slice(1)) : cleaned
+}
+
+export function defaultPiRoot(home = os.homedir(), env = process.env): string {
+  return piEnvSessionDir(home, env) ?? piAgentDir(home, env)
+}
+
 /** settings.json 的 sessionDir(JSONC 宽容解析:去掉行注释再 parse) */
 export function piCustomSessionDir(agentDir: string): string | null {
   let raw = ''
@@ -38,12 +49,28 @@ export function piCustomSessionDir(agentDir: string): string | null {
   return null
 }
 
+export function piRoots(root: string, home = os.homedir(), env = process.env): string[] {
+  const out: string[] = []
+  const add = (d: string | null | undefined): void => {
+    if (d && !out.includes(d)) out.push(d)
+  }
+  add(root)
+  const envSession = piEnvSessionDir(home, env)
+  const agentDir = piAgentDir(home, env)
+  if (root === envSession || root === agentDir) {
+    add(envSession)
+    add(agentDir)
+    add(piCustomSessionDir(agentDir))
+  } else {
+    add(piCustomSessionDir(root))
+  }
+  return out
+}
+
 export function collectPi(root: string): RawSession[] {
   const sessions: RawSession[] = []
   const seen = new Set<string>()
-  const roots = [root]
-  const custom = piCustomSessionDir(root)
-  if (custom) roots.push(custom)
+  const roots = piRoots(root)
   for (const file of listPiSessionFiles(roots)) {
     try {
       const s = parsePiSessionFile(file, 'pi')
@@ -61,8 +88,10 @@ export default createCapturePlugin({
   id: 'capture-pi',
   name: 'Capture: Pi',
   agentType: 'pi',
-  defaultRoot: piAgentDir(),
+  defaultRoot: defaultPiRoot(),
+  sourceExists: (root) => piRoots(root).some((d) => fs.existsSync(d)),
   collect: (root) => collectPi(root),
+  watchPaths: (sourceRoot) => piRoots(sourceRoot).filter((d) => fs.existsSync(d)),
   watch: {
     match: /(^|[/\\])[^/\\]+_[^/\\]+\.jsonl$/i,
     parseFile: (file) => {

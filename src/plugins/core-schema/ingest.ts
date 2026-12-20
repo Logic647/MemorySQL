@@ -4,7 +4,7 @@ import path from 'node:path'
 import type Database from 'better-sqlite3'
 import type { RawMessage, RawSession } from '../../shared/types'
 import { firstRealUserMessage } from '../../shared/harness-noise'
-import { canonicalProjectPath, projectPathKey } from '../../shared/project-path'
+import { canonicalProjectPath, isWindowsProjectPath, projectPathKey } from '../../shared/project-path'
 import type { SummarizerProvider } from '../../main/core/plugin-host'
 
 const CONTENT_CAP = 100_000
@@ -125,14 +125,16 @@ export function createIngestService(deps: IngestDeps): IngestService {
   // serializes concurrent ingest invocations across their await boundaries
   let ingestRunning: Promise<void> | null = null
 
-  // Windows 路径大小写不敏感:写侧与 projectPathKey 的比较口径必须一致,
-  // 否则同一目录 H:\Desktop\X 与 h:\desktop\x 会各插一行(projects.path 是
-  // BINARY collation,UNIQUE 挡不住),项目列表/会话归属/项目总结裂成两条。
-  const stmtProjectFind = sqlite.prepare(
-    process.platform === 'win32'
-      ? 'SELECT id FROM projects WHERE path = ? COLLATE NOCASE'
-      : 'SELECT id FROM projects WHERE path = ?'
-  )
+  // Windows 盘符/UNC 路径大小写不敏感;POSIX 路径保持区分大小写
+  const stmtProjectFindNocase = sqlite.prepare('SELECT id FROM projects WHERE path = ? COLLATE NOCASE')
+  const stmtProjectFindExact = sqlite.prepare('SELECT id FROM projects WHERE path = ?')
+  const findProjectRow = (canonical: string): { id: number } | undefined => {
+    const nocase =
+      isWindowsProjectPath(canonical) || (process.platform === 'win32' && !canonical.startsWith('/'))
+    return (nocase ? stmtProjectFindNocase.get(canonical) : stmtProjectFindExact.get(canonical)) as
+      | { id: number }
+      | undefined
+  }
   const stmtProjectIns = sqlite.prepare(
     'INSERT INTO projects (path, name, updated_at, device_id) VALUES (?, ?, ?, ?)'
   )
@@ -166,6 +168,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
       content_hash = @content_hash, message_count = @message_count, tool_call_count = @tool_call_count,
       updated_at = @updated_at, raw_path = COALESCE(@raw_path, raw_path),
       is_subagent = @is_subagent, parent_external_id = @parent_external_id,
+      parent_session_id = @parent_session_id,
       archived = MAX(archived, @archived)
     WHERE id = @id
   `)
@@ -177,7 +180,8 @@ export function createIngestService(deps: IngestDeps): IngestService {
              SELECT p.id FROM sessions p
               WHERE p.agent_type = sessions.agent_type
                 AND p.external_id = sessions.parent_external_id
-                AND p.deleted = 0)
+                AND p.deleted = 0
+              LIMIT 1)
      WHERE is_subagent = 1 AND parent_session_id IS NULL AND parent_external_id IS NOT NULL
   `)
   // hash unchanged: only project/cwd/title/last_message_at/ended_at may still need a refresh
@@ -185,6 +189,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
     UPDATE sessions SET project_id = @project_id, cwd = @cwd, title = @title,
       last_message_at = @last_message_at, ended_at = @ended_at, updated_at = @updated_at,
       is_subagent = @is_subagent, parent_external_id = @parent_external_id,
+      parent_session_id = @parent_session_id,
       archived = @archived
     WHERE id = @id
   `)
@@ -194,7 +199,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
   // trigram entry) — measured at ~1.4 s for a 7.3k-message session.
   const stmtMsgCount = sqlite.prepare('SELECT count(*) AS n FROM session_messages WHERE session_id = ?')
   const stmtMsgIter = sqlite.prepare(
-    'SELECT id, role, content, ts, tool_name, meta FROM session_messages WHERE session_id = ? ORDER BY seq'
+    'SELECT id, seq, role, content, ts, tool_name, meta FROM session_messages WHERE session_id = ? ORDER BY seq'
   )
   const stmtMsgTailIds = sqlite.prepare(
     'SELECT id FROM session_messages WHERE session_id = ? AND seq >= ? ORDER BY seq'
@@ -239,7 +244,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
     // 项目身份 = 归一后的路径(分隔符/大小写/尾斜杠),否则同一目录会被
     // `H:\x` 与 `H:/x` 拆成两个项目(2026-11-23 测试报告 P2-5)
     const canonical = canonicalProjectPath(cwd)
-    const existing = stmtProjectFind.get(canonical) as { id: number } | undefined
+    const existing = findProjectRow(canonical)
     if (existing) return existing.id
     const name = path.basename(canonical) || canonical
     const candidates = (stmtProjectCandidates.all(canonical) as Array<{ id: number; path: string; name: string }>).filter(
@@ -352,6 +357,14 @@ export function createIngestService(deps: IngestDeps): IngestService {
     // 所以下面「哈希相同」的早退里也要比对它,否则历史子会话永远不会被标上。
     const isSubagent = s.isSubagent ? 1 : 0
     const parentExternalId = s.isSubagent ? (s.parentExternalId ?? null) : null
+    // 若不再是子代理或父 external_id 变了,先清掉旧的 parent_session_id,交由 reconcile 重建
+    const keepParentSessionId =
+      existing &&
+      isSubagent === 1 &&
+      parentExternalId != null &&
+      parentExternalId === (existing.parent_external_id ?? null)
+        ? existing.parent_session_id
+        : null
     // 归档语义是**单调**的:源只能把它置 1(源库里用户归档了它);
     // 取消归档只能由用户在 MemorySQL 里做 —— 不然每次重扫都会翻回去。
     const archived = s.archived ? 1 : 0
@@ -388,7 +401,9 @@ export function createIngestService(deps: IngestDeps): IngestService {
       const endedAt = s.endedAt ?? null
       const needEnded = endedAt != null && endedAt > (existing.ended_at ?? 0)
       const needSub =
-        isSubagent !== existing.is_subagent || parentExternalId !== (existing.parent_external_id ?? null)
+        isSubagent !== existing.is_subagent ||
+        parentExternalId !== (existing.parent_external_id ?? null) ||
+        keepParentSessionId !== existing.parent_session_id
       // 归档只升不降(MAX),所以仅当源标记了归档且本地还是 0 时才算"需要动"
       const needArch = archived === 1 && existing.archived === 0
       if (!needTitle && !needCwd && !needProject && !needLast && !needEnded && !needSub && !needArch) {
@@ -404,6 +419,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
         updated_at: now(),
         is_subagent: isSubagent,
         parent_external_id: parentExternalId,
+        parent_session_id: keepParentSessionId,
         archived: needArch ? 1 : existing.archived
       })
       if (needTitle) {
@@ -441,6 +457,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
           raw_path: s.rawPath ?? null,
           is_subagent: isSubagent,
           parent_external_id: parentExternalId,
+          parent_session_id: keepParentSessionId,
           archived,
           ...counts,
           updated_at: now()
@@ -487,6 +504,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
 
   interface StoredMessage {
     id: number
+    seq: number
     role: string
     content: string
     ts: number | null
@@ -495,8 +513,9 @@ export function createIngestService(deps: IngestDeps): IngestService {
   }
 
   /** Field-for-field comparison against what insertMessages would have stored. */
-  function sameMessage(row: StoredMessage, m: RawMessage): boolean {
+  function sameMessage(row: StoredMessage, m: RawMessage, expectedSeq: number): boolean {
     return (
+      row.seq === expectedSeq &&
       row.role === m.role &&
       row.content === cap(m.content) &&
       (row.ts ?? null) === (m.ts ?? null) &&
@@ -520,7 +539,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
     let keep = 0
     for (const row of stmtMsgIter.iterate(sessionId) as IterableIterator<StoredMessage>) {
       if (keep >= s.messages.length) break
-      if (!sameMessage(row, s.messages[keep])) break
+      if (!sameMessage(row, s.messages[keep], keep)) break
       keep++
     }
     if (keep === oldCount && keep === s.messages.length) return

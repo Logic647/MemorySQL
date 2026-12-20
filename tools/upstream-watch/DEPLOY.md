@@ -4,12 +4,12 @@
 
 ## 它是什么
 
-盯住 12 家已适配 agent 的上游更新,回答一个问题:**这次更新会不会打坏我的会话捕获或 MCP 连接?**
+盯住 25 家已适配 agent 的上游更新,回答一个问题:**这次更新会不会打坏我的会话捕获或 MCP 连接?**
 
-- **白盒**(云端):抓 changelog → 关键词分级 → 标出哪些要重点看
-- **黑盒**(开发机):探测真实数据的 schema 漂移,给确定答案 —— `npm run upstream:check`
+- **白盒**(云端):抓 GitHub Release / Commit / npm 版本与 changelog → 关键词分级 + LLM 二次判断 → 标出哪些要重点看
+- **黑盒**(开发机 + NAS):探测真实数据的 schema 漂移,给确定答案 —— `npm run upstream:check`
 
-两者互补:云端告诉你「可能变了」,黑盒告诉你「真的变了」。**对 3 家闭源 agent(qoder/codebuddy/workbuddy)没有公开 changelog,只有黑盒可用**,看板会给它们一个「仅黑盒」行 + 手动粘贴 changelog 的入口。
+两者互补:云端告诉你「可能变了」,黑盒告诉你「真的变了」。**对闭源/仅黑盒 agent(qoder/codebuddy/workbuddy/droid/copilot/antigravity 等无公开 GitHub release 的产品)只有黑盒是确定防线**,看板会给它们一个「仅黑盒」标记 + 手动粘贴 changelog 的入口。
 
 ## 黑盒探针中心(`/probe`)—— 聚合平台
 
@@ -30,11 +30,11 @@
 |---|---|---|---|
 | **白盒**(抓 changelog + LLM 评估) | **云端服务器** | 服务端的定时任务 / `POST /api/refresh` | `state.results` |
 | **黑盒**(探真实数据) | **你的开发机** | `npm run upstream:check`(只看) / `npm run upstream:probe`(并上报) | POST 到云端 `/api/probe`(带 `source:'dev'`) |
-| **NAS 黑盒**(看守闭源 + 开发机未装的 CLI) | **NAS**(Ubuntu) | cron 每日 10:37:`node scripts/nas-probe.mjs` | POST 到云端 `/api/probe`(带 `source:'nas'`) |
+| **NAS 黑盒**(看守闭源 + 开发机未装的 CLI) | **NAS**(Ubuntu) | `systemd` `nas-probe.timer` 每日 10:37(开机自动补跑):`node scripts/nas-probe.mjs` | POST 到云端 `/api/probe`(带 `source:'nas'`) |
 
-**黑盒只能在有 agent 数据的机器跑** —— 它要去读 `~/.claude`、`~/.local/share/opencode/*.db` 这些真实 agent 数据,云端上根本没有。`scripts/upstream-probe.mjs`(开发机)与 `scripts/nas-probe.mjs`(NAS)就是两条链路的接头。云端 `/api/probe` 已改**多源**:按 agent 合并两源(`tools/upstream-watch/merge-probes.mjs`),verdict 优先级 drift > checker_error > stale > ok > absent —— 开发机的 🟢 盖不住 NAS 的 🔴,NAS 的 🟢 能覆盖开发机的 ⚪;两源原始上报完整保留在 `state.probeSources`。
+**黑盒只能在有 agent 数据的机器跑** —— 它要去读 `~/.claude`、`~/.local/share/opencode/*.db` 这些真实 agent 数据,云端上根本没有。`scripts/upstream-probe.mjs`(开发机)与 `scripts/nas-probe.mjs`(NAS)就是两条链路的接头。云端 `/api/probe` 已改**多源**:按 agent 合并两源(`tools/upstream-watch/merge-probes.mjs`),verdict 优先级 drift > checker_error > stale > ok > absent —— 开发机的 🟢 盖不住 NAS 的 🔴,NAS 的 🟢 能覆盖开发机的 ⚪;两源原始上报完整保留在 `state.probeSources`,且 `ledgerAgreement` 会核对**全部非空探针源**的台账指纹(任一源与服务端不一致即报 `mismatch`)。
 
-**NAS 与开发机的分工**:闭源五家 + 未装 CLI(qoder/codebuddy/qwencode/kimicli/gemini)由 NAS 看守;zcode/opencode/codex/claudecode/hermes 只有开发机测得了(NAS 上没有)。**WorkBuddy 无 Linux 版,盲区保留(2026-10-25 用户拍板)**。
+**NAS 与开发机的分工**:11 家 CLI(`qoder/codebuddy/copilot/droid/qwencode/gemini/kimicli/pi/omp/omo/cline`,单一真相源见 `scripts/nas-targets.mjs`)由 NAS 看守;`zcode/opencode/codex/claudecode/hermes/dsh/mimocode/antigravity` 等装在 Windows 开发机上的由开发机探针看守。**WorkBuddy 无 Linux 版,盲区保留(2026-10-25 用户拍板)**。
 
 所以三台机器都要有(云端与 NAS 是各自用途的)这份代码:
 
@@ -66,14 +66,16 @@ npm i -g @qoder-ai/qodercli @tencent-ai/codebuddy-code @qwen-code/qwen-code @goo
 # 4. 裸跑验证(登录并各产生一次会话后:五家应 🟢,开发机专属五家 🟡 是正常)
 node --experimental-strip-types upstream/check.ts
 
-# 5. token 放 env 文件(600),crontab 每日 10:37(错开开发机 10:07)
+# 5. token 放 env 文件(600),用 systemd timer 每日 10:37 触发(Persistent=true 关机/休眠唤醒后自动补跑,不用 cron!)
 mkdir -p ~/.memorysql-nas && cat > ~/.memorysql-nas/probe.env <<'EOF'
 PROBE_ENDPOINT=https://watch.logic-yjb.top
 PROBE_TOKEN=<与开发机 scripts/upstream-probe.env 同一 token>
 EOF
 chmod 600 ~/.memorysql-nas/probe.env
-# crontab -e 追加:
-#   37 10 * * * set -a; . $HOME/.memorysql-nas/probe.env; set +a; node $HOME/apps/memorysql/scripts/nas-probe.mjs >> $HOME/memorysql-probe.log 2>&1
+sudo install -m 644 scripts/nas-probe.service scripts/nas-probe.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now nas-probe.timer
+systemctl list-timers nas-probe.timer          # 确认下次触发时间
+journalctl -u nas-probe --since today          # 查看当轮日志
 ```
 
 **两条关键认知(为什么长这样):**
@@ -87,11 +89,11 @@ chmod 600 ~/.memorysql-nas/probe.env
 
 SSH 之外的第二入口,`scripts/nas-panel.mjs`(零依赖,与探针同机):
 
-- **统一登录**:五家 CLI 各一个「发起登录」按钮 → 后台跑该家的 login 命令,URL/ASCII 二维码流式显示在页面(手机打开也能扫);CLI 坚持要 TUI 时,卡片上直接给 SSH 备用命令
+- **统一登录**:看守表(`scripts/nas-targets.mjs`)各家 CLI 在面板上渲染登录态与判定;支持非交互登录的家提供「发起登录」按钮,URL/ASCII 二维码流式显示在页面;仅支持 TUI 登录的家直接给 SSH 备用命令
 - **上报监测**:每家的版本/登录态(最近最小会话成败)/判定/数据日期;探针上轮时间、云端上报成败、历史报告在线看;「跑一轮探针」按钮 = 手动触发完整链路并实时看输出
-- **数据源**:全部来自 `~/.memorysql-nas/versions.json` 的 `lastRun`(nas-probe 每轮落盘的 结构化摘要)—— 面板无自身状态,重启无损
-- **常驻**:`scripts/nas-panel.service`(systemd,`%h` 展开 home),`sudo install -m 644 scripts/nas-panel.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now nas-panel`
-- **安全**:登录命令走 LOGIN_TARGETS 白名单(POST id 必须命中表项,无任意命令路径);报告接口只允许 `YYYY-MM-DD.md` 基名(防穿越);默认绑 0.0.0.0 家庭内网无鉴权(与 ollama/nas-admin 同 posture),设 `PANEL_TOKEN` 即启用 Bearer/?token= 鉴权。**⚠ 面板能触发命令执行,只在内网用,路由器不要做端口映射**
+- **数据源**:全部来自 `~/.memorysql-nas/versions.json` 的 `lastRun`(nas-probe 每轮落盘的结构化摘要)—— 面板无自身状态,重启无损
+- **常驻**:`scripts/nas-panel.service`(systemd),`sudo install -m 644 scripts/nas-panel.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now nas-panel`
+- **安全**:登录命令走 `LOGIN_TARGETS` 白名单(POST id 必须命中表项,无任意命令路径);报告列表与 `/api/report` 共用严格基名白名单(`YYYY-MM-DD.md` / `discover-<stamp>.md`,防穿越与注入);设 `PANEL_TOKEN` 即启用定长比较(`timingSafeEqual`)的 `Bearer/?token=` 鉴权,前端自动持久化 `?token=`(或 401 弹框)并在全部 `fetch()` 请求附带 `Authorization` 头。**⚠ 面板能触发命令执行,只在内网用,路由器不要做端口映射**
 
 ## 部署到阿里云(实测环境)
 
@@ -134,13 +136,14 @@ pm2 save
 
 | 端点 | 方法 | 干什么 | 谁调用 |
 |---|---|---|---|
-| `/` | GET | 返回看板 HTML | 浏览器 |
-| `/api/state` | GET | 当前全量状态(白盒 results + 黑盒 probe) | 前端轮询 |
-| `/api/refresh` | POST | **立刻**跑一轮抓取 + LLM 评估,同步返回结果 | 前端「立即刷新」按钮、`setup-watch.sh --refresh` |
-| `/api/probe` | POST | 本机黑盒探针上报,合并进 `state.probe` | `scripts/upstream-probe.mjs` |
-| `/api/manual` | POST | 手动粘贴 changelog(给 4 家闭源 agent 用) | 前端输入框 |
+| `/` | GET | 返回主看板 HTML | 浏览器 |
+| `/probe` | GET | 返回黑盒探针中心(心跳 + 矩阵)HTML | 浏览器 |
+| `/api/state` | GET | 当前全量状态(白盒 results + 黑盒 probe + probeHealth + rules) | 前端轮询 |
+| `/api/refresh` | POST | 异步触发一轮抓取 + LLM 评估,**立即返回 `202 { started: true }`**(已在运行返 `409`) | 前端「立即刷新」按钮、`setup-watch.sh --refresh` |
+| `/api/probe` | POST | 多源黑盒探针上报(请求体限 512KB,超限返 `413`),合并进 `state.probe` | `scripts/upstream-probe.mjs` / `scripts/nas-probe.mjs` |
+| `/api/manual` | POST | 手动粘贴 changelog(请求体限 512KB) | 前端输入框 |
 
-`/api/refresh` 一次要打 GitHub API 约 9~20 次,**实测耗时 107 秒**(同步阻塞返回),期间页面「立即刷新」按钮会置灰。
+`/api/refresh` 在后台跑 `runOnce()`(约几十秒到两分钟),HTTP 请求毫秒级返回 `202`,前端通过轮询 `/api/state` 的 `running` 字段跟踪完成状态,不会被 nginx `proxy_read_timeout` 掐成假失败。
 
 ## 环境变量
 
@@ -209,11 +212,14 @@ AUTH_TOKEN=$(cat ~/.msql-watch-token) pm2 restart msql-upstream-watch --update-e
 scp tools/upstream-watch/setup-watch.sh root@<server>:/root/
 ssh root@<server> 'chmod +x /root/setup-watch.sh'
 
-/root/setup-watch.sh <github_token>            # 应用
-/root/setup-watch.sh <github_token> --refresh  # 应用并触发一次抓取
-/root/setup-watch.sh --verify                  # 只体检,不改任何东西
-/root/setup-watch.sh --show                    # 打印当前配置(密钥自动掩码)
-/root/setup-watch.sh --reset                   # 摘掉 GITHUB_TOKEN,保留其余
+# ⚠ token 严禁传在命令行参数里(会进 shell 历史与 ps aux,脚本检测到位置参数会直接拒绝):
+GITHUB_TOKEN=... /root/setup-watch.sh            # 环境变量传入并应用
+/root/setup-watch.sh                             # 直接读 ~/.msql-watch-token 应用
+printf '%s' "$TOKEN" | /root/setup-watch.sh      # 从 stdin 传入并应用
+/root/setup-watch.sh --refresh                   # 应用并异步触发一轮抓取(202)
+/root/setup-watch.sh --verify                    # 只体检,不改任何东西
+/root/setup-watch.sh --show                      # 打印当前配置(密钥自动掩码)
+/root/setup-watch.sh --reset                     # 摘掉 GITHUB_TOKEN,保留其余
 ```
 
 **它的几条硬设计(改脚本前先知道)**:

@@ -17,6 +17,15 @@ interface ProjectRow {
  * library — these are plain files the user opens from disk (the app links
  * straight to the folder). Regeneration is fully rule-based and idempotent.
  */
+const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
+
+export function safeDevlogFileStem(name: string): string {
+  const stem = name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 60).replace(/[. ]+$/, '') || 'project'
+  return WIN_RESERVED.test(stem) ? `_${stem}` : stem
+}
+
+const cleanups = new Set<() => void>()
+
 const plugin: MemorySQLPlugin = {
   manifest: {
     id: 'project-devlog',
@@ -27,9 +36,17 @@ const plugin: MemorySQLPlugin = {
 
   init(ctx) {
     let debounce: ReturnType<typeof setTimeout> | null = null
+    const pendingIds = new Set<number>()
 
-    const safeName = (name: string): string =>
-      name.replace(/[\\/:*?"<>|\n\r]/g, '_').slice(0, 60) || 'project'
+    cleanups.add(() => {
+      if (debounce) {
+        clearTimeout(debounce)
+        debounce = null
+      }
+      pendingIds.clear()
+    })
+
+    const safeName = (name: string): string => safeDevlogFileStem(name)
 
     const collect = (projectId: number) => {
       const sqlite = ctx.db.sqlite
@@ -112,30 +129,44 @@ const plugin: MemorySQLPlugin = {
     })
 
     // auto-refresh after ingest, debounced — a scan touches many sessions
-    // but one regeneration per quiet period is enough
-    ctx.events.on('ingest:result', (...args: unknown[]) => {
-      const sessionIds = args[0] as number[]
-      if (sessionIds.length === 0) return
-      const ids = (
-        ctx.db.sqlite
-          .prepare(
-            `SELECT DISTINCT project_id FROM sessions
-             WHERE id IN (${sessionIds.map(() => '?').join(',')}) AND project_id IS NOT NULL`
-          )
-          .all(...sessionIds) as Array<{ project_id: number }>
-      ).map((r) => r.project_id)
-      if (ids.length === 0) return
-      if (debounce) clearTimeout(debounce)
-      debounce = setTimeout(() => {
-        debounce = null
-        try {
-          const files = generateFor(ids)
-          if (files.length > 0) ctx.log.info(`devlog auto-updated: ${files.length} file(s)`)
-        } catch (err) {
-          ctx.log.error('devlog auto-generation failed:', err)
-        }
-      }, 20_000)
-    })
+    // across multiple adapters; accumulate project IDs across the 20s window
+    // so earlier adapters' projects are never overwritten by later events.
+    if (!ctx.headless) {
+      ctx.events.on('ingest:result', (...args: unknown[]) => {
+        if (ctx.headless) return
+        const sessionIds = (args[0] as number[] | undefined) ?? []
+        if (sessionIds.length === 0) return
+        const ids = (
+          ctx.db.sqlite
+            .prepare(
+              `SELECT DISTINCT project_id FROM sessions
+               WHERE id IN (${sessionIds.map(() => '?').join(',')}) AND project_id IS NOT NULL`
+            )
+            .all(...sessionIds) as Array<{ project_id: number }>
+        ).map((r) => r.project_id)
+        if (ids.length === 0) return
+        for (const pid of ids) pendingIds.add(pid)
+        if (debounce) clearTimeout(debounce)
+        debounce = setTimeout(() => {
+          debounce = null
+          const batch = [...pendingIds]
+          pendingIds.clear()
+          if (!ctx.db.sqlite.open || batch.length === 0) return
+          try {
+            const files = generateFor(batch)
+            if (files.length > 0) ctx.log.info(`devlog auto-updated: ${files.length} file(s)`)
+          } catch (err) {
+            ctx.log.error('devlog auto-generation failed:', err)
+          }
+        }, 20_000)
+        debounce.unref?.()
+      })
+    }
+  },
+
+  stop() {
+    for (const fn of cleanups) fn()
+    cleanups.clear()
   }
 }
 

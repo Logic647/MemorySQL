@@ -51,19 +51,30 @@ export function buildBrief(results, probe, ledger = { state: 'unknown', server: 
     else llm.notInvoked++
   }
 
-  const blackbox = { reported: Boolean(probe?.checkedAt), checkedAt: probe?.checkedAt ?? null, drift: 0, checkerError: 0, ok: 0, absent: 0, blackboxOnly: 0 }
+  const blackbox = {
+    reported: Boolean(probe?.checkedAt),
+    checkedAt: probe?.checkedAt ?? null,
+    drift: 0,
+    checkerError: 0,
+    stale: 0,
+    ok: 0,
+    absent: 0,
+    blackboxOnly: 0
+  }
   for (const p of probe?.results ?? []) {
     if (p.verdict === 'drift') blackbox.drift++
     else if (p.verdict === 'checker_error') blackbox.checkerError++
+    else if (p.verdict === 'stale') blackbox.stale++
     else if (p.verdict === 'absent' || p.verdict === 'blackbox_only') blackbox.absent++
     else if (p.verdict === 'ok') blackbox.ok++
     if (p.verdict === 'blackbox_only') blackbox.blackboxOnly++
   }
 
   /**
-   * 需要处理的名单 = 白盒高/中 ∪ 黑盒漂移 ∪ LLM 判有影响。
+   * 需要处理的名单 = 白盒高/中 ∪ 黑盒漂移/故障/数据过期 ∪ LLM 判有影响。
    * 三个信号取并集而不是取最大 —— 它们各自能发现对方发现不了的问题
-   * (黑盒能抓白盒关键词匹配不到的格式变化,白盒能抓到本机没装的 agent)。
+   * (黑盒能抓白盒关键词匹配不到的格式变化,白盒能抓到本机没装的 agent;
+   *  数据过期意味着 NAS 上 CLI 登录失效或未产出新会话,闭源防线已失守)。
    */
   const attention = []
   for (const r of R) {
@@ -72,6 +83,7 @@ export function buildBrief(results, probe, ledger = { state: 'unknown', server: 
     if (ACTIONABLE.has(r.risk)) reasons.push(`白盒${r.risk === 'high' ? '高' : '中'}风险`)
     if (p?.verdict === 'drift') reasons.push('黑盒确认漂移')
     if (p?.verdict === 'checker_error') reasons.push('黑盒检查器故障')
+    if (p?.verdict === 'stale') reasons.push('黑盒数据过期')
     if (r.llm?.affectsCapture) reasons.push('LLM 判捕获受影响')
     if (r.llm?.affectsMcp) reasons.push('LLM 判 MCP 受影响')
     if (!reasons.length) continue
@@ -187,7 +199,7 @@ function renderBrief(brief) {
   )
   L.push(
     brief.blackbox.reported
-      ? `黑盒(本机真实数据探测,上报于 ${brief.blackbox.checkedAt}):漂移 ${brief.blackbox.drift} · 匹配 ${brief.blackbox.ok} · 本机未装/仅黑盒 ${brief.blackbox.absent} · 检查器故障 ${brief.blackbox.checkerError}`
+      ? `黑盒(本机真实数据探测,上报于 ${brief.blackbox.checkedAt}):漂移 ${brief.blackbox.drift} · 数据过期 ${brief.blackbox.stale} · 匹配 ${brief.blackbox.ok} · 本机未装/仅黑盒 ${brief.blackbox.absent} · 检查器故障 ${brief.blackbox.checkerError}`
       : '黑盒:本机探针**尚未上报** —— 闭源那几家的漂移目前无人看守'
   )
   if (brief.ledger?.state === 'mismatch') {
@@ -209,7 +221,7 @@ function renderBrief(brief) {
     }
   } else {
     L.push('')
-    L.push(`需要处理:无 —— 全部 ${brief.total} 家均无高/中风险,无黑盒漂移,LLM 未判出影响。`)
+    L.push(`需要处理:无 —— 全部 ${brief.total} 家均无高/中风险,无黑盒漂移或数据过期,LLM 未判出影响。`)
   }
   if (brief.closedSource.length) {
     L.push('')
@@ -252,7 +264,7 @@ const PROMPT = [
   '2. 不要重复罗列全部 agent,只讲值得注意的。',
   '3. 如果事实里没有任何需要处理的问题,就直说"本周无风险",不要硬造紧迫感。',
   '3.5 **事实里出现「白盒大面积失效」时,headline 必须说明白盒不可信,绝不能说"无风险"** —— 抓不到数据 ≠ 没有风险,那是最危险的一种误读。',
-  '3.6 事实里出现「黑盒🟢但数据早于上游发布」时,在 actions 里给一条具体的「升级该 agent 后重跑探针」;不要把它算作已验证。',
+  '3.6 事实里出现「黑盒🟢但数据早于上游发布」时,在 actions 里给一条具体的「升级该 agent 后重跑探针」;出现「黑盒数据过期」时,在 actions 里给「检查 NAS 探针登录态并重跑探针」,绝不能说"本周无风险"。',
   '4. 如果黑盒尚未上报或闭源 agent 无人看守,要点出来 —— 这是当前最大的盲区。',
   '5. actions 是给人做的事,每条要具体到"做什么"(例如"本机跑 npm run upstream:check 确认"),不要写"持续关注"这种空话。',
   '',

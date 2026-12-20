@@ -70,6 +70,7 @@ jobs:
       github.event_name != 'pull_request' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     strategy:
+      fail-fast: false
       # macOS is split by architecture rather than built as universal.
       # Reason: the native modules ship as per-arch optional dependencies
       # (sqlite-vec-darwin-{arm64,x64}), and a universal build would have to
@@ -112,13 +113,13 @@ jobs:
         if: matrix.platform == 'win'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-vite build && npx electron-builder --win
+        run: npx electron-vite build && npx electron-builder --win --publish ${{ startsWith(github.ref, 'refs/tags/v') && 'always' || 'never' }}
 
       - name: Build and package (Linux)
         if: matrix.platform == 'linux'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-vite build && npx electron-builder --linux
+        run: npx electron-vite build && npx electron-builder --linux --publish ${{ startsWith(github.ref, 'refs/tags/v') && 'always' || 'never' }}
 
       # Unsigned on purpose (no Apple Developer ID yet). electron-builder is
       # told identity: null in electron-builder.yml so it does not go hunting
@@ -130,7 +131,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # keep an accidental local signing identity from being picked up
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npx electron-vite build && npx electron-builder --mac --${{ matrix.arch }}
+        run: npx electron-vite build && npx electron-builder --mac --${{ matrix.arch }} --publish ${{ startsWith(github.ref, 'refs/tags/v') && 'always' || 'never' }}
 
       # 语义组件 zip:语义检索的原生栈已排除出安装包,这里按 runner 平台打出
       # native-runtime-<plat>-<arch>.zip,随 artifact 上传;tag 时补挂到 Release。
@@ -182,10 +183,11 @@ jobs:
       # 语义检索首次启用时按「应用版本+平台+架构」精确下载这一份。
       - name: Attach native runtime zips to release (tag only)
         if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # 表达式直接插进 run 会被 bash 解析(tag 名里的 $(…) 会被执行);
-          # 经 env 传入才是字面值
+          # 经 env 传入才是字面值;必须显式 shell: bash(windows-latest 默认 pwsh 不认 "$REF_NAME")
           REF_NAME: ${{ github.ref_name }}
         # 不能用 `gh release upload <tag>`:新版 gh 按 /releases/tags/<tag>
         # 解析,草稿在该端点 404 → 稳定报 "release not found"(v0.7.12 实测)。

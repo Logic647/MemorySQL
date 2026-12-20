@@ -41,8 +41,8 @@ export default createCapturePlugin({
   },
   sourceExists: (root) => fs.existsSync(path.join(sessionsDirOf(root), 'sessions.db')),
   watch: {
-    // SQLite store — any change (db/wal/shm) triggers a watermark rescan
-    match: /sessions\.db(-wal|-shm)?$/i,
+    // SQLite store — exclude -shm (churns on read-only queries)
+    match: /sessions\.db(-wal)?$/i,
     rescan: true
   }
 })

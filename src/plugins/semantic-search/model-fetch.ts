@@ -108,7 +108,7 @@ export async function downloadModel(opts: DownloadModelOptions): Promise<Downloa
 }
 
 async function fetchToFile(url: string, dest: string): Promise<void> {
-  const res = await fetch(url, { redirect: 'follow' })
+  const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(300_000) })
   if (!res.ok || !res.body) {
     throw new Error(`HTTP ${res.status} ${res.statusText}`)
   }

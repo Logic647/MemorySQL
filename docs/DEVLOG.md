@@ -4,6 +4,46 @@
 
 ---
 
+## 2026-12-20 · 全仓审查 P1 + P2 + P3 修复批次(记忆层留待后续重构)
+
+对全仓 6 个分域(`src/main`、`core-schema`/同步、25 家捕获插件与契约、AI/总结/语义、渲染层、打包/CI/站点/看板/脚本/文档)执行只读深度复审,确认 **0 P0 · 18 P1 · 28 P2 · 12 P3**。按用户决策**一并处理全部非记忆层的 P1 + P2 + P3**,严格保持记忆层(`src/plugins/memory-{core,curator,dispatch}`、`src/renderer/src/MemoriesView.tsx`)不动以留待后续记忆层重构:
+
+### 一、构建、发版与运维脚本
+- **CI 与发版脚本(`.github/workflows/ci.yml`、`scripts/attach-runtime-assets.mjs`、`scripts/publish-release.mjs`)**:`Attach native runtime zips` 补 `shell: bash`(避免 `windows-latest` 默认 `pwsh` 把 `"$REF_NAME"` 展开为空串必败),`jobs.package.strategy` 设 `fail-fast: false`,非 tag 构建传 `--publish never` 防提前生成残缺草稿;`publish-release.mjs` 排除 `native-runtime-*.zip` 伪造 macOS 更新包并按在场平台断言 `native-runtime-{win32-x64,linux-x64,darwin-arm64,darwin-x64}.zip`。
+- **打包白名单与本机探针(`electron-builder.yml`、`scripts/gen-native-runtime.ts`、`scripts/run-upstream-probe.ps1`、`scripts/take-screenshots.mjs`)**:三平台 `files` 改显式 `out/{main,preload,renderer}/**`(不再把本地 `out/` 下数 GB 缓存/审查产物打进 `app.asar`);macOS `native-runtime` 按目标架构剔除另一架构 ORT dylib;修复 `run-upstream-probe.ps1` 第 68/70 行的 `0x0C` 控制字符与引号语法错误(补 PowerShell AST 单测守卫);截图脚本加独立 `--user-data-dir`。
+- **官网、看板与桥接(`tools/website/*`、`tools/upstream-watch/*`、`scripts/nas-{probe,panel}.mjs`、`scripts/mcp-bridge.mjs`)**:三处 HTTP 服务补畸形 URL `400` 守卫与流错误 `res.destroy()`;官网共享 `releases/latest` 缓存、支持 `GITHUB_TOKEN`、拉取失败回退陈旧清单、规范化 `DL_CACHE_DIR` 尾斜杠并实现 **90 天更新统计日志自动清理**(对齐 `PRIVACY.md` 3.2);看板 `GITHUB_TOKEN` 仅发往 `api.github.com`、汇总纳入 `stale` 并校验全部活跃探针源 `ledgerHash`;NAS 探针上传前脱敏路径与会话文件名,回洗 9–11 月历史探针报告中的本机盘符路径;NAS 面板补 `Bearer` 鉴权透传、`timingSafeEqual` 与文件名转义;`mcp-bridge.mjs` 对无 `id` 通知不再往 `stdout` 写 `id: null` 错误帧。
+
+### 二、主进程宿主、安全边界与出口脱敏
+- **只读预览与存储持久化(`src/main/core/agent-connect.ts`、`src/main/core/env.ts`、`src/main/index.ts`)**:`agentSnippet` 改为纯只读(仅 `detect` + `snippet`,彻底消除打开「设置 → 会话捕获」即静默改写本机全部外部 agent 配置的问题);自定义数据目录持久化至 `<defaultDir>/.datadir.json`(解决 `.datadir-pending` 一次性消费后第二次启动退回默认目录的问题),迁移前校验目标 `memory.db` 并停机释放句柄;GUI 停机清理移入 `before-quit`。
+- **窗口与路径安全(`src/main/index.ts`、`src/main/spotlight.ts`、`src/main/core/safe-path.ts`、`src/main/core/sqlite-ro.ts`、`src/main/core/settings.ts`)**:主窗口与秒搜窗口补 `setWindowOpenHandler`、`will-navigate` 与 `event.senderFrame` 校验;`safe-path` 补 `realpathSync` 软链/目录联接校验及盘根/Windows 大小写兼容,`host:openPath` 放行已配置的自定义备份/分发目录并禁止直接执行文件;`sqlite-ro` 检测 SQLite 文件头 WAL 标志防止已正常关闭的外部库生成 `-shm`,校验异常必关句柄且仅对快照跑 `quick_check(1)`;`SettingsStore` 在瞬时占用时回退内存副本绝不写空对象,并移除跨次覆盖无头水位的永久 `dirty` 集合;`core-launcher` 修复 Windows `--hidden` 自启动回读恒为 `false`。
+- **脱敏与归档(`src/main/core/redact.ts`、`src/plugins/privacy-export/index.ts`、`src/plugins/sync-archive/index.ts`、`src/main/core/pending-import.ts`)**:`redact` 支持 `FOO_API_KEY`/`fooSecret` 复合键名、全协议数据库 URI、`ghs_/glpat-/hf_/npm_` 前缀与转义引号且不破坏 JSON `null/true/false`;会话导出对默认文件名同样脱敏并累计页头命中数;归档导入用 POSIX 规范化 + `withinRoot` 阻断 `vault/../` 覆盖校验库,归档导出不再把 `spotlight:hotkey` 误打码。
+
+### 三、25 家捕获插件、连接器与上游契约检查
+- **契约检查器(`upstream/check.ts`、`src/shared/upstream-agents.ts`、`upstream/ledger.json`)**:`checkSqlite` 改走无 sidecar 快照只读;修复 `checkJsonl` 中 `legitSkips === files.length` 恒真导致 14 家 JSONL 漂移不可达的缺陷并跳过 `logs/chunks/`;补齐 `goose`、`zcode`、`opencode`、`deveco`、`cursor` 的真实库文件定位并重导出 `ledger.json`。
+- **捕获器与连接器加固**:`capture-watcher` 拦截密钥文件名、空正则与 >32KB 大文件;`capture-gemini` 与 `gemini.detect` 识别 Gemini CLI 专属特征并跳过 `antigravity*`/`config`;`codex/zcode/hermes` 补 `isAvailable` 与真实 `available` 状态;`mimocode/deveco` 补 Windows `watchPaths`;`omp/cline` 子代理 `externalId` 冠以 `${parentId}:` 防跨父会话覆盖;`capture-antigravity` 补按会话 ID 单查 SQLite、双根比对、0 字节回退、跨 `null` step 回退裁枝、贪婪解包 `<USER_REQUEST>` 与无时区 UTC 补 `'Z'`;连接器补 JSONC 注释剥离、CRLF/空 `{}` YAML 兼容、非默认端口 `MEMORYSQL_MCP_PORT` 注入及 Hermes `SOUL.md` 规则写入。
+
+### 四、非记忆数据层、AI 引擎与渲染层
+- **跨平台同步与检索(`src/shared/project-path.ts`、`src/plugins/sync-folder/*`、`src/plugins/core-schema/*`、`src/plugins/import-chat/index.ts`)**:`canonicalProjectPath` 按路径语法保留 POSIX `/Users/...` 路径;同步合并复用软删项目行防 `UNIQUE` 报错,并用 `peerFloor` 消除 >2000 包循环重扫;`sessions:move` 支持 `projectId: null`、按 `last_message_at` 取键并修正降序首尾边界;`mcp-tools` 补语义会话回填的多项目过滤、`memory_get_session` 的 `before_seq` 分页与整数截断;`search.ts` 补 `m.deleted = 0`、通配符转义与记忆配额保底;`import-chat` 忽略代码块内角色行并保持重导幂等。
+- **总结、日志、LLM 与语义(`project-digest`、`project-devlog`、`summarizer-llm`、`semantic-search`)**:`project_digests` 查询统一补 `, id DESC`、启动重置残留 `running`、`queueAll` 排除子代理;`project-devlog` 20s 防抖累积项目 ID 并加 `ctx.headless` 守卫;`summarizer-llm` 剥除 `<think>` 块、兼容数组 `content`、对 `reasoning_effort` 参数不兼容自动单次降级重试,且 `listModels` 支持未保存表单草稿;`semantic-search` 的 `markSimilarity` 补递归环路校验与严格同项目/非子代理约束,worker 独立维护 `pending` 映射并在嵌入前快照水位。
+- **渲染层与文档(`App.tsx`、`SettingsView.tsx`、`SpotlightView.tsx`、`styles.css`、官网与文档)**:`App.tsx` 补续接折叠环路守卫、搜索序号锁、顶栏/秒搜点击记忆跳转 `memories` 视图及侧栏额外 `agent_type` 筛选;设置页修复竖条 `.pane-title`、外链改走系统浏览器、插件停用态友好提示、`mcp-server:restart` 异步等待真实监听状态、补齐全部 25 家徽章默认样式/描述与 WCO 标题栏右侧避让;同步更新 `README.md`、`website/index.html`、`PRIVACY.md`、`docs/{RELEASE,plugins,MCP_LISTING}.md` 为 25 家捕获 / 22 家一键 MCP / 8 工具口径。
+
+### 五、留待记忆层重构的已知条目(本次刻意未改)
+1. `src/plugins/memory-curator/curate.ts:400`:`add` 命中未锁定重复记忆时向 5 占位符 `stmtUpdate` 传了 6 个参数(`source` 未删),抛 `RangeError` 回滚整批整理。
+2. `src/plugins/memory-curator/index.ts`:全局无项目 `distill:*` 候选及 `model='rules'` 降级摘要触发时提前将未审阅候选标为 `retired`,且未加 `locked = 0`。
+3. `src/plugins/sync-folder/sync-merge.ts`:`bundle.memories` 对本地软删记忆(`deleted=1`)的墓碑防复活与 `status`/`locked` LWW 更新。
+4. `src/plugins/core-schema/mcp-tools.ts`:`memory_write` 查重未排除不可见的 `status = 'retired'` 行。
+5. `src/plugins/memory-curator/index.ts` & `src/plugins/memory-core/{index,conflicts}.ts`:`<think>` 对 `looksLikeNoChange` / `parseConflictResponse` 的干扰,以及 `detectConflicts` 提示词缺少记忆所属 `scope`/项目名。
+6. `src/renderer/src/MemoriesView.tsx`:在 SQL `LIMIT 500` 之后才在客户端过滤 `retired` 行。
+
+### 六、验证
+- `npm run typecheck` → 0 错误;
+- `npm test` → **86 passed / 3 skipped (972 passed / 7 skipped)**,较审查前新增 79 条单测;
+- `npm run upstream:check` → 🟢 **8 正常 · 🔴 0 漂移 · 🟣 0 检查器故障**;
+- `npm run build` → main / preload / renderer 构建通过;
+- 隔离临时 `MEMORYSQL_DATA_DIR` 执行 `npx electron . --scan` → exit 0,全部启用适配器 `healthy`(捕获 17 条 Antigravity 在内的本机真实会话)。
+
+---
+
 ## 2026-12-20 · Google Antigravity 完整适配(会话捕获 + Streamable HTTP MCP + 规则 + 进程检测 + 契约台账)
 
 早期调研(0.5.1 HANDOFF / 11-10 magpie survey)认为 Antigravity 桌面版正文加密、MCP 仅支持 stdio 桥。本次在 Windows 真机(`~/.gemini/antigravity`、`~/.gemini/antigravity-cli`、`~/.gemini/config`)实测确认 **Antigravity 2.x(App / IDE / `agy` CLI)** 已全面支持明文转录落盘与 Streamable HTTP MCP,据此完成端到端适配:

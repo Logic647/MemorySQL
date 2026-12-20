@@ -104,8 +104,9 @@ export function normalizeProjects(sqlite: Database.Database): ProjectMergeResult
         continue
       }
 
-      // 保留行:会话最多的;并列取 id 最小
+      // 保留行:优先未删除行,其次会话最多的,并列取 id 最小
       const ranked = [...list].sort((a, b) => {
+        if (a.deleted !== b.deleted) return a.deleted - b.deleted
         const na = (countSessions.get(a.id) as { n: number }).n
         const nb = (countSessions.get(b.id) as { n: number }).n
         return nb - na || a.id - b.id

@@ -47,7 +47,7 @@
 
 ![会话库](design/screenshots/02-sessions.png)
 
-*13 家 agent 的会话自动捕获入库,按项目分组、全文本地可搜;每条并排显示「开始」与「最后」,一眼分出「上周开始、今早还在聊」和「上周就结束了」。子代理会话折叠在父会话下(「↳ N 个子代理会话」),不挤占列表*
+*25 家 agent 的会话自动捕获入库,按项目分组、全文本地可搜;每条并排显示「开始」与「最后」,一眼分出「上周开始、今早还在聊」和「上周就结束了」。子代理会话折叠在父会话下(「↳ N 个子代理会话」),不挤占列表*
 
 ![会话详情](design/screenshots/03-session-detail.png)
 
@@ -63,7 +63,7 @@
 
 ## ✨ 特性
 
-- **会话自动捕获** —— 24 家 agent 开箱支持(Codex / ZCode / Claude Code / Hermes / Gemini / Cursor / OpenCode / Qwen Code / Kimi CLI / CodeBuddy Code / WorkBuddy / Qoder / DeepSeek Harness / Goose / Droid / Cline CLI / Pi / omp / OmO / Grok Build / MiniMax Code / DevEco Code / MiMo Code / GitHub Copilot CLI),增量监听零手动操作,默认全开
+- **会话自动捕获** —— 25 家 agent 开箱支持(Codex / ZCode / Claude Code / Hermes / Gemini / Antigravity / Cursor / OpenCode / Qwen Code / Kimi CLI / CodeBuddy Code / WorkBuddy / Qoder / DeepSeek Harness / Goose / Droid / Cline CLI / Pi / omp / OmO / Grok Build / MiniMax Code / DevEco Code / MiMo Code / GitHub Copilot CLI),增量监听零手动操作,默认全开
 - **最后一次对话时间** —— 每条会话并排显示「开始」与「最后」,一眼分出「上周开始、今早还在聊」和「上周就结束了」
 - **子代理会话折叠** —— 会话里派生的子代理/子任务照常入库可搜,但默认折叠在父会话下(「↳ N 个子代理会话」),不再挤占会话列表
 - **项目滚动总结** —— 每个项目定期把新会话总结成 摘要+待办+决策(hindsight 式),agent 用 `memory_get_project_digest` 读这一份即可接手,不必翻大量历史会话;**默认关闭**,开启后 LLM 素材先脱敏再发送,不配 LLM 也能纯本地规则总结
@@ -97,7 +97,7 @@
 ## 🚀 快速开始
 
 1. **启动 MemorySQL**(它就是 MCP 服务端,默认 `http://127.0.0.1:8642/mcp`)
-2. **连接你的 agent**:设置 → 连接 Agent 向导 → 一键写入配置(自动备份原配置);或手工填端点
+2. **连接你的 agent**:设置 → 连接 Agent 向导 → 一键写入 MCP 配置(支持 22 家 agent,自动备份原配置并回读校验;全部 25 家均可一键写入使用规则);其余客户端也可直接手工填端点
 3. **重启 agent,新会话说一句「续接 <项目名>」** —— 上下文就回来了
 
 验证连通:`curl http://127.0.0.1:8642/health`
@@ -174,7 +174,7 @@ module.exports = {
 ```bash
 npm install          # Node 24+
 npm run dev          # 开发模式(热重载)
-npm test             # vitest 单元测试(667 条)
+npm test             # vitest 单元测试
 npm run typecheck    # tsc --noEmit
 npm run dist         # 打包 Windows 安装包 + 免安装目录
 npm run import:scan  # 无头扫描导入本机 agent 会话(验收用)
@@ -183,7 +183,7 @@ npm run upstream:check  # 上游契约黑盒检查:哪家 agent 改了格式导�
 
 技术栈:Electron + TypeScript(strict) + React + better-sqlite3(FTS5) + sqlite-vec。
 
-**适配器维护**:24 家 agent 的存储布局、依赖的表/列与 MCP 配置必需键都在 `src/shared/upstream-agents.ts` 登记成台账(`upstream/ledger.json` 是导出件),`upstream/check.ts` 拿真实数据做黑盒比对。改任一 capture 插件或连接器的写入格式,**必须同步台账**,否则 `upstream-contract.test.ts` 会红。
+**适配器维护**:25 家 agent 的存储布局、依赖的表/列与 MCP 配置必需键都在 `src/shared/upstream-agents.ts` 登记成台账(`upstream/ledger.json` 是导出件),`upstream/check.ts` 拿真实数据做黑盒比对。改任一 capture 插件或连接器的写入格式,**必须同步台账**,否则 `upstream-contract.test.ts` 会红。
 
 ## 📁 文档
 

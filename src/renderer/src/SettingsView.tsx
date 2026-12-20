@@ -16,7 +16,7 @@ type Provider = 'none' | 'openai' | 'anthropic' | 'ollama'
 type Notice = { text: string; tone: 'ok' | 'err' }
 interface NoticeApi {
   notices: Record<string, Notice>
-  push: (slot: string, text: string) => void
+  push: (slot: string, text: string, tone?: Notice['tone']) => void
 }
 
 const NoticeContext = createContext<NoticeApi | null>(null)
@@ -57,8 +57,19 @@ const PLUGIN_DESC: Record<string, string> = {
   'capture-qoder': 'Qoder CLI / Qoder CN(阿里)会话捕获',
   'capture-gemini': 'Gemini CLI 会话捕获',
   'capture-cursor': 'Cursor 会话捕获(实验性)',
-  'capture-opencode': 'OpenCode / Copilot CLI 会话捕获',
+  'capture-opencode': 'OpenCode 会话捕获',
   'capture-dsh': 'DeepSeek Harness(dsh)会话捕获',
+  'capture-goose': 'Goose 会话捕获',
+  'capture-droid': 'Droid (Factory) 会话捕获',
+  'capture-cline': 'Cline CLI 会话捕获',
+  'capture-pi': 'Pi 会话捕获',
+  'capture-omp': 'omp (oh-my-pi) 会话捕获',
+  'capture-omo': 'OmO (oh-my-openagent) 会话捕获',
+  'capture-grok': 'Grok Build 会话捕获',
+  'capture-minimax': 'MiniMax Code 会话捕获',
+  'capture-deveco': 'DevEco Code(华为)会话捕获',
+  'capture-mimocode': 'MiMo Code(小米)会话捕获',
+  'capture-copilot': 'GitHub Copilot CLI 会话捕获',
   'capture-antigravity': 'Google Antigravity 会话捕获(桌面 App / IDE / CLI)',
   'capture-watcher': '项目文件监听(AGENTS.md 等只读导入)',
   'import-chat': '对话导入 —— 粘贴/导入对话文本,覆盖加密与云端 agent',
@@ -81,10 +92,9 @@ export default function SettingsView() {
   const [folder, setFolder] = useState('')
   const [syncInfo, setSyncInfo] = useState<{ deviceId: string; lastSyncAt: number; plaintextAck: boolean } | null>(null)
   const [notices, setNotices] = useState<Record<string, Notice>>({})
-  const push = useCallback((slot: string, text: string): void => {
-    // 错误语气只影响配色,不改变文案;判定靠现有文案里的固定词,免得
-    // 把 40 多个调用点全部改成 (text, tone) 二元签名
-    const tone: Notice['tone'] = /失败|错误|异常|未通过/.test(text) ? 'err' : 'ok'
+  const push = useCallback((slot: string, text: string, explicitTone?: Notice['tone']): void => {
+    // 显式传入 tone 优先;未传时靠常见错误词兜底判定,免得把 40 多个成功调用点全改成三参签名
+    const tone: Notice['tone'] = explicitTone ?? (/失败|错误|异常|未通过/.test(text) ? 'err' : 'ok')
     setNotices((prev) => ({ ...prev, [slot]: { text, tone } }))
   }, [])
   const noticeApi = useMemo<NoticeApi>(() => ({ notices, push }), [notices, push])
@@ -103,6 +113,7 @@ export default function SettingsView() {
    * 插件仍在、开关可逆。`startServer()` 本来就尊重这个键(见 mcp-server/index.ts)。
    */
   const [mcpOn, setMcpOn] = useState(true)
+  const [mcpPluginDisabled, setMcpPluginDisabled] = useState(false)
   /** 有 agent 比 MemorySQL 先启动 → 那之前打开的会话里没有 memorysql 工具(见 shared/agent-processes.ts) */
   const [mcpHint, setMcpHint] = useState<string | null>(null)
   /** 端口被占用自动顺延的说明(agent 配置里的旧端口会连不上) */
@@ -136,7 +147,7 @@ export default function SettingsView() {
       setCfg(await api.llmGetConfig())
     } catch (e) {
       setCfg({ provider: 'none' })
-      push('llm', `读取 LLM 引擎配置失败(摘要引擎插件可能被停用):${String(e)}`)
+      push('llm', `读取 LLM 引擎配置失败(摘要引擎插件可能被停用):${String(e)}`, 'err')
     }
     try {
       const s = await api.syncStatus()
@@ -158,16 +169,17 @@ export default function SettingsView() {
     }
     try {
       const m = await api.mcpStatus()
+      setMcpPluginDisabled(false)
       setMcpPort(String(m.requestedPort ?? m.port))
       setMcpOn(m.enabled !== false)
       setMcpToolCount(typeof m.toolCount === 'number' ? m.toolCount : null)
       setMcpHint(describeEarlyAgents(m))
       setMcpPortNote(m.portNote ?? null)
     } catch {
-      // 注意:这里捕的是 **host 通道不可用**(如开发环境下部分通道未注册),
-      // 不是"MCP 被禁用"。旧注释写成后者会误导排查方向。
+      setMcpOn(false)
+      setMcpPluginDisabled(true)
     }
-  }, [])
+  }, [push])
 
   useEffect(() => {
     void load()
@@ -213,7 +225,7 @@ export default function SettingsView() {
     if (capRaw !== '') {
       const n = Number(capRaw)
       if (!Number.isInteger(n) || n < 512 || n > 32768) {
-        push('llm', '结构化任务输出上限必须是 512~32768 的整数(或留空)')
+        push('llm', '结构化任务输出上限必须是 512~32768 的整数(或留空)', 'err')
         return
       }
     }
@@ -223,22 +235,28 @@ export default function SettingsView() {
       push('llm', `LLM 引擎已保存(${String(cfg.provider)})`)
     } catch (err) {
       // 失败时保留用户草稿,不要回读覆盖;以前这里没有任何提示(「点了保存没反应」)
-      push('llm', `保存失败: ${String(err)}`)
+      push('llm', `保存失败: ${String(err)}`, 'err')
     }
   }, [cfg, push])
 
-  /** 获取模型列表:三处 ModelField 共用,失败必须给提示(区分「没配好」与「网络失败」) */
+  /** 获取模型列表:三处 ModelField 共用,传当前草稿 cfg,失败必须给提示(区分「没配好」与「网络失败」) */
   const fetchModels = useCallback((): void => {
-    api
-      .llmListModels()
+    if (!cfg || String(cfg.provider ?? 'none') === 'none') {
+      push('llm', '请先选择 LLM 引擎', 'err')
+      return
+    }
+    void api
+      .llmListModels(cfg)
       .then((r) => {
-        if (r.ok && r.models) {
+        if (r.ok) {
           setCfg((c) => (c ? { ...c, _models: r.models } : c))
           push('llm', `已获取 ${r.models.length} 个模型`)
-        } else push('llm', r.message ?? '获取失败')
+        } else {
+          push('llm', r.message || '获取失败', 'err')
+        }
       })
-      .catch((err) => push('llm', `获取模型列表失败: ${String(err)}`))
-  }, [push])
+      .catch((err) => push('llm', `获取模型列表失败: ${String(err)}`, 'err'))
+  }, [cfg, push])
 
   const testConn = useCallback(async () => {
     if (!cfg) return
@@ -260,7 +278,6 @@ export default function SettingsView() {
 
   return (
     <div className="settings-pane">
-      <div className="pane-title">设置</div>
       <aside className="sidebar settings-sidebar">
         {CATEGORIES.map((c) => (
           <button key={c} className={`side-item ${category === c ? 'active' : ''}`} onClick={() => setCategory(c)}>
@@ -270,6 +287,7 @@ export default function SettingsView() {
       </aside>
       <NoticeContext.Provider value={noticeApi}>
       <div className="settings-main">
+      <div className="pane-title">设置</div>
       <div className="settings-body">
         {category === '通用' && (
           <>
@@ -362,6 +380,7 @@ export default function SettingsView() {
                   <input
                     type="checkbox"
                     checked={mcpOn}
+                    disabled={mcpPluginDisabled}
                     onChange={(e) => {
                       const next = e.target.checked
                       const prev = mcpOn
@@ -379,19 +398,26 @@ export default function SettingsView() {
                               ? r.running
                                 ? 'MCP 端点已开启'
                                 : '已开启设置,但服务没能监听(看侧栏端口提示)'
-                              : 'MCP 端点已关闭:本机进程读不到你的记忆库,agent 也无法续接上下文'
+                              : 'MCP 端点已关闭:本机进程读不到你的记忆库,agent 也无法续接上下文',
+                            next && !r.running ? 'err' : 'ok'
                           )
                         })
                         .catch((err) => {
                           // 失败必须回滚,不能让界面显示一个并未生效的状态
                           setMcpOn(prev)
-                          push('mcp', `操作失败: ${String(err)}`)
+                          push('mcp', `操作失败: ${String(err)}`, 'err')
                         })
                     }}
                   />
                   <span className="slider" />
                 </label>
-                <span className="mono-tag">{mcpOn ? '已开启 · agent 可连' : '已关闭 · 本机进程也读不到'}</span>
+                <span className="mono-tag">
+                  {mcpPluginDisabled
+                    ? 'mcp-server 插件已在「插件」页停用'
+                    : mcpOn
+                      ? '已开启 · agent 可连'
+                      : '已关闭 · 本机进程也读不到'}
+                </span>
               </div>
               <NoticeLine slot="mcp" />
               {mcpPortNote && <div className="mcp-early-hint">{mcpPortNote}</div>}
@@ -402,15 +428,18 @@ export default function SettingsView() {
                 {' '}
                 端点<strong>故意不做鉴权</strong>(免去本机 agent 的凭据交换),
                 所以关闭开关会真的让本机任何进程都读不到你的记忆与会话,
-                代价是 agent 无法自动续接上下文。详见
-                <a
-                  href="https://github.com/Logic647/MemorySQL/blob/main/PRIVACY.md"
-                  target="_blank"
-                  rel="noreferrer noopener"
+                代价是 agent 无法自动续接上下文。详见{' '}
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() =>
+                    void api
+                      .openExternal('https://github.com/Logic647/MemorySQL/blob/main/PRIVACY.md')
+                      .catch((e) => push('mcp', `打开链接失败: ${String(e)}`, 'err'))
+                  }
                 >
-                  {' '}
                   隐私与安全说明
-                </a>
+                </button>
                 。
               </p>
               <div className="mcp-guide">
@@ -525,12 +554,14 @@ export default function SettingsView() {
                         const p = presetById(id)
                         setCfg((c) => {
                           if (!c) return c
-                          if (!p) return { ...c, preset: '' }
+                          if (!p) return { ...c, preset: '', reasoningEffort: '', _models: [] }
                           return {
                             ...c,
                             preset: id,
                             openaiBaseUrl: p.baseUrl || c.openaiBaseUrl,
-                            openaiModel: p.model
+                            openaiModel: p.model,
+                            reasoningEffort: '',
+                            _models: []
                           }
                         })
                       }}
@@ -842,9 +873,17 @@ export default function SettingsView() {
               )
             })}
             {pluginList.length === 0 && <p className="hint">插件列表加载中…</p>}
-            <button className="btn btn-small" onClick={() => void window.memorysql.invoke('memorysql:host:openPluginsDir')}>
+            <button
+              className="btn btn-small"
+              onClick={() =>
+                void window.memorysql
+                  .invoke('memorysql:host:openPluginsDir')
+                  .catch((e) => push('plugins-dir', `打开插件目录失败: ${String(e)}`, 'err'))
+              }
+            >
               打开插件目录
             </button>
+            <NoticeLine slot="plugins-dir" />
           </section>
         )}
 
@@ -1035,12 +1074,23 @@ function AboutSection() {
         <button className="btn btn-small" disabled={checking} onClick={check}>
           {checking ? '检查中…' : '检查更新'}
         </button>
-        <button className="btn btn-small" onClick={() => void api.openExternal('https://github.com/Logic647/MemorySQL')}>
+        <button
+          className="btn btn-small"
+          onClick={() =>
+            void api
+              .openExternal('https://github.com/Logic647/MemorySQL')
+              .catch((e) => push('about', `打开链接失败: ${String(e)}`, 'err'))
+          }
+        >
           GitHub
         </button>
         <button
           className="btn btn-small"
-          onClick={() => void api.openExternal('https://github.com/Logic647/MemorySQL/issues/new')}
+          onClick={() =>
+            void api
+              .openExternal('https://github.com/Logic647/MemorySQL/issues/new')
+              .catch((e) => push('about', `打开链接失败: ${String(e)}`, 'err'))
+          }
         >
           BUG 反馈
         </button>
@@ -1100,8 +1150,14 @@ function AboutSection() {
           onClick={() =>
             void api
               .updateNow()
-              .then((r) => push('update', r.ok ? '更新包开始下载,完成后会询问是否立即重启安装' : r.reason ?? '下载失败'))
-              .catch((e) => push('update', `下载失败: ${String(e)}`))
+              .then((r) =>
+                push(
+                  'update',
+                  r.ok ? '更新包开始下载,完成后会询问是否立即重启安装' : r.reason ?? '下载失败',
+                  r.ok ? 'ok' : 'err'
+                )
+              )
+              .catch((e) => push('update', `下载失败: ${String(e)}`, 'err'))
           }
         >
           下载更新包 v{update.version}
@@ -1190,6 +1246,7 @@ function SemanticSection() {
     runtimeMissing?: boolean
     modelMissing?: boolean
   } | null>(null)
+  const [pluginDisabled, setPluginDisabled] = useState(false)
   const [pending, setPending] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
   const [installing, setInstalling] = useState(false)
@@ -1197,9 +1254,17 @@ function SemanticSection() {
 
   const load = useCallback(async (): Promise<void> => {
     try {
-      setStatus(await api.semanticStatus())
-    } catch {
-      setStatus({ enabled: false, available: false, reason: '插件不可用' })
+      const s = await api.semanticStatus()
+      setPluginDisabled(false)
+      setStatus(s)
+    } catch (e) {
+      const isUnknown = /Unknown channel/i.test(String(e))
+      setPluginDisabled(isUnknown)
+      setStatus({
+        enabled: false,
+        available: false,
+        reason: isUnknown ? '插件已停用' : `状态读取失败: ${String(e)}`
+      })
     }
   }, [])
 
@@ -1215,6 +1280,7 @@ function SemanticSection() {
           <input
             type="checkbox"
             checked={status.enabled}
+            disabled={pluginDisabled}
             onChange={(e) => {
               const next = e.target.checked
               setStatus((prev) => (prev ? { ...prev, enabled: next } : prev))
@@ -1223,20 +1289,22 @@ function SemanticSection() {
               void api.hostPluginSetting('semantic-search', 'enabled', next).catch((err) => {
                 setStatus((prev) => (prev ? { ...prev, enabled: !next } : prev))
                 setPending(null)
-                push('semantic', `操作失败: ${String(err)}`)
+                push('semantic', `操作失败: ${String(err)}`, 'err')
               })
             }}
           />
           <span className="slider" />
         </label>
         <span className="mono-tag">
-          {pending != null
-            ? `重启后${pending ? '启用' : '停用'}`
-            : !status.enabled
-              ? '已关闭(纯关键词检索)'
-              : status.available
-                ? `运行中 · ${status.model} · ${status.dims}维 · ${status.rows} 条已索引`
-                : `已启用但不可用: ${status.reason ?? '未知原因'}`}
+          {pluginDisabled
+            ? '语义检索插件已在「插件」页停用(请先在插件页启用并重启)'
+            : pending != null
+              ? `重启后${pending ? '启用' : '停用'}`
+              : !status.enabled
+                ? '已关闭(纯关键词检索)'
+                : status.available
+                  ? `运行中 · ${status.model} · ${status.dims}维 · ${status.rows} 条已索引`
+                  : `已启用但不可用: ${status.reason ?? '未知原因'}`}
         </span>
       </div>
       {status.enabled && status.available && (
@@ -1265,13 +1333,15 @@ function SemanticSection() {
             void api
               .semanticInstallRuntime()
               .then((r) =>
-                push('semantic',
+                push(
+                  'semantic',
                   r.ok
                     ? `语义组件已就绪(v${r.version ?? ''})${r.available ? ',语义检索即时启用' : ',重启应用后生效'}`
-                    : (r.message ?? '下载失败')
+                    : (r.message ?? '下载失败'),
+                  r.ok ? 'ok' : 'err'
                 )
               )
-              .catch((err) => push('semantic', `下载失败: ${String(err)}`))
+              .catch((err) => push('semantic', `下载失败: ${String(err)}`, 'err'))
               .finally(() => {
                 setInstalling(false)
                 void load()
@@ -1296,10 +1366,11 @@ function SemanticSection() {
                   'semantic',
                   r.ok
                     ? `嵌入模型已就绪(${r.source ?? '镜像'})${(r.downloaded ?? []).length > 0 ? `,下载 ${(r.downloaded ?? []).length} 个文件` : ''}`
-                    : (r.message ?? '模型下载失败')
+                    : (r.message ?? '模型下载失败'),
+                  r.ok ? 'ok' : 'err'
                 )
               })
-              .catch((err) => push('semantic', `模型下载失败: ${String(err)}`))
+              .catch((err) => push('semantic', `模型下载失败: ${String(err)}`, 'err'))
               .finally(() => {
                 setDownloadingModel(false)
                 void load()
@@ -1322,14 +1393,17 @@ function DigestSection() {
     projects: Array<{ projectId: number; name: string; uncovered: number; lastDigestAt: number | null }>
   } | null>(null)
   const [quiet, setQuiet] = useState('')
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   const load = useCallback(async (): Promise<void> => {
     try {
       const s = await api.digestStatus()
       setSt(s)
       setQuiet(String(s.quietMinutes))
-    } catch {
+      setLoadError(null)
+    } catch (e) {
       setSt(null)
+      setLoadError(String(e))
     }
   }, [])
 
@@ -1337,7 +1411,13 @@ function DigestSection() {
     void load()
   }, [load])
 
-  if (!st) return <p className="hint">加载中…</p>
+  if (!st) {
+    return (
+      <p className="hint">
+        {loadError ? '项目总结插件已停用或未就绪(可在「插件」里开启后重启应用)' : '加载中…'}
+      </p>
+    )
+  }
   const covered = st.projects.filter((p) => (p.lastDigestAt ?? 0) > 0).length
   const pending = st.projects.filter((p) => p.uncovered > 0).length
   return (
@@ -1402,7 +1482,7 @@ function DigestSection() {
               .digestQueueAll()
               .then((r) => {
                 if (!r.ok) {
-                  push('digest-all', r.message ?? '失败')
+                  push('digest-all', r.message ?? '项目总结未开启', 'err')
                   return
                 }
                 push('digest-all',
@@ -1619,9 +1699,16 @@ function WatcherSection() {
   const [agent, setAgent] = useState('')
   const [root, setRoot] = useState('')
   const [patterns, setPatterns] = useState('AGENTS.md, CLAUDE.md, MEMORY.md')
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
-    void api.watcherList().then((r) => setEntries(r.entries))
+    void api
+      .watcherList()
+      .then((r) => {
+        setEntries(r.entries)
+        setLoadError(null)
+      })
+      .catch((e) => setLoadError(String(e)))
   }, [])
 
   return (
@@ -1655,14 +1742,24 @@ function WatcherSection() {
           <button
             className="link danger"
             onClick={() =>
-              void api.watcherRemove(e.agent, e.root).then((res) => setEntries(res.entries))
+              void api
+                .watcherRemove(e.agent, e.root)
+                .then((res) => {
+                  setEntries(res.entries)
+                  push('watcher', `已移除 ${e.agent}`)
+                })
+                .catch((err) => push('watcher', `移除失败: ${String(err)}`, 'err'))
             }
           >
             移除
           </button>
         </div>
       ))}
-      {entries.length === 0 && <p className="hint">暂无登记</p>}
+      {entries.length === 0 && (
+        <p className="hint">
+          {loadError ? '自定义 agent 监听插件已停用或不可用' : '暂无登记'}
+        </p>
+      )}
       <NoticeLine slot="watcher" />
     </>
   )
@@ -1940,7 +2037,7 @@ const CONNECT_AGENTS = [
   { id: 'qoder', label: 'Qoder CLI / CN' },
   { id: 'gemini', label: 'Gemini CLI' },
   { id: 'cursor', label: 'Cursor' },
-  { id: 'opencode', label: 'OpenCode / Copilot CLI' },
+  { id: 'opencode', label: 'OpenCode' },
   { id: 'dsh', label: 'DeepSeek Harness' },
   { id: 'hermes', label: 'Hermes Agent (CN Desktop)' },
   { id: 'goose', label: 'Goose' },
@@ -1952,6 +2049,12 @@ const CONNECT_AGENTS = [
   { id: 'mimocode', label: 'MiMo Code' },
   { id: 'copilot', label: 'Copilot CLI' },
   { id: 'antigravity', label: 'Antigravity' }
+]
+
+const RULES_ONLY_AGENTS = [
+  { id: 'droid', label: 'Droid (Factory)' },
+  { id: 'grok', label: 'Grok Build' },
+  { id: 'minimax', label: 'MiniMax Code' }
 ]
 
 function AgentConnectSection() {
@@ -1977,13 +2080,13 @@ function AgentConnectSection() {
       .agentConnect(id)
       .then((r) => {
         if (!r.detected) {
-          push(`connect:${id}`, `${r.label} 未在本机检测到,未写入配置`)
+          push(`connect:${id}`, `${r.label} 未在本机检测到,未写入配置`, 'err')
           return
         }
         // 回读校验没过 = 我们写的东西该 agent 不认。此时报「已连接」是骗人的,
         // 必须把原因摊开,否则用户只能重启后对着失效的 MCP 一头雾水。
         if (!r.configured) {
-          push(`connect:${id}`, `${r.label} 已写入但回读校验未通过 → ${r.verifyError ?? '未知原因'}`)
+          push(`connect:${id}`, `${r.label} 已写入但回读校验未通过 → ${r.verifyError ?? '未知原因'}`, 'err')
           return
         }
         push(`connect:${id}`, `${r.label} 已连接并校验通过 → ${r.configPath}(重启该 agent 生效)`)
@@ -1991,7 +2094,7 @@ function AgentConnectSection() {
           setRows((prev) => ({ ...prev, [id]: { ...prev[id], snippet: s.snippet } }))
         })
       })
-      .catch((e) => push(`connect:${id}`, `连接失败: ${String(e)}`))
+      .catch((e) => push(`connect:${id}`, `连接失败: ${String(e)}`, 'err'))
   }
 
   const writeRulesFor = (id: string, label: string): void => {
@@ -2000,13 +2103,15 @@ function AgentConnectSection() {
       .rulesWrite(id, rulesDir.trim() || undefined)
       .then((r) => {
         if (!r.ok) {
-          push(/项目根目录/.test(r.error ?? '') ? 'rules-dir' : `connect:${id}`, `${label} 规则写入失败 → ${r.error ?? '未知原因'}`)
+          const msg = `${label} 规则写入失败 → ${r.error ?? '未知原因'}`
+          push(`connect:${id}`, msg, 'err')
+          if (/项目根目录/.test(r.error ?? '')) push('rules-dir', msg, 'err')
           return
         }
         const where = [...r.written, ...r.skipped].join('、')
         push(`connect:${id}`, `${label} 使用规则已写入 → ${where}${r.skipped.length ? '(已存在,内容未变)' : ''}`)
       })
-      .catch((e) => push(`connect:${id}`, `规则写入失败: ${String(e)}`))
+      .catch((e) => push(`connect:${id}`, `规则写入失败: ${String(e)}`, 'err'))
       .finally(() => setRulesBusy(null))
   }
 
@@ -2016,7 +2121,9 @@ function AgentConnectSection() {
       .rulesRemove(id, rulesDir.trim() || undefined)
       .then((r) => {
         if (!r.ok) {
-          push(`connect:${id}`, `${label} 规则移除失败 → ${r.error ?? '未知原因'}`)
+          const msg = `${label} 规则移除失败 → ${r.error ?? '未知原因'}`
+          push(`connect:${id}`, msg, 'err')
+          if (/项目根目录/.test(r.error ?? '')) push('rules-dir', msg, 'err')
           return
         }
         const where = [...r.removed, ...r.skipped].join('、')
@@ -2027,7 +2134,7 @@ function AgentConnectSection() {
             : `${label} 规则文件里没有 MemorySQL 标记块,未改动 → ${where}`
         )
       })
-      .catch((e) => push(`connect:${id}`, `规则移除失败: ${String(e)}`))
+      .catch((e) => push(`connect:${id}`, `规则移除失败: ${String(e)}`, 'err'))
       .finally(() => setRulesBusy(null))
   }
 
@@ -2084,6 +2191,7 @@ function AgentConnectSection() {
                   void navigator.clipboard
                     .writeText(row.snippet)
                     .then(() => push(`connect:${id}`, `${label} 手动配置片段已复制`))
+                    .catch((e) => push(`connect:${id}`, `复制失败: ${String(e)}`, 'err'))
                 }
               >
                 复制配置
@@ -2094,6 +2202,37 @@ function AgentConnectSection() {
           </div>
         )
       })}
+      {RULES_ONLY_AGENTS.map(({ id, label }) => (
+        <div key={id} className="agent-row-group">
+          <div className="agent-row">
+            <div className="agent-main">
+              <div className="agent-name">
+                {label}
+                <span className="agent-state dim">无外部 MCP 配置文件(仅支持写入使用规则)</span>
+              </div>
+            </div>
+            <div className="field-row" style={{ margin: 0 }}>
+              <button
+                className="btn btn-small"
+                disabled={rulesBusy === id}
+                title="往该 agent 认的规则文件里追加一段带标记的工作协议(开工查上下文/答历史先搜索/决策即记录/收工汇报)。幂等、可逆。"
+                onClick={() => writeRulesFor(id, label)}
+              >
+                {rulesBusy === id ? '处理中…' : '写入规则'}
+              </button>
+              <button
+                className="btn btn-small"
+                disabled={rulesBusy === id}
+                title="从规则文件里整块删除 MemorySQL 写入的那一段(只删带标记的块,你自己写的规则不受影响)。"
+                onClick={() => removeRulesFor(id, label)}
+              >
+                移除规则
+              </button>
+            </div>
+          </div>
+          <NoticeLine slot={`connect:${id}`} />
+        </div>
+      ))}
     </div>
   )
 }

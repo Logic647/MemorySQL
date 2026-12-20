@@ -64,10 +64,10 @@ foreach ($line in [System.IO.File]::ReadAllLines($envFile, $utf8NoBom)) {
 # 不阻断探针(它照常能跑),但必须留痕,别让「已收紧」这句话继续失实。
 try {
   $broad = (Get-Acl $envFile).Access | Where-Object {
-    $_.IdentityReference -match 'Authenticated Users|BUILTIN\Users|Everyone'
+    $_.IdentityReference -match 'Authenticated Users|BUILTIN\\Users|Everyone'
   }
   if ($broad) {
-    Write-Log "⚠ $envFile 的 ACL 过宽(Authenticated Users/Users 可访问)。执行 scriptsix-probe-env-acl.ps1 收紧为只留当前用户""
+    Write-Log "⚠ $envFile 的 ACL 过宽(Authenticated Users/Users 可访问)。执行 scripts\fix-probe-env-acl.ps1 收紧为只留当前用户"
   }
 } catch { }
 

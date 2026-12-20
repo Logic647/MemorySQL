@@ -1,7 +1,7 @@
 # 发版清单(Release Checklist)
 
-> v0.4.0 起适用。前置:CI 已接入(推送 main 自动 typecheck/test/build + 打包产物);
-> 自动更新已接线(electron-updater 读 GitHub Releases 的 `latest.yml`)。
+> v0.4.0 起适用。前置:CI 已接入(推送 main 自动 typecheck/test/build + 打包校验,不建草稿 Release;推送 `v*` tag 才创建草稿并上传四平台资产);
+> 自动更新已接线(`electron-updater` 默认经 `https://memorysql.top/updates` 检查版本清单、安装包仍从 GitHub Releases 下载;官网不可达时自动回退 GitHub Releases)。
 
 ## 更新日志(release notes)写法
 
@@ -29,26 +29,33 @@
 1. **版本号**:`package.json` bump(如 0.4.0 → 0.5.0),MCP serverInfo 自动跟随(`app.getVersion()`)
 2. **本地验证**:`npm run typecheck && npm test && npm run dist`(需 `ELECTRON_MIRROR` / `ELECTRON_BUILDER_BINARIES_MIRROR`,见 AGENTS.md)
 3. **烟测**:`./dist/win-unpacked/MemorySQL.exe` 启动 → `curl http://127.0.0.1:8642/health` → 任一语义查询验证 `·语义` 召回
-4. **提交 + 推送**:
+4. **提交 + 先推 main 等绿再打 tag**:
+   > ⚠️ **严禁 `git add -A`**:工作区可能含宣传草稿、临时排查文件或本地配置,必须按显式文件清单暂存!
    ```bash
-   git add -A && git commit -m "chore: release vX.Y.Z"
-   git tag vX.Y.Z && git push origin main --tags
+   git add package.json docs/releases/vX.Y.Z-notes.md docs/DEVLOG.md AGENTS.md  # 按实际改动逐项列出
+   git commit -m "chore: release vX.Y.Z"
+   git push origin main
+   # 等 GitHub Actions 的 ci + 四平台 package 全部绿后再打 tag(避免挪 tag)
+   git tag vX.Y.Z && git push origin vX.Y.Z
    ```
-5. **创建 GitHub Release**(装了 gh CLI 时):
+5. **补齐 macOS 合并清单并转正 GitHub Release**:
+   - `v*` tag 跑完后,CI 的 `electron-builder --publish always` 会建好 **draft release**,并由 `scripts/attach-runtime-assets.mjs` 自动补挂 4 份 `native-runtime-<platform>-<arch>.zip`。
+   - ⚠️ **不要对草稿跑 `gh release upload <tag>`**:新版 `gh` 按 `/releases/tags/<tag>` 解析目标,**草稿在该端点返回 404**(`release not found`)。若需向草稿补传语义组件或文件,用 `GH_TOKEN=... node scripts/attach-runtime-assets.mjs vX.Y.Z dist`(列 releases 取草稿 `id` + `uploads.github.com` 直传)。
+   - 先合并 macOS 双架构 `latest-mac.yml`(见下一节),再跑 `scripts/publish-release.mjs` 校验全部必备资产并一键转正(先转正、后删重复草稿):
    ```bash
-   gh release create vX.Y.Z dist/MemorySQL-Setup-X.Y.Z.exe dist/MemorySQL-Setup-X.Y.Z.exe.blockmap dist/latest.yml \
-     --title "MemorySQL vX.Y.Z" --notes "..."
+   node scripts/publish-release.mjs vX.Y.Z "MemorySQL vX.Y.Z" docs/releases/vX.Y.Z-notes.md
    ```
-   必传三件:**exe + .exe.blockmap(差分更新用)+ latest.yml(updater 索引)**;win-unpacked 可选打包 zip 给免安装用户。
 
-   三个平台各自的必传件(`scripts/publish-release.mjs` 已按此上传,缺哪件 updater 就对哪个平台失效):
+   三个平台各自的必传件(`scripts/publish-release.mjs` 的 `validateReleaseAssets` 会逐项断言,缺任一件均拒绝转正):
 
-   | 平台 | 安装包 | 更新载荷 | updater 索引 |
-   |---|---|---|---|
-   | Windows | `MemorySQL-Setup-X.Y.Z.exe` | `.exe.blockmap` | `latest.yml` |
-   | Linux | `.AppImage` / `.deb` | — | `latest-linux.yml` |
-   | macOS | `MemorySQL-X.Y.Z-{arm64,x64}.dmg` | `MemorySQL-X.Y.Z-{arm64,x64}.zip` | `latest-mac.yml`(**两个架构合并后的一份**,见下) |
-6. **验收自动更新**:已安装旧版的机器启动应用 → 应静默下载新版本并提示;或在设置里手动触发(后续可加)。
+   | 平台 | 安装包 | 更新载荷 | updater 索引 | 语义检索原生组件 |
+   |---|---|---|---|---|
+   | Windows | `MemorySQL-Setup-X.Y.Z.exe` | `.exe.blockmap` | `latest.yml` | `native-runtime-win32-x64.zip` |
+   | Linux | `.AppImage` / `.deb` / `.tar.gz` | — | `latest-linux.yml` | `native-runtime-linux-x64.zip` |
+   | macOS | `MemorySQL-X.Y.Z-{arm64,x64}.dmg` | `MemorySQL-X.Y.Z-{arm64,x64}.zip` | `latest-mac.yml`(**双架构合并后的一份**,见下) | `native-runtime-darwin-{arm64,x64}.zip` |
+6. **官网缓存同步与验收自动更新**:
+   - 更新 `website/releases.json`(`node scripts/gen-releases-json.mjs`),跑 `node scripts/sync-downloads.mjs` 并同步到官网 `DL_CACHE_DIR`。
+   - 确认 `https://memorysql.top/updates/latest.yml` 返回新版本且 URL 已改写为 GitHub 绝对地址;已安装旧版的机器启动应用验证更新提示与下载。
 
 ## macOS 发布注意事项
 
@@ -72,7 +79,7 @@
     `com.apple.security.cs.disable-library-validation` 会直接崩在动态库加载。
 - **dmg 与 zip 缺一不可**:dmg 给人装,**zip 才是 electron-updater 替换用的载荷**。
   只发 dmg 的话 mac 用户装上之后再也收不到自动更新,且**没有任何报错**。
-- **两个架构分别出包**:`macos-14`(arm64)与 `macos-13`(x64)各出一个,不做 universal。
+- **两个架构分别出包**:`macos-15`(arm64)与 `macos-15-intel`(x64)各出一个,不做 universal。
   原因是原生模块按架构分发(`sqlite-vec-darwin-{arm64,x64}`),universal 要合并两套。
 - **`latest-mac.yml` 必须合并,不能各传各的 ⚠️ 这是最容易发出去一个坏更新的地方**
 
@@ -98,7 +105,9 @@
   mv mac/arm64/latest-mac.yml mac/arm64.yml
   mv mac/x64/latest-mac.yml   mac/x64.yml
   node scripts/merge-mac-manifest.mjs mac/latest-mac.yml mac/arm64.yml mac/x64.yml
-  gh release upload <tag> mac/latest-mac.yml --clobber
+  # ⚠ 草稿转正前不要用 `gh release upload <tag>`(草稿在 /releases/tags/<tag> 返 404):
+  # 按草稿 release id 经 uploads.github.com 替换 latest-mac.yml 后再跑 publish-release.mjs 转正;
+  # 若是对已转正的正式版覆盖清单,才可用 `gh release upload <tag> mac/latest-mac.yml --clobber`
   ```
 
   合并脚本会用 **electron-updater 自己的函数**校验「两个架构都能解析到 zip」,
@@ -158,5 +167,5 @@
 
 ## MCP 生态登记(发布后)
 
-- [PulseMCP](https://www.pulsemcp.com/submit) / [MCP Servers 目录](https://github.com/modelcontextprotocol/servers) PR:登记 `memory_get_context` 等 7 工具与 stdio 桥用法
+- [PulseMCP](https://www.pulsemcp.com/submit) / [MCP Servers 目录](https://github.com/modelcontextprotocol/servers) PR:登记 `memory_get_context` 等 8 工具与 stdio 桥用法
 - 中文社区发布素材:README 首屏截图 + 60 秒 demo 脚本(Codex 干到一半 → 换 Hermes → `memory_get_context` 无缝续接)

@@ -31,7 +31,8 @@
       },
       "monitor": "tracked",
       "localRoots": [
-        ".local/share/opencode/opencode.db"
+        ".local/share/opencode/opencode.db",
+        "AppData/Local/opencode/opencode.db"
       ],
       "source": {
         "kind": "sqlite",
@@ -523,18 +524,31 @@
       },
       "monitor": "tracked",
       "localRoots": [
-        "AppData/Roaming/Cursor/User/workspaceStorage"
+        {
+          "resolver": "cursor"
+        }
       ],
       "source": {
         "kind": "sqlite",
         "sqlite": {
           "tablesAnyOf": [
             [
-              "blobs",
               "cursorDiskKV"
+            ],
+            [
+              "ItemTable"
             ]
           ],
-          "requiredColumns": {},
+          "requiredColumns": {
+            "cursorDiskKV": [
+              "key",
+              "value"
+            ],
+            "ItemTable": [
+              "key",
+              "value"
+            ]
+          },
           "note": "本机未装,parseCursorDb 的真实表结构待校准;此处为占位,首次真机验证后必须补全"
         }
       },
@@ -761,8 +775,7 @@
       },
       "monitor": "tracked",
       "localRoots": [
-        ".zcode/cli/db/db.sqlite",
-        ".zcode/cli/rollout"
+        ".zcode/cli/db/db.sqlite"
       ],
       "source": {
         "kind": "sqlite",
@@ -787,7 +800,7 @@
         }
       },
       "mcp": {
-        "file": ".zcode/config.json",
+        "file": ".zcode/cli/config.json",
         "jsonpath": "$.mcp.servers.memorysql",
         "requiredKeys": [
           "type",
@@ -907,9 +920,9 @@
       },
       "monitor": "tracked",
       "localRoots": [
-        "AppData/Roaming/Block/goose/sessions",
-        ".local/share/goose/sessions",
-        "Library/Application Support/Block/goose/sessions"
+        "AppData/Roaming/Block/goose/sessions/sessions.db",
+        ".local/share/goose/sessions/sessions.db",
+        "Library/Application Support/Block/goose/sessions/sessions.db"
       ],
       "source": {
         "kind": "sqlite",
@@ -1438,8 +1451,9 @@
       },
       "monitor": "tracked",
       "localRoots": [
-        ".local/share/deveco",
-        "AppData/Local/deveco"
+        {
+          "resolver": "deveco"
+        }
       ],
       "source": {
         "kind": "sqlite",

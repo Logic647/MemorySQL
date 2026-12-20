@@ -11,10 +11,22 @@ import {
   parseAnnotationPbtxt,
   parseAntigravitySessionDir,
   parseAntigravityTimestamp,
-  parseAntigravityTranscript
+  parseAntigravityTranscript,
+  pickTranscriptFile
 } from '../src/plugins/capture-antigravity/antigravity-parser'
-import { collectAntigravity } from '../src/plugins/capture-antigravity/index'
+import { readAntigravitySummaryForId } from '../src/plugins/capture-antigravity/antigravity-meta'
+import {
+  antigravityWatchPaths,
+  collectAntigravity,
+  parseWatchedFile
+} from '../src/plugins/capture-antigravity/index'
 import { findGeminiFiles } from '../src/plugins/capture-gemini/gemini-parser'
+import {
+  geminiCliExists,
+  geminiWatchPaths,
+  isExcludedGeminiPath
+} from '../src/plugins/capture-gemini/index'
+import { isSecretFileName, patternToRegExp } from '../src/plugins/capture-watcher/index'
 import { AGENT_CONNECTORS } from '../src/main/core/agent-connect'
 import { removeRules, resolveRulesTargets, writeRules } from '../src/main/core/rules-writer'
 import { AGENT_BY_ID } from '../src/shared/upstream-agents'
@@ -389,5 +401,106 @@ describe('Antigravity 连接器、使用规则、进程检测与 Gemini 隔离',
     }
     const found = findGeminiFiles(geminiRoot).map((f) => path.relative(geminiRoot, f).replace(/\\/g, '/'))
     expect(found).toEqual(['tmp/proj/chats/session.json'])
+  })
+
+  it('自审加固:引用 </USER_REQUEST> 不截断、无时区 UTC 补 Z、跨 null 回退、0 字节回落、单 ID 元数据与防双解析', () => {
+    // 1. 用户提问正文中包含 `</USER_REQUEST>` 与 `<CONTEXT_SUMMARY>`
+    const quoted = [
+      '<CONTEXT_SUMMARY>summary</CONTEXT_SUMMARY>',
+      '<USER_REQUEST>',
+      '为什么日志里会有 `</USER_REQUEST>` 字符串?请保留后半句!',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>'
+    ].join('\n')
+    expect(cleanAntigravityUserInput(quoted)).toBe(
+      '为什么日志里会有 `</USER_REQUEST>` 字符串?请保留后半句!'
+    )
+
+    // 2. SQLite 无时区偏移时间戳按 UTC 解析
+    expect(parseAntigravityTimestamp('2026-12-20 08:09:11.134')).toBe(
+      Math.floor(Date.parse('2026-12-20T08:09:11.134Z') / 1000)
+    )
+
+    // 3. step_index 回退跨过无 step_index(null) 的系统事件
+    const rewound = parseAntigravityTranscript(
+      'rw-1',
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T01:00:00Z', content: '<USER_REQUEST>旧问题</USER_REQUEST>' }),
+        JSON.stringify({ type: 'SYSTEM_MESSAGE', created_at: '2026-12-20T01:00:01Z', content: 'no idx' }),
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T01:00:05Z', content: '<USER_REQUEST>新问题</USER_REQUEST>' })
+      ].join('\n')
+    )
+    expect(rewound?.messages.map((m) => m.content)).toEqual(['新问题'])
+
+    // 4. 0 字节 transcript_full.jsonl 回落到非空 transcript.jsonl;watch 防重复与跨根保新
+    const home = tmpdir('polish-home')
+    const appRoot = path.join(home, '.gemini', 'antigravity')
+    const cliRoot = path.join(home, '.gemini', 'antigravity-cli')
+    // 刚建好根目录但尚无 brain/annotations 时 watchPaths 先盯根
+    fs.mkdirSync(appRoot, { recursive: true })
+    expect(antigravityWatchPaths(appRoot, home)).toEqual([appRoot])
+
+    const logsApp = path.join(appRoot, 'brain', 'x1', '.system_generated', 'logs')
+    fs.mkdirSync(logsApp, { recursive: true })
+    fs.writeFileSync(path.join(logsApp, 'transcript_full.jsonl'), '', 'utf-8')
+    fs.writeFileSync(
+      path.join(logsApp, 'transcript.jsonl'),
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T09:00:00Z', content: '<USER_REQUEST>compact 兜底</USER_REQUEST>' }),
+      'utf-8'
+    )
+    expect(path.basename(pickTranscriptFile(path.join(appRoot, 'brain', 'x1'))!)).toBe('transcript.jsonl')
+
+    // 写入非空 full 后,compact 事件跳过防双解析
+    fs.writeFileSync(
+      path.join(logsApp, 'transcript_full.jsonl'),
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T09:05:00Z', content: '<USER_REQUEST>App 最新版</USER_REQUEST>' }),
+      'utf-8'
+    )
+    expect(parseWatchedFile(path.join(logsApp, 'transcript.jsonl'), appRoot, home)).toEqual([])
+
+    // 单会话 SQLite 查询 + CLI 旧副本事件不会覆盖更新的 App 会话
+    const db = new Database(path.join(appRoot, 'conversation_summaries.db'))
+    db.exec(`
+      CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT);
+      CREATE TABLE conversation_parents (conversation_id TEXT, parent_id TEXT);
+      CREATE TABLE conversations_fts (conversation_id TEXT, chunk_index INTEGER, archived INTEGER);
+    `)
+    db.prepare('INSERT INTO conversation_summaries VALUES (?,?,?)').run('x1', '单条查询标题', '[]')
+    db.prepare('INSERT INTO conversation_parents VALUES (?,?)').run('x1', 'p0')
+    db.prepare('INSERT INTO conversations_fts VALUES (?,?,?)').run('x1', -1, 1)
+    db.close()
+    const singleMeta = readAntigravitySummaryForId(appRoot, 'x1')
+    expect(singleMeta).toMatchObject({
+      title: '单条查询标题',
+      parentExternalId: 'p0',
+      isSubagent: true,
+      archived: true
+    })
+
+    const logsCli = path.join(cliRoot, 'brain', 'x1', '.system_generated', 'logs')
+    fs.mkdirSync(logsCli, { recursive: true })
+    fs.writeFileSync(
+      path.join(logsCli, 'transcript_full.jsonl'),
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T08:00:00Z', content: '<USER_REQUEST>CLI 旧版</USER_REQUEST>' }),
+      'utf-8'
+    )
+    const fromCliWatch = parseWatchedFile(path.join(logsCli, 'transcript_full.jsonl'), appRoot, home)
+    expect(fromCliWatch).toHaveLength(1)
+    expect(fromCliWatch[0].messages[0].content).toBe('App 最新版')
+    expect(fromCliWatch[0].title).toBe('单条查询标题')
+
+    // 5. capture-gemini 与 capture-watcher 安全边界
+    const onlyAgy = tmpdir('only-agy')
+    fs.mkdirSync(path.join(onlyAgy, 'antigravity'), { recursive: true })
+    fs.mkdirSync(path.join(onlyAgy, 'config'), { recursive: true })
+    expect(geminiCliExists(onlyAgy)).toBe(false)
+    expect(geminiWatchPaths(onlyAgy)).toEqual([])
+    expect(isExcludedGeminiPath(path.join(onlyAgy, 'antigravity', 'a.json'), onlyAgy)).toBe(true)
+
+    expect(patternToRegExp('   ,  ').test('AGENTS.md')).toBe(false)
+    for (const secret of ['.env', '.env.local', 'credentials.json', 'auth.json', 'oauth_creds.json', 'client_secret.json', 'api_token.json', 'id_rsa', 'cert.pem', 'priv.key', 'config.yaml', 'config.toml', 'mcp_config.json']) {
+      expect(isSecretFileName(secret), `${secret} 必须被拒读`).toBe(true)
+    }
+    expect(isSecretFileName('AGENTS.md')).toBe(false)
   })
 })

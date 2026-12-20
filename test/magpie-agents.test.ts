@@ -314,7 +314,7 @@ describe('capture-cline(cline-parser)', () => {
     expect(main.cwd).toBe('H:\\proj')
     expect(main.startedAt).toBe(Math.floor(Date.parse('2026-11-09T10:00:00Z') / 1000))
     expect(main.messages[0].content).toBe('修一下')
-    const sub = out.find((s) => s.externalId === 'agent-7')!
+    const sub = out.find((s) => s.externalId === 'sess-1:agent-7')!
     expect(sub.isSubagent).toBe(true)
     expect(sub.parentExternalId).toBe('sess-1')
     expect(sub.title).toBeUndefined()
@@ -394,6 +394,7 @@ describe('capture-pi / omp(pi-jsonl)', () => {
     expect(subs).toHaveLength(1)
     expect(subs[0].isSubagent).toBe(true)
     expect(subs[0].parentExternalId).toBe('m1')
+    expect(subs[0].externalId.startsWith('m1:')).toBe(true)
     expect(subs[0].agentType).toBe('omp')
   })
 

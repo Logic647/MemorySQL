@@ -45,9 +45,14 @@ export interface CaptureSpec {
   /**
    * incremental watcher config; omit for file-less adapters.
    * `rescan: true` re-runs collect() on any matching change (SQLite stores)
-   * instead of parsing a single file.
+   * instead of parsing a single file; a RegExp rescans only for matching paths
+   * (e.g. hybrid JSONL + SQLite metadata stores) while routing others to parseFile.
    */
-  watch?: { match: RegExp; parseFile?: (file: string) => RawSession[]; rescan?: boolean }
+  watch?: {
+    match: RegExp
+    parseFile?: (file: string) => RawSession[]
+    rescan?: boolean | RegExp
+  }
 }
 
 export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
@@ -96,12 +101,11 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
       // a configured root from another machine/install (or a since-moved dir)
       // must not wedge the adapter into "未检测到" — fall back to the default
       const configured = ctx.settings.get<string | undefined>('sourceRoot', undefined)
-      const sourceRoot = configured && fs.existsSync(configured) ? configured : spec.defaultRoot
+      let sourceRoot = configured && fs.existsSync(configured) ? configured : spec.defaultRoot
       if (sourceRoot !== configured) ctx.settings.set('sourceRoot', sourceRoot)
-      const exists = spec.sourceExists
-        ? spec.sourceExists(sourceRoot)
-        : fs.existsSync(sourceRoot)
-      lastStatus = { ...lastStatus, sourceRoot, available: exists }
+      const checkExists = (root: string): boolean =>
+        spec.sourceExists ? spec.sourceExists(root) : fs.existsSync(root)
+      lastStatus = { ...lastStatus, sourceRoot, available: checkExists(sourceRoot) }
 
       /**
        * collect (incrementally once a watermark exists) + the watermark this run covers.
@@ -151,9 +155,11 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
           // 一次性窗口白白消耗掉:残缺会话的 time_updated 不会再变,增量永远
           // 等不到它。读到会话才落盘,否则下次扫描继续全量重试。
           if (full && sessions.length > 0) markParserVersion()
+          const exists = checkExists(sourceRoot)
           lastStatus = {
             ...lastStatus,
-            available: true,
+            sourceRoot,
+            available: exists || sessions.length > 0,
             sessionsFound: res.scanned,
             sessionsImported: res.imported + res.updated,
             sessionsNew: res.imported,
@@ -194,6 +200,8 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
         const abs = path.resolve(raw)
         if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error('目录不存在')
         ctx.settings.set('sourceRoot', abs)
+        sourceRoot = abs
+        lastStatus = { ...lastStatus, sourceRoot: abs, available: checkExists(abs) }
         return { sourceRoot: abs }
       })
 
@@ -212,15 +220,18 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
             return
           }
           const dirs = resolved && resolved.length > 0 ? resolved : [sourceRoot]
-          const rescan = watchSpec.rescan === true
+          const shouldRescan = (changed: string): boolean =>
+            watchSpec.rescan instanceof RegExp
+              ? watchSpec.rescan.test(changed)
+              : watchSpec.rescan === true
           // rescan plugins re-parse the whole store, so a single burst of
-          // events (db + -wal + -shm in one debounce window) must not run the
+          // events (db + -wal in one debounce window) must not run the
           // parse N times back-to-back. Coalesce into one run plus at most one
           // follow-up for events that landed while it was running.
           let rescanInFlight = false
           let rescanQueued = false
 
-          const runIncremental = async (changed: string): Promise<void> => {
+          const runIncremental = async (changed: string, rescan: boolean): Promise<void> => {
             try {
               let sessions: RawSession[]
               let next: number | null = null
@@ -274,6 +285,7 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
           }
 
           const kick = (changed: string): void => {
+            const rescan = shouldRescan(changed)
             if (rescan) {
               if (rescanInFlight) {
                 rescanQueued = true
@@ -281,7 +293,7 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
               }
               rescanInFlight = true
             }
-            void runIncremental(changed).finally(() => {
+            void runIncremental(changed, rescan).finally(() => {
               if (!rescan) return
               rescanInFlight = false
               if (rescanQueued) {

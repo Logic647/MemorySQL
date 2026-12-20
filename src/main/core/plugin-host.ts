@@ -65,6 +65,7 @@ export interface PluginContext {
   readonly db: {
     migrate(migrations: Migration[]): void
     sqlite: Database.Database
+    close?(): void
   }
   readonly settings: {
     get<T>(key: string, defaultValue: T): T
@@ -92,7 +93,11 @@ export interface PluginContext {
   }
   /** filesystem watcher (chokidar wrapper, path-agnostic by design) */
   readonly watcher: {
-    watch(targets: string[], onChange: (changedPath: string) => void, opts?: WatchOptions): UnwatchFn
+    watch(
+      targets: string[],
+      onChange: (changedPath: string) => Promise<void> | void,
+      opts?: WatchOptions
+    ): UnwatchFn
   }
   /** summarizer provider registry — first available provider wins */
   readonly summarizer: {
@@ -357,7 +362,8 @@ export class PluginHost {
       env: this.env,
       db: {
         migrate: (migrations) => this.db.migrate(id, migrations),
-        sqlite: this.db.sqlite
+        sqlite: this.db.sqlite,
+        close: () => this.db.sqlite.close()
       },
       settings: {
         get: <T,>(key: string, defaultValue: T) => this.settings.get(`${id}:${key}`, defaultValue),
@@ -400,8 +406,10 @@ export class PluginHost {
           let timer: NodeJS.Timeout | null = null
           let pending = new Set<string>()
           const w = chokidar.watch(targets, {
-            ignoreInitial: opts?.ignoreInitial ?? true
+            ignoreInitial: opts?.ignoreInitial ?? true,
+            ignorePermissionErrors: true
           })
+          w.on('error', (err) => log.warn('watcher error:', err))
           const notify = (p: string): void => {
             // chokidar fires file events on 'add'/'change'; directories come as
             // 'addDir' which we don't subscribe to, but filter defensively.
@@ -412,7 +420,15 @@ export class PluginHost {
             timer = setTimeout(() => {
               const paths = [...pending]
               pending = new Set()
-              for (const path of paths) onChange(path)
+              for (const p of paths) {
+                try {
+                  Promise.resolve(onChange(p)).catch((err) =>
+                    log.warn('watcher handler failed:', err)
+                  )
+                } catch (err) {
+                  log.warn('watcher handler failed:', err)
+                }
+              }
             }, debounceMs)
           }
           w.on('add', notify).on('change', notify).on('unlink', notify)

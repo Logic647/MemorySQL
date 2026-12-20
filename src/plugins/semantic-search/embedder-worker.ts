@@ -27,7 +27,7 @@ type Request =
   | { id: number; type: 'query'; text: string }
 
 const init = workerData as WorkerInit
-let embedder: Embedder | null = null
+let embedderPromise: Promise<Embedder> | null = null
 
 async function loadFastembed(): Promise<FastembedModule> {
   try {
@@ -37,19 +37,24 @@ async function loadFastembed(): Promise<FastembedModule> {
   }
 }
 
-async function getEmbedder(): Promise<Embedder> {
-  if (!embedder) {
-    // 模型没下全就别让 fastembed 去访问已失效的 GCS(403 会把坏包写进缓存)
-    if (!isModelReady(init.cacheDir)) throw new Error(MODEL_MISSING_MESSAGE)
-    // 坏缓存(上次下载失败留下的错误响应体)会让解压永久失败,先清掉
-    sanitizeModelCache(init.cacheDir)
-    const { FlagEmbedding, EmbeddingModel } = await loadFastembed()
-    embedder = await FlagEmbedding.init({
-      model: EmbeddingModel.BGESmallZH,
-      cacheDir: init.cacheDir
+function getEmbedder(): Promise<Embedder> {
+  if (!embedderPromise) {
+    embedderPromise = (async () => {
+      // 模型没下全就别让 fastembed 去访问已失效的 GCS(403 会把坏包写进缓存)
+      if (!isModelReady(init.cacheDir)) throw new Error(MODEL_MISSING_MESSAGE)
+      // 坏缓存(上次下载失败留下的错误响应体)会让解压永久失败,先清掉
+      sanitizeModelCache(init.cacheDir)
+      const { FlagEmbedding, EmbeddingModel } = await loadFastembed()
+      return await FlagEmbedding.init({
+        model: EmbeddingModel.BGESmallZH,
+        cacheDir: init.cacheDir
+      })
+    })().catch((err) => {
+      embedderPromise = null
+      throw err
     })
   }
-  return embedder
+  return embedderPromise
 }
 
 parentPort?.on('message', (msg: Request) => {

@@ -34,22 +34,99 @@ const FETCH_TIMEOUT_MS = 6000
  * 每次清单请求按天加盐哈希 IP 后落一行 JSONL —— 用于估算日活安装数,
  * 不存原始 IP、不含任何本机内容。STATS_DIR 指到仓库外(生产 /var/www/msql-stats)。
  */
-const UPDATES_CACHE_MS = 5 * 60 * 1000
+const UPDATES_CACHE_MS = Number(process.env.UPDATES_CACHE_MS || 5 * 60 * 1000)
 const STATS_DIR = process.env.STATS_DIR || path.resolve(__dirname, '../../out/website-stats')
 const STATS_SALT = process.env.STATS_SALT || 'memorysql-updates'
-let latestRawCache = { at: 0, rel: null }
+const STATS_RETENTION_MS = 90 * 86_400_000
+const STATS_FILE_DELETE_MS = 95 * 86_400_000
+let latestRawCache = { at: 0, rel: null, inflight: null }
 const updateTextCache = new Map()
+let lastPrunedUtcDay = ''
 
-async function getLatestRaw() {
-  if (latestRawCache.rel && Date.now() - latestRawCache.at < UPDATES_CACHE_MS) return latestRawCache.rel
-  const res = await fetch(GH_LATEST, {
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'memorysql-updates' },
-  })
-  if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`)
-  const rel = await res.json()
-  latestRawCache = { at: Date.now(), rel }
-  return rel
+function ghHeaders(accept, ua = 'memorysql-website') {
+  const h = { Accept: accept, 'User-Agent': ua }
+  if (process.env.GITHUB_TOKEN) h.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`
+  return h
+}
+
+/**
+ * 落实 PRIVACY.md §3.2「明细日志保留 90 天」:
+ *  - 整月结束时间距今超过 95 天的月度文件直接删除
+ *  - 跨 90 天边界的月度文件逐行裁剪 t < now - 90d 的旧记录(原子写回)
+ */
+function pruneStatsDir(dir = STATS_DIR, nowMs = Date.now()) {
+  try {
+    if (!dir || !fs.existsSync(dir)) return
+    const deleteCutoffMs = nowMs - STATS_FILE_DELETE_MS
+    const lineCutoffMs = nowMs - STATS_RETENTION_MS
+    const curMonthFile = `updates-${new Date(nowMs).toISOString().slice(0, 7)}.jsonl`
+    for (const f of fs.readdirSync(dir)) {
+      const m = /^updates-(\d{4})-(\d{2})\.jsonl$/.exec(f)
+      if (!m) continue
+      const year = Number(m[1])
+      const month = Number(m[2])
+      if (month < 1 || month > 12) continue
+      const monthStartMs = Date.UTC(year, month - 1, 1)
+      const monthEndMs = Date.UTC(year, month, 1)
+      const fullPath = path.join(dir, f)
+      if (monthEndMs < deleteCutoffMs) {
+        try {
+          fs.unlinkSync(fullPath)
+        } catch {}
+        continue
+      }
+      if (monthStartMs < lineCutoffMs) {
+        let raw = ''
+        try {
+          raw = fs.readFileSync(fullPath, 'utf-8')
+        } catch {
+          continue
+        }
+        const rawLines = raw.split('\n').filter((l) => l.trim().length > 0)
+        const kept = rawLines.filter((line) => {
+          try {
+            const rec = JSON.parse(line)
+            const ts = typeof rec?.t === 'string' ? Date.parse(rec.t) : NaN
+            return Number.isFinite(ts) && ts >= lineCutoffMs
+          } catch {
+            return false
+          }
+        })
+        if (kept.length === rawLines.length) continue
+        if (kept.length === 0 && f !== curMonthFile) {
+          try {
+            fs.unlinkSync(fullPath)
+          } catch {}
+        } else {
+          const tmp = `${fullPath}.tmp-${process.pid}`
+          fs.writeFileSync(tmp, kept.length ? `${kept.join('\n')}\n` : '', 'utf-8')
+          fs.renameSync(tmp, fullPath)
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`[updates] stats prune failed: ${err.message}`)
+  }
+}
+
+async function getLatestRaw(maxAgeMs = UPDATES_CACHE_MS) {
+  if (latestRawCache.rel && Date.now() - latestRawCache.at < maxAgeMs) return latestRawCache.rel
+  if (latestRawCache.inflight) return latestRawCache.inflight
+  latestRawCache.inflight = (async () => {
+    try {
+      const res = await fetch(GH_LATEST, {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        headers: ghHeaders('application/vnd.github+json', 'memorysql-website'),
+      })
+      if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`)
+      const rel = await res.json()
+      latestRawCache = { at: Date.now(), rel, inflight: null }
+      return rel
+    } finally {
+      latestRawCache.inflight = null
+    }
+  })()
+  return latestRawCache.inflight
 }
 
 function clientIp(req) {
@@ -68,6 +145,11 @@ function logUpdateHit(yml, req) {
   try {
     fs.mkdirSync(STATS_DIR, { recursive: true })
     const now = new Date()
+    const utcDay = now.toISOString().slice(0, 10)
+    if (utcDay !== lastPrunedUtcDay) {
+      lastPrunedUtcDay = utcDay
+      pruneStatsDir(STATS_DIR, now.getTime())
+    }
     const file = path.join(STATS_DIR, `updates-${now.toISOString().slice(0, 7)}.jsonl`)
     const ipHash = crypto
       .createHash('sha256')
@@ -92,33 +174,33 @@ function logUpdateHit(yml, req) {
 async function getUpdateManifest(name) {
   const hit = updateTextCache.get(name)
   if (hit && Date.now() - hit.at < UPDATES_CACHE_MS) return hit.text
-  const rel = await getLatestRaw()
-  const asset = (rel.assets || []).find((a) => a.name === name)
-  if (!asset) throw new Error(`latest release 里没有 ${name}`)
-  const res = await fetch(asset.url, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    headers: { Accept: 'application/octet-stream', 'User-Agent': 'memorysql-updates' },
-  })
-  if (!res.ok) throw new Error(`asset HTTP ${res.status}`)
-  const text = absolutizeManifest(await res.text(), String(rel.tag_name || ''))
-  updateTextCache.set(name, { at: Date.now(), text })
-  return text
+  try {
+    const rel = await getLatestRaw(UPDATES_CACHE_MS)
+    const asset = (rel.assets || []).find((a) => a.name === name)
+    if (!asset) throw new Error(`latest release 里没有 ${name}`)
+    const res = await fetch(asset.url, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: ghHeaders('application/octet-stream', 'memorysql-updates'),
+    })
+    if (!res.ok) throw new Error(`asset HTTP ${res.status}`)
+    const text = absolutizeManifest(await res.text(), String(rel.tag_name || ''))
+    updateTextCache.set(name, { at: Date.now(), text })
+    return text
+  } catch (err) {
+    if (hit) {
+      console.warn(`[updates] upstream fetch failed for ${name} (${err.message}), serving cached manifest`)
+      return hit.text
+    }
+    throw err
+  }
 }
 
-/* ── releases 缓存:内存缓存 → GitHub → releases.json 快照 ── */
+/* ── releases 缓存:内存缓存 → GitHub(与 getLatestRaw 共享上游结果) → releases.json 快照 ── */
 let cache = { at: 0, data: null }
 
 async function fetchLive() {
-  const res = await fetch(GH_LATEST, {
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    headers: {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'memorysql-website',
-    },
-  })
-  if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`)
-  const rel = await res.json()
+  const rel = await getLatestRaw(CACHE_MS)
   const assets = pickAssets(rel)
   if (!assets.length) throw new Error('no user-facing assets in latest release')
   return {
@@ -219,7 +301,7 @@ function serveStatic(req, res, pathname) {
       return
     }
     fs.createReadStream(target)
-      .on('error', () => res.writeHead(500).end())
+      .on('error', () => res.destroy())
       .pipe(res.writeHead(200, headers))
   })
 }
@@ -238,7 +320,7 @@ function serveStatic(req, res, pathname) {
  */
 const DL_UPSTREAM =
   process.env.DL_UPSTREAM !== undefined ? process.env.DL_UPSTREAM : 'https://gh-proxy.com/'
-const DL_CACHE_DIR = process.env.DL_CACHE_DIR || ''
+const DL_CACHE_DIR = process.env.DL_CACHE_DIR ? path.resolve(process.env.DL_CACHE_DIR) : ''
 
 /** 解析单段 Range;不合法返回 null(退回整文件)。只支持 `bytes=a-b` / `bytes=a-` / `bytes=-n` */
 function parseRange(header, size) {
@@ -260,9 +342,10 @@ function parseRange(header, size) {
 /** 发本地缓存文件(带 Range / HEAD 支持)。返回 true 表示已处理 */
 function serveLocalCopy(req, res, file) {
   if (!DL_CACHE_DIR) return false
-  const local = path.join(DL_CACHE_DIR, file)
+  const local = path.resolve(DL_CACHE_DIR, file)
+  const prefix = DL_CACHE_DIR.endsWith(path.sep) ? DL_CACHE_DIR : DL_CACHE_DIR + path.sep
   // 防御:file 已过白名单正则,这里再确认解析后仍在缓存目录内
-  if (!path.normalize(local).startsWith(path.normalize(DL_CACHE_DIR) + path.sep)) return false
+  if (!local.startsWith(prefix)) return false
   let st
   try {
     st = fs.statSync(local)
@@ -303,7 +386,18 @@ function serveLocalCopy(req, res, file) {
 }
 
 async function serveDownload(req, res) {
-  const file = new URL(req.url, 'http://x').searchParams.get('file') || ''
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { Allow: 'GET, HEAD' }).end()
+    return
+  }
+  let parsedUrl
+  try {
+    parsedUrl = new URL(req.url, 'http://x')
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('400 Bad Request')
+    return
+  }
+  const file = parsedUrl.searchParams.get('file') || ''
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,150}$/.test(file)) {
     res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('bad file name')
     return
@@ -368,8 +462,15 @@ async function serveDownload(req, res) {
 }
 
 
-const server = http.createServer(async (req, res) => {
-  const pathname = new URL(req.url, `http://${req.headers.host || 'localhost'}`).pathname
+async function handleRequest(req, res) {
+  let parsedUrl
+  try {
+    parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('400 Bad Request')
+    return
+  }
+  const pathname = parsedUrl.pathname
 
   if (pathname === '/health') {
     // 同时探静态目录与快照文件是否可读 —— 两者任一缺失,服务等于残废
@@ -432,6 +533,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/download') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405, { Allow: 'GET, HEAD' }).end()
+      return
+    }
     const data = await getReleases()
     if (!data) {
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' }).end(
@@ -439,10 +544,17 @@ const server = http.createServer(async (req, res) => {
       )
       return
     }
-    res.writeHead(200, {
+    const payload = JSON.stringify(data)
+    const headers = {
       'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(payload),
       'Cache-Control': 'no-cache',
-    }).end(JSON.stringify(data))
+    }
+    if (req.method === 'HEAD') {
+      res.writeHead(200, headers).end()
+      return
+    }
+    res.writeHead(200, headers).end(payload)
     return
   }
 
@@ -452,7 +564,26 @@ const server = http.createServer(async (req, res) => {
   }
 
   serveStatic(req, res, pathname)
+}
+
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch((err) => {
+    console.error(`[website] unhandled request error: ${err?.message || err}`)
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }).end('500 Internal Server Error')
+    } else {
+      res.destroy()
+    }
+  })
 })
+
+// 启动即清理超期统计日志(90 天留存),此后每日复查一次
+lastPrunedUtcDay = new Date().toISOString().slice(0, 10)
+pruneStatsDir(STATS_DIR)
+setInterval(() => {
+  lastPrunedUtcDay = new Date().toISOString().slice(0, 10)
+  pruneStatsDir(STATS_DIR)
+}, 24 * 3600 * 1000).unref()
 
 // listen 回调打印**实际生效**的地址(PORT=0 / 被占时的教训:打印变量会输出谁也连不上的端口而日志看起来正常)
 server.listen(PORT, HOST, () => {

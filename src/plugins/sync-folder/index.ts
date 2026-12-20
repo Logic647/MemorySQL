@@ -11,6 +11,20 @@ import { mergeBundle, type SyncBundle } from './sync-merge'
  * Pull: merges every other device's bundles not yet imported (ledger-capped).
  * MVP semantics: union by natural key + LWW — deletions do not propagate.
  */
+function bundleOrderKey(file: string): [number, number | string] {
+  const m = /^bundle-(\d+)\.json$/.exec(file)
+  return m ? [0, Number(m[1])] : [1, file]
+}
+
+/** 按时间/可排序前缀比较同步包文件名(bundle-<epoch>.json 按数值排,避免位数差异乱序) */
+export function compareBundleFiles(a: string, b: string): number {
+  const [ka, va] = bundleOrderKey(a)
+  const [kb, vb] = bundleOrderKey(b)
+  if (ka !== kb) return ka - kb
+  if (typeof va === 'number' && typeof vb === 'number') return va - vb
+  return String(va) < String(vb) ? -1 : String(va) > String(vb) ? 1 : 0
+}
+
 const plugin: MemorySQLPlugin = {
   manifest: {
     id: 'sync-folder',
@@ -83,7 +97,7 @@ const plugin: MemorySQLPlugin = {
       )
       const messages: SyncBundle['messages'] = []
       const msgStmt = ctx.db.sqlite.prepare(
-        'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 ORDER BY seq'
+        'SELECT seq, role, content, ts, tool_name, meta FROM session_messages WHERE session_id = ? AND deleted = 0 ORDER BY seq'
       )
       for (const s of sessions) {
         const id = sessionIds.get(`${s.agent_type}\u0000${s.external_id}`)
@@ -95,7 +109,8 @@ const plugin: MemorySQLPlugin = {
             role: m.role as string,
             content: m.content as string,
             ts: (m.ts as number | null) ?? null,
-            tool_name: (m.tool_name as string | null) ?? null
+            tool_name: (m.tool_name as string | null) ?? null,
+            meta: (m.meta as string | null) ?? null
           })
         }
       }
@@ -133,6 +148,9 @@ const plugin: MemorySQLPlugin = {
       // ---- pull ---------------------------------------------------------
       const imported: string[] = ctx.settings.get('importedFiles', [])
       const importedSet = new Set(imported)
+      const rawFloor = ctx.settings.get<Record<string, string>>('peerFloor', {})
+      const peerFloor: Record<string, string> =
+        rawFloor && typeof rawFloor === 'object' && !Array.isArray(rawFloor) ? { ...rawFloor } : {}
       const report = {
         filesPulled: 0,
         sessionsAdded: 0,
@@ -145,9 +163,11 @@ const plugin: MemorySQLPlugin = {
         for (const deviceDir of listWithin(root, root)) {
           if (!deviceDir.isDirectory() || deviceDir.name === deviceId) continue
           const absDir = withinRoot(root, path.join(root, deviceDir.name), '同步设备目录')
-          for (const file of fs.readdirSync(absDir).filter((f) => f.endsWith('.json')).sort()) {
+          const floor = peerFloor[deviceDir.name]
+          for (const file of fs.readdirSync(absDir).filter((f) => f.endsWith('.json')).sort(compareBundleFiles)) {
             const marker = `${deviceDir.name}/${file}`
             if (importedSet.has(marker)) continue
+            if (floor && compareBundleFiles(file, floor) <= 0) continue
             try {
               const bundlePath = withinRoot(absDir, path.join(absDir, file), '同步包文件')
               const remote = JSON.parse(fs.readFileSync(bundlePath, 'utf-8')) as SyncBundle
@@ -165,12 +185,33 @@ const plugin: MemorySQLPlugin = {
           }
         }
       }
-      // cap the ledger
-      const ledger = [...importedSet]
-      // 滚动账本只保留**最近** 2000 个标记(插入序);被丢掉的是最早的那些,
-      // 所以超限后对应旧 bundle 会在下一轮再合并一次 —— 合并按自然键 + LWW
-      // 且内容哈希相同即跳过,重放是幂等的(计数不会虚高),只是多读几个文件。
+      // cap the ledger without triggering a re-read conveyor belt:
+      // sort markers chronologically before slicing, and record the highest
+      // evicted bundle filename per peer in `sync-folder:peerFloor` so files
+      // <= peerFloor[peer] are skipped permanently without re-reading disk.
+      const fileOf = (marker: string): string => {
+        const idx = marker.indexOf('/')
+        return idx >= 0 ? marker.slice(idx + 1) : marker
+      }
+      const peerOf = (marker: string): string => {
+        const idx = marker.indexOf('/')
+        return idx >= 0 ? marker.slice(0, idx) : ''
+      }
+      const ledger = [...importedSet].sort(
+        (a, b) => compareBundleFiles(fileOf(a), fileOf(b)) || a.localeCompare(b)
+      )
+      if (ledger.length > 2000) {
+        const evicted = ledger.slice(0, ledger.length - 2000)
+        for (const m of evicted) {
+          const peer = peerOf(m)
+          const file = fileOf(m)
+          if (peer && file && (!peerFloor[peer] || compareBundleFiles(file, peerFloor[peer]) > 0)) {
+            peerFloor[peer] = file
+          }
+        }
+      }
       ctx.settings.set('importedFiles', ledger.slice(-2000))
+      ctx.settings.set('peerFloor', peerFloor)
 
       ctx.settings.set('lastSyncAt', Date.now())
       if (report.sessionsAdded + report.sessionsUpdated + report.memoriesAdded > 0) {

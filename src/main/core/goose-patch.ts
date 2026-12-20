@@ -44,27 +44,35 @@ function entryBlock(url: string, indent: number): string[] {
   ]
 }
 
+const EXTENSIONS_HEADER_RE = /^extensions:\s*(?:\{\s*\}|null|~)?\s*(#.*)?$/
+const MEMORYSQL_KEY_RE = /^memorysql:\s*(?:\{\s*\}|null|~)?\s*(?:#.*)?$/
+
 /**
  * 在行数组里 upsert 顶层 extensions.memorysql。返回新行数组。
  * - `extensions:` 不存在 → 文件尾追加整块
- * - 存在 → 定位子键层(取 extensions: 后第一个非空行的缩进,默认 2),
- *   在该层找 `memorysql:` 替换其块体,找不到就在该层末尾插入
+ * - 存在(含 `extensions: {}` 或行尾 `# comment`)→ 规范化头行、定位子键层
+ *   (跳过空行与 `#` 注释行,默认缩进 2),在该层找 `memorysql:` 替换其块体,
+ *   找不到就在该层末尾插入
  */
 export function upsertGooseExtension(lines: string[], url: string): string[] {
-  const out = [...lines]
-  const extIdx = out.findIndex((l) => l.trimEnd() === 'extensions:')
+  const out = lines.map((l) => l.replace(/\r$/, ''))
+  const extIdx = out.findIndex((l) => indentOf(l) === 0 && EXTENSIONS_HEADER_RE.test(l.trimEnd()))
   if (extIdx < 0) {
     if (out.length > 0 && out[out.length - 1].trim() !== '') out.push('')
     out.push('extensions:', ...entryBlock(url, 2))
     return out
   }
-  // 子键层缩进:extensions: 之后**第一个**非空行的缩进(再深的都是它的孩子)
+  const headerComment = EXTENSIONS_HEADER_RE.exec(out[extIdx].trimEnd())?.[1]
+  out[extIdx] = headerComment ? `extensions: ${headerComment}` : 'extensions:'
+
+  // 子键层缩进:extensions: 之后**第一个**非空非注释行的缩进(再深的都是它的孩子)
   let childIndent = 2
   let childIndentKnown = false
   let extentEnd = out.length
   for (let i = extIdx + 1; i < out.length; i++) {
     const l = out[i]
-    if (l.trim() === '') continue
+    const trimmed = l.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) continue
     const ind = indentOf(l)
     if (ind === 0) {
       extentEnd = i
@@ -75,23 +83,26 @@ export function upsertGooseExtension(lines: string[], url: string): string[] {
       childIndentKnown = true
     }
   }
-  // 找我们的子键行(缩进 == childIndent,键 memorysql)
-  const ours = `${' '.repeat(childIndent)}memorysql:`
+  // 找我们的子键行(缩进 == childIndent,键 memorysql,兼容行尾注释或 `{}`)
   let blockIdx = -1
   for (let i = extIdx + 1; i < extentEnd; i++) {
-    if (out[i].trimEnd() === ours.trimEnd()) {
+    const l = out[i]
+    if (indentOf(l) === childIndent && MEMORYSQL_KEY_RE.test(l.trimStart())) {
       blockIdx = i
       break
     }
   }
   if (blockIdx >= 0) {
-    // 替换块体:从我们行起吃掉所有更深层/空行,直到同层下一个键或 extent 结束
+    // 替换块体:从我们行起吃掉所有更深层/空行/块内注释,直到同层下一个键或 extent 结束
     let end = blockIdx + 1
     while (end < extentEnd) {
       const l = out[end]
-      if (l.trim() === '') {
-        // 空行只有后面还有本块内容才吃
-        const nextMeaningful = out.slice(end + 1, extentEnd).findIndex((x) => x.trim() !== '')
+      const trimmed = l.trim()
+      if (trimmed === '' || trimmed.startsWith('#')) {
+        // 空行/注释只有后面还有本块更深缩进内容才吃
+        const nextMeaningful = out
+          .slice(end + 1, extentEnd)
+          .findIndex((x) => x.trim() !== '' && !x.trim().startsWith('#'))
         if (nextMeaningful < 0) break
         const nextLine = out[end + 1 + nextMeaningful]
         if (indentOf(nextLine) <= childIndent) break
@@ -104,18 +115,24 @@ export function upsertGooseExtension(lines: string[], url: string): string[] {
     out.splice(blockIdx, end - blockIdx, ...entryBlock(url, childIndent))
     return out
   }
-  // 插入到 extent 末尾(extent 的最后一个非空行之后)
+  // 插入到 extent 末尾(回退尾随空行与顶层段前注释,免得插到下一段的注释下方)
   let insertAt = extentEnd
-  while (insertAt > extIdx + 1 && out[insertAt - 1].trim() === '') insertAt--
+  while (
+    insertAt > extIdx + 1 &&
+    (out[insertAt - 1].trim() === '' ||
+      (indentOf(out[insertAt - 1]) === 0 && out[insertAt - 1].trimStart().startsWith('#')))
+  ) {
+    insertAt--
+  }
   out.splice(insertAt, 0, ...entryBlock(url, childIndent))
   return out
 }
 
 /** 幂等写入 goose config.yaml(存在则先备份 .bak-memorysql) */
 export function upsertGooseConfig(configPath: string, mcpUrl: string): string {
-  const raw = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf-8') : ''
-  const hadFile = raw !== ''
-  if (hadFile) backupOnce(configPath)
+  const existed = fs.existsSync(configPath)
+  const raw = existed ? fs.readFileSync(configPath, 'utf-8') : ''
+  if (existed && raw !== '') backupOnce(configPath)
   const eol = raw.includes('\r\n') ? '\r\n' : '\n'
   const lines = raw === '' ? [] : raw.split(/\r?\n/)
   // 尾随空行先去掉(append 场景避免双空行),写出时补回一个

@@ -19,8 +19,8 @@ export interface AgentConnector {
   id: string
   label: string
   /** agent 本机安装痕迹(配置或数据目录存在) */
-  detect: (home: string, appData?: string) => boolean
-  configPath: (home: string, appData?: string) => string
+  detect: (home: string, appData?: string, localAppData?: string) => boolean
+  configPath: (home: string, appData?: string, localAppData?: string) => string
   apply: (configPath: string, mcpUrl: string, bridgePath: string) => string
   snippet: (mcpUrl: string, bridgePath: string) => string
   /**
@@ -31,6 +31,91 @@ export interface AgentConnector {
    * 「已配置成功」。写完不回读,我们永远不知道自己写的东西有没有被接受。
    */
   verify?: (configPath: string, mcpUrl: string) => string | null
+}
+
+/**
+ * 剥离 UTF-8 BOM、字符串外的 `//` 行注释与 `/* ... *\/` 块注释、以及尾逗号,
+ * 使 `deveco.jsonc` / `mimocode.jsonc` 等 JSONC 配置文件可直接解析与回读。
+ */
+export function stripJsonc(raw: string): string {
+  const src = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw
+  let noComments = ''
+  let i = 0
+  while (i < src.length) {
+    const ch = src[i]
+    if (ch === '"') {
+      let j = i + 1
+      while (j < src.length) {
+        if (src[j] === '\\') {
+          j += 2
+          continue
+        }
+        if (src[j] === '"') {
+          j += 1
+          break
+        }
+        j += 1
+      }
+      noComments += src.slice(i, j)
+      i = j
+      continue
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2
+      while (i < src.length && src[i] !== '\n' && src[i] !== '\r') i += 1
+      continue
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2)
+      if (end < 0) throw new SyntaxError('JSONC 块注释未闭合')
+      i = end + 2
+      continue
+    }
+    noComments += ch
+    i += 1
+  }
+
+  let clean = ''
+  i = 0
+  while (i < noComments.length) {
+    const ch = noComments[i]
+    if (ch === '"') {
+      let j = i + 1
+      while (j < noComments.length) {
+        if (noComments[j] === '\\') {
+          j += 2
+          continue
+        }
+        if (noComments[j] === '"') {
+          j += 1
+          break
+        }
+        j += 1
+      }
+      clean += noComments.slice(i, j)
+      i = j
+      continue
+    }
+    if (ch === ',') {
+      let k = i + 1
+      while (k < noComments.length && /\s/.test(noComments[k])) k += 1
+      if (noComments[k] === '}' || noComments[k] === ']') {
+        i += 1
+        continue
+      }
+    }
+    clean += ch
+    i += 1
+  }
+  return clean
+}
+
+function parseJsoncPlainObject(raw: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(stripJsonc(raw))
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new SyntaxError('根节点必须是 JSON 对象')
+  }
+  return parsed as Record<string, unknown>
 }
 
 /** 极简 JSONPath 取值,支持 `$.a.b` 与 `a.b` 两种写法 */
@@ -44,7 +129,7 @@ function pickPath(root: unknown, jsonpath: string): unknown {
   return node
 }
 
-/** 通用 JSON 回读校验,期望值全部来自契约台账(upstream/agents.ts) */
+/** 通用 JSON/JSONC 回读校验,期望值全部来自契约台账(upstream/agents.ts) */
 function verifyJsonEntry(
   configPath: string,
   jsonpath: string,
@@ -52,14 +137,14 @@ function verifyJsonEntry(
   valueHints: Record<string, string> = {}
 ): string | null {
   if (!fs.existsSync(configPath)) return `配置文件不存在:${configPath}`
-  let root: unknown
+  let root: Record<string, unknown>
   try {
-    root = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+    root = parseJsoncPlainObject(fs.readFileSync(configPath, 'utf-8'))
   } catch (e) {
     return `配置文件不是有效 JSON:${String(e)}`
   }
   const entry = pickPath(root, jsonpath)
-  if (typeof entry !== 'object' || entry === null) {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
     return `回读失败:配置里找不到 ${jsonpath}(该 agent 可能已改配置结构)`
   }
   const obj = entry as Record<string, unknown>
@@ -97,7 +182,7 @@ function mergeJson(
   if (fs.existsSync(configPath)) {
     backupOnce(configPath)
     try {
-      root = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>
+      root = parseJsoncPlainObject(fs.readFileSync(configPath, 'utf-8'))
     } catch {
       throw new Error(`${configPath} 不是有效 JSON,请先手工修复`)
     }
@@ -111,39 +196,95 @@ function mergeJson(
 function setNested(root: Record<string, unknown>, keys: string[], value: unknown): void {
   let node = root
   for (const key of keys.slice(0, -1)) {
-    if (typeof node[key] !== 'object' || node[key] === null) node[key] = {}
+    if (typeof node[key] !== 'object' || node[key] === null || Array.isArray(node[key])) node[key] = {}
     node = node[key] as Record<string, unknown>
   }
   node[keys[keys.length - 1]] = value
 }
 
-function upsertTomlBlock(configPath: string, block: string, header: string): string {
+export function upsertTomlBlock(configPath: string, block: string, header: string): string {
   fs.mkdirSync(path.dirname(configPath), { recursive: true })
   const existed = fs.existsSync(configPath)
-  let content = existed ? fs.readFileSync(configPath, 'utf-8') : ''
-  // 五个写入器里唯一不备份的一个:它是对用户 TOML 的正则手术,
-  // 改坏就没有可回滚的副本。
+  const raw = existed ? fs.readFileSync(configPath, 'utf-8') : ''
+  // 对用户 TOML 的手术必须写前备份,改坏才有可回滚副本
   if (existed) backupOnce(configPath)
-  const re = new RegExp(
-    `\\[mcp_servers\\.${header}\\][\\s\\S]*?(?=\\n\\[|$)`
-  )
-  if (re.test(content)) {
-    content = content.replace(re, block.trimEnd() + '\n')
-  } else {
-    content = content.replace(/\s*$/, '\n\n') + block.trimEnd() + '\n'
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n'
+  const escaped = header.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // 锚定行首 `^`,避免命中 `# [mcp_servers.memorysql]` 注释行;连同 `.env` 等子表一并替换
+  const ownHeaderRe = new RegExp(`^\\[mcp_servers\\.${escaped}(?:\\.[^\\]]+)?\\]\\s*(?:#.*)?$`)
+  const anyTableHeaderRe = /^\[\[?[A-Za-z0-9_.'"-]+(?:\s*\.\s*[A-Za-z0-9_.'"-]+)*\]\]?\s*(?:#.*)?$/
+  const lines = raw.length > 0 ? raw.split(/\r?\n/) : []
+  const blockLines = block.trimEnd().split(/\r?\n/)
+
+  const out: string[] = []
+  let replaced = false
+  let i = 0
+  while (i < lines.length) {
+    const trimmedStart = lines[i].trimStart()
+    if (ownHeaderRe.test(trimmedStart)) {
+      if (!replaced) {
+        out.push(...blockLines)
+        replaced = true
+      }
+      i += 1
+      while (i < lines.length) {
+        const nextTrimmed = lines[i].trimStart()
+        if (anyTableHeaderRe.test(nextTrimmed) && !ownHeaderRe.test(nextTrimmed)) {
+          if (out.length > 0 && out[out.length - 1].trim() !== '') out.push('')
+          break
+        }
+        i += 1
+      }
+      continue
+    }
+    out.push(lines[i])
+    i += 1
   }
-  fs.writeFileSync(configPath, content, 'utf-8')
+
+  while (out.length > 0 && out[out.length - 1].trim() === '') out.pop()
+  if (!replaced) {
+    if (out.length > 0) out.push('')
+    out.push(...blockLines)
+  }
+  fs.writeFileSync(configPath, out.join(eol) + eol, 'utf-8')
   return configPath
 }
 
 export function bridgeScriptPath(): string {
-  return app.isPackaged
-    ? path.join(process.resourcesPath, 'mcp-bridge.mjs')
-    : path.join(app.getAppPath(), 'scripts', 'mcp-bridge.mjs')
+  if (app?.isPackaged) {
+    return path.join(process.resourcesPath, 'mcp-bridge.mjs')
+  }
+  const appPath = typeof app?.getAppPath === 'function' ? app.getAppPath() : process.cwd()
+  return path.join(appPath, 'scripts', 'mcp-bridge.mjs')
 }
 
 export function mcpUrl(port: number): string {
   return `http://127.0.0.1:${port}/mcp`
+}
+
+/** 从 MCP URL 提取非默认端口(8642 缺省无需写 env,顺延到 8643 等端口时必须注入给 stdio 桥) */
+function nonDefaultMcpPort(url: string): string | null {
+  try {
+    const port = new URL(url).port
+    return port && port !== '8642' ? port : null
+  } catch {
+    return null
+  }
+}
+
+const GEMINI_CLI_MARKERS = [
+  'settings.json',
+  'oauth_creds.json',
+  'google_accounts.json',
+  'tmp',
+  'history'
+]
+
+/** 仅安装 Antigravity 时也会建 `~/.gemini/{antigravity,config}`,不能把空壳 `~/.gemini` 误判为 Gemini CLI */
+export function hasGeminiCliInstall(home: string): boolean {
+  const dir = path.join(home, '.gemini')
+  if (!fs.existsSync(dir)) return false
+  return GEMINI_CLI_MARKERS.some((m) => fs.existsSync(path.join(dir, m)))
 }
 
 /** hermes-home 根目录下「找 ACTIVE profile 的 config.yaml」需要的最小 IO(注入以便单测) */
@@ -210,38 +351,114 @@ const HTTP_ENTRY = (url: string) => ({ type: 'http', url })
 
 
 
+const HERMES_SERVERS_HEADER_RE = /^mcp_servers:\s*(?:\{\s*\}|null|~)?\s*(#.*)?$/
+const HERMES_MEMORYSQL_KEY_RE = /^memorysql:\s*(?:\{\s*\}|null|~)?\s*(?:#.*)?$/
+
+function yamlIndentOf(line: string): number {
+  return line.length - line.trimStart().length
+}
+
 /**
  * Hermes Agent(NousResearch/hermes-agent,含 CN Desktop 打包版):
  * config.yaml 顶层 `mcp_servers:`,支持 Streamable HTTP `url:`。
- * YAML 无解析依赖的文本手术:文件里已有 mcp_servers 时把条目插到其下,
- * 否则整块追加到文件末尾;写前备份,幂等(重跑替换同一子块)。
+ * YAML 无解析依赖的按缩进行手术:兼容 CRLF、`mcp_servers: {}` 空映射与 `#` 注释,
+ * 文件里已有 mcp_servers 时把条目更新/插到其下,否则整块追加到文件末尾;写前备份,幂等。
  */
-function upsertHermesYaml(configPath: string, mcpUrl: string): string {
+export function upsertHermesYaml(configPath: string, mcpUrl: string): string {
+  if (/[\r\n]/.test(mcpUrl)) throw new Error(`非法的 MCP 端点: ${mcpUrl}`)
   fs.mkdirSync(path.dirname(configPath), { recursive: true })
   const existed = fs.existsSync(configPath)
-  let content = existed ? fs.readFileSync(configPath, 'utf-8') : ''
+  const raw = existed ? fs.readFileSync(configPath, 'utf-8') : ''
   if (existed) backupOnce(configPath)
-  const block = [
-    '  memorysql:',
-    `    url: "${mcpUrl}"`,
-    // 先探 server/discover、被拒再回落 initialize:新旧版本 Hermes 都认这个值;
-    // MemorySQL 只应答 initialize,所以每次多一个毫秒级往返,换来它将来支持
-    // 2026-07-28 无状态修订时不必改用户配置
-    '    protocol: "stateless"'
-  ].join('\n')
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n'
+  const out = raw === '' ? [] : raw.split(/\r?\n/)
+  while (out.length > 0 && out[out.length - 1].trim() === '') out.pop()
+
   // ⚠ 不要写 `trust: "untrusted"`(2026-12-05 修正,旧版连接器写了):Hermes ≥0.21.0
   // (mcp_tool.py 的 _trust_gate_check)对 untrusted 服务器上「没有 readOnlyHint=true
   // 注解的工具」**每次调用都走审批门**;MemorySQL 的工具不带注解 → agent 每调一次
   // memory_get_context 都得用户点批准,「主动调用」直接作废。不写 trust 键 = 默认 full。
-  if (/^  memorysql:\s*$/m.test(content)) {
-    // replace our previous sub-block (from its header to the next 2-space sibling)
-    content = content.replace(/^  memorysql:\n(?:    .*\n?)+/m, block + '\n')
-  } else if (/^mcp_servers:\s*$/m.test(content)) {
-    content = content.replace(/^mcp_servers:\s*$/m, 'mcp_servers:\n' + block)
-  } else {
-    content = content.replace(/\s*$/, '\n\n') + 'mcp_servers:\n' + block + '\n'
+  const buildEntry = (indent: number): string[] => {
+    const pad = ' '.repeat(indent)
+    const inner = ' '.repeat(indent + 2)
+    return [
+      `${pad}memorysql:`,
+      `${inner}url: ${JSON.stringify(mcpUrl)}`,
+      // 先探 server/discover、被拒再回落 initialize:新旧版本 Hermes 都认这个值
+      `${inner}protocol: "stateless"`
+    ]
   }
-  fs.writeFileSync(configPath, content, 'utf-8')
+
+  const hdrIdx = out.findIndex(
+    (l) => yamlIndentOf(l) === 0 && HERMES_SERVERS_HEADER_RE.test(l.trimEnd())
+  )
+  if (hdrIdx < 0) {
+    if (out.length > 0) out.push('')
+    out.push('mcp_servers:', ...buildEntry(2))
+  } else {
+    const headerComment = HERMES_SERVERS_HEADER_RE.exec(out[hdrIdx].trimEnd())?.[1]
+    out[hdrIdx] = headerComment ? `mcp_servers: ${headerComment}` : 'mcp_servers:'
+
+    let childIndent = 2
+    let childIndentKnown = false
+    let extentEnd = out.length
+    for (let i = hdrIdx + 1; i < out.length; i++) {
+      const l = out[i]
+      const trimmed = l.trim()
+      if (trimmed === '' || trimmed.startsWith('#')) continue
+      const ind = yamlIndentOf(l)
+      if (ind === 0) {
+        extentEnd = i
+        break
+      }
+      if (!childIndentKnown) {
+        childIndent = ind
+        childIndentKnown = true
+      }
+    }
+
+    let blockIdx = -1
+    for (let i = hdrIdx + 1; i < extentEnd; i++) {
+      const l = out[i]
+      if (yamlIndentOf(l) === childIndent && HERMES_MEMORYSQL_KEY_RE.test(l.trimStart())) {
+        blockIdx = i
+        break
+      }
+    }
+
+    if (blockIdx >= 0) {
+      let end = blockIdx + 1
+      while (end < extentEnd) {
+        const l = out[end]
+        const trimmed = l.trim()
+        if (trimmed === '' || trimmed.startsWith('#')) {
+          const nextMeaningful = out
+            .slice(end + 1, extentEnd)
+            .findIndex((x) => x.trim() !== '' && !x.trim().startsWith('#'))
+          if (nextMeaningful < 0) break
+          const nextLine = out[end + 1 + nextMeaningful]
+          if (yamlIndentOf(nextLine) <= childIndent) break
+          end++
+          continue
+        }
+        if (yamlIndentOf(l) <= childIndent) break
+        end++
+      }
+      out.splice(blockIdx, end - blockIdx, ...buildEntry(childIndent))
+    } else {
+      let insertAt = extentEnd
+      while (
+        insertAt > hdrIdx + 1 &&
+        (out[insertAt - 1].trim() === '' ||
+          (yamlIndentOf(out[insertAt - 1]) === 0 && out[insertAt - 1].trimStart().startsWith('#')))
+      ) {
+        insertAt--
+      }
+      out.splice(insertAt, 0, ...buildEntry(childIndent))
+    }
+  }
+
+  fs.writeFileSync(configPath, out.join(eol) + eol, 'utf-8')
   return configPath
 }
 
@@ -251,17 +468,22 @@ export const AGENT_CONNECTORS: AgentConnector[] = [
     label: 'Codex CLI',
     detect: (home) => fs.existsSync(path.join(home, '.codex')),
     configPath: (home) => path.join(home, '.codex', 'config.toml'),
-    apply: (configPath, _url, bridge) =>
-      upsertTomlBlock(
-        configPath,
-        `[mcp_servers.memorysql]
-command = "node"
-args = ["${bridge.replace(/\\/g, '\\\\')}"]
-startup_timeout_sec = 30`,
-        'memorysql'
-      ),
-    snippet: (_url, bridge) =>
-      `# ~/.codex/config.toml 追加:\n[mcp_servers.memorysql]\ncommand = "node"\nargs = ["${bridge.replace(/\\/g, '\\\\')}"]`
+    apply: (configPath, url, bridge) => {
+      const port = nonDefaultMcpPort(url)
+      const lines = [
+        '[mcp_servers.memorysql]',
+        'command = "node"',
+        `args = ["${bridge.replace(/\\/g, '\\\\')}"]`,
+        ...(port ? [`env = { MEMORYSQL_MCP_PORT = "${port}" }`] : []),
+        'startup_timeout_sec = 30'
+      ]
+      return upsertTomlBlock(configPath, lines.join('\n'), 'memorysql')
+    },
+    snippet: (url, bridge) => {
+      const port = nonDefaultMcpPort(url)
+      const envLine = port ? `\nenv = { MEMORYSQL_MCP_PORT = "${port}" }` : ''
+      return `# ~/.codex/config.toml 追加:\n[mcp_servers.memorysql]\ncommand = "node"\nargs = ["${bridge.replace(/\\/g, '\\\\')}"]${envLine}`
+    }
   },
   {
     id: 'zcode',
@@ -292,17 +514,23 @@ startup_timeout_sec = 30`,
   {
     id: 'gemini',
     label: 'Gemini CLI',
-    detect: (home) => fs.existsSync(path.join(home, '.gemini')),
+    detect: (home) => hasGeminiCliInstall(home),
     configPath: (home) => path.join(home, '.gemini', 'settings.json'),
-    apply: (configPath, _url, bridge) =>
-      mergeJson(configPath, (root) => {
+    apply: (configPath, url, bridge) => {
+      const port = nonDefaultMcpPort(url)
+      return mergeJson(configPath, (root) => {
         setNested(root, ['mcpServers', 'memorysql'], {
           command: 'node',
-          args: [bridge]
+          args: [bridge],
+          ...(port ? { env: { MEMORYSQL_MCP_PORT: port } } : {})
         })
-      }),
-    snippet: (_url, bridge) =>
-      `// ~/.gemini/settings.json 的 mcpServers 中加:\n"memorysql": { "command": "node", "args": ["${bridge.replace(/\\/g, '\\\\')}"] }`,
+      })
+    },
+    snippet: (url, bridge) => {
+      const port = nonDefaultMcpPort(url)
+      const envPart = port ? `, "env": { "MEMORYSQL_MCP_PORT": "${port}" }` : ''
+      return `// ~/.gemini/settings.json 的 mcpServers 中加:\n"memorysql": { "command": "node", "args": ["${bridge.replace(/\\/g, '\\\\')}"]${envPart} }`
+    },
     verify: ledgerVerify('gemini')
   },
   {
@@ -310,15 +538,21 @@ startup_timeout_sec = 30`,
     label: 'Qwen Code',
     detect: (home) => fs.existsSync(path.join(home, '.qwen')),
     configPath: (home) => path.join(home, '.qwen', 'settings.json'),
-    apply: (configPath, _url, bridge) =>
-      mergeJson(configPath, (root) => {
+    apply: (configPath, url, bridge) => {
+      const port = nonDefaultMcpPort(url)
+      return mergeJson(configPath, (root) => {
         setNested(root, ['mcpServers', 'memorysql'], {
           command: 'node',
-          args: [bridge]
+          args: [bridge],
+          ...(port ? { env: { MEMORYSQL_MCP_PORT: port } } : {})
         })
-      }),
-    snippet: (_url, bridge) =>
-      `// ~/.qwen/settings.json 的 mcpServers 中加:\n"memorysql": { "command": "node", "args": ["${bridge.replace(/\\/g, '\\\\')}"] }`,
+      })
+    },
+    snippet: (url, bridge) => {
+      const port = nonDefaultMcpPort(url)
+      const envPart = port ? `, "env": { "MEMORYSQL_MCP_PORT": "${port}" }` : ''
+      return `// ~/.qwen/settings.json 的 mcpServers 中加:\n"memorysql": { "command": "node", "args": ["${bridge.replace(/\\/g, '\\\\')}"]${envPart} }`
+    },
     verify: ledgerVerify('qwencode')
   },
   {
@@ -383,22 +617,23 @@ startup_timeout_sec = 30`,
     label: 'Cursor',
     detect: (home, appData) =>
       fs.existsSync(path.join(home, '.cursor')) ||
-      (appData ? fs.existsSync(path.join(appData, 'Cursor')) : false),
+      fs.existsSync(path.join(home, '.config', 'Cursor')) ||
+      fs.existsSync(path.join(appData || path.join(home, 'AppData', 'Roaming'), 'Cursor')),
     configPath: (home) => path.join(home, '.cursor', 'mcp.json'),
     apply: (configPath, url) =>
       mergeJson(configPath, (root) => {
         setNested(root, ['mcpServers', 'memorysql'], HTTP_ENTRY(url))
       }),
     snippet: (url) =>
-      `// ~/.cursor/mcp.json:\n{\n  "mcpServers": {\n    "memorysql": { "url": "${url}" }\n  }\n}`,
+      `// ~/.cursor/mcp.json:\n{\n  "mcpServers": {\n    "memorysql": { "type": "http", "url": "${url}" }\n  }\n}`,
     verify: ledgerVerify('cursor')
   },
   {
     id: 'opencode',
-    label: 'OpenCode / Copilot CLI',
-    detect: (home, localAppData) =>
+    label: 'OpenCode',
+    detect: (home, _appData, localAppData) =>
       fs.existsSync(path.join(home, '.local', 'share', 'opencode')) ||
-      (localAppData ? fs.existsSync(path.join(localAppData, 'opencode')) : false),
+      fs.existsSync(path.join(localAppData || path.join(home, 'AppData', 'Local'), 'opencode')),
     configPath: (home) => path.join(home, '.config', 'opencode', 'opencode.json'),
     // `type` is required since OpenCode v2: without it the entry is silently
     // dropped by config normalization ("omitted enabled-only legacy MCP entry"),
@@ -414,7 +649,7 @@ startup_timeout_sec = 30`,
   {
     id: 'hermes',
     label: 'Hermes Agent (CN Desktop)',
-    detect: (_home, _appData) => hermesProfileConfig() !== null,
+    detect: () => hermesProfileConfig() !== null,
     configPath: () => hermesProfileConfig() ?? '',
     apply: (_configPath, url) => {
       const cfg = hermesProfileConfig()
@@ -443,12 +678,19 @@ startup_timeout_sec = 30`,
   {
     id: 'goose',
     label: 'Goose',
-    detect: (home) =>
+    detect: (home, appData) =>
       fs.existsSync(path.join(home, '.local', 'share', 'goose')) ||
-      fs.existsSync(path.join(home, 'AppData', 'Roaming', 'Block', 'goose')),
-    configPath: (home) =>
+      fs.existsSync(path.join(home, 'Library', 'Application Support', 'Block', 'goose')) ||
+      fs.existsSync(path.join(appData || path.join(home, 'AppData', 'Roaming'), 'Block', 'goose')),
+    configPath: (home, appData) =>
       process.platform === 'win32'
-        ? path.join(home, 'AppData', 'Roaming', 'Block', 'goose', 'config', 'config.yaml')
+        ? path.join(
+            appData || path.join(home, 'AppData', 'Roaming'),
+            'Block',
+            'goose',
+            'config',
+            'config.yaml'
+          )
         : path.join(home, '.config', 'goose', 'config.yaml'),
     apply: (configPath, url) => upsertGooseConfig(configPath, url),
     snippet: (url) =>
@@ -477,8 +719,16 @@ startup_timeout_sec = 30`,
   {
     id: 'cline',
     label: 'Cline CLI',
-    detect: (home) => fs.existsSync(path.join(home, '.cline')),
-    configPath: (home) => path.join(home, '.cline', 'data', 'cline_mcp_settings.json'),
+    detect: (home) => {
+      const clineDir = process.env.CLINE_DIR?.trim()
+      return clineDir ? fs.existsSync(clineDir) : fs.existsSync(path.join(home, '.cline'))
+    },
+    configPath: (home) => {
+      const clineDir = process.env.CLINE_DIR?.trim()
+      return clineDir
+        ? path.join(clineDir, 'data', 'cline_mcp_settings.json')
+        : path.join(home, '.cline', 'data', 'cline_mcp_settings.json')
+    },
     apply: (configPath, url) =>
       mergeJson(configPath, (root) => {
         setNested(root, ['mcpServers', 'memorysql'], { type: 'streamableHttp', url })
@@ -510,48 +760,56 @@ startup_timeout_sec = 30`,
         setNested(root, ['mcpServers', 'memorysql'], { url })
       }),
     snippet: (url) =>
-      `// ~/.omp/agent/mcp.json(Pi 系形状,family 证据,装好后复核):\n{\n  "mcpServers": {\n    "memorysql": { "url": "${url}" }\n  }\n}`
+      `// ~/.omp/agent/mcp.json(Pi 系形状,family 证据,装好后复核):\n{\n  "mcpServers": {\n    "memorysql": { "url": "${url}" }\n  }\n}`,
+    verify: ledgerVerify('omp')
   },
   {
     id: 'omo',
     label: 'OmO',
-    detect: (home) => fs.existsSync(path.join(home, '.omo')),
-    configPath: (home) => path.join(home, '.omo', 'agent', 'mcp.json'),
+    detect: (home) =>
+      fs.existsSync(path.join(home, '.omo')) || fs.existsSync(path.join(home, '.senpi')),
+    configPath: (home) => {
+      const omoDir = path.join(home, '.omo')
+      const senpiDir = path.join(home, '.senpi')
+      const base = fs.existsSync(omoDir) || !fs.existsSync(senpiDir) ? omoDir : senpiDir
+      return path.join(base, 'agent', 'mcp.json')
+    },
     apply: (configPath, url) =>
       mergeJson(configPath, (root) => {
         setNested(root, ['mcpServers', 'memorysql'], { url })
       }),
     snippet: (url) =>
-      `// ~/.omo/agent/mcp.json(上游 setup 文档;形状按 Pi 系推断,装好后复核):\n{\n  "mcpServers": {\n    "memorysql": { "url": "${url}" }\n  }\n}`
+      `// ~/.omo/agent/mcp.json(上游 setup 文档;形状按 Pi 系推断,装好后复核):\n{\n  "mcpServers": {\n    "memorysql": { "url": "${url}" }\n  }\n}`,
+    verify: ledgerVerify('omo')
   },
   {
     id: 'deveco',
     label: 'DevEco Code',
-    detect: (home) =>
+    detect: (home, _appData, localAppData) =>
       fs.existsSync(path.join(home, '.local', 'share', 'deveco')) ||
-      fs.existsSync(path.join(home, 'AppData', 'Local', 'deveco')),
+      fs.existsSync(path.join(localAppData || path.join(home, 'AppData', 'Local'), 'deveco')),
     configPath: (home) => path.join(home, '.config', 'deveco', 'deveco.jsonc'),
     apply: (configPath, url) =>
       mergeJson(configPath, (root) => {
         setNested(root, ['mcp', 'memorysql'], { type: 'remote', url, enabled: true })
       }),
     snippet: (url) =>
-      `// ~/.config/deveco/deveco.json(opencode 形状,v2 起 type 必填):\n{\n  "mcp": {\n    "memorysql": { "type": "remote", "url": "${url}", "enabled": true }\n  }\n}`,
+      `// ~/.config/deveco/deveco.jsonc(opencode 形状,v2 起 type 必填):\n{\n  "mcp": {\n    "memorysql": { "type": "remote", "url": "${url}", "enabled": true }\n  }\n}`,
     verify: ledgerVerify('deveco')
   },
   {
     id: 'mimocode',
     label: 'MiMo Code',
-    detect: (home) =>
+    detect: (home, _appData, localAppData) =>
       fs.existsSync(path.join(home, '.local', 'share', 'mimocode')) ||
-      fs.existsSync(path.join(home, 'AppData', 'Local', 'mimocode')),
+      fs.existsSync(path.join(localAppData || path.join(home, 'AppData', 'Local'), 'mimocode')),
     configPath: (home) => path.join(home, '.config', 'mimocode', 'mimocode.jsonc'),
     apply: (configPath, url) =>
       mergeJson(configPath, (root) => {
         setNested(root, ['mcp', 'memorysql'], { type: 'remote', url, enabled: true })
       }),
     snippet: (url) =>
-      `// ~/.config/mimocode/mimocode.json(opencode 形状,type 必填):\n{\n  "mcp": {\n    "memorysql": { "type": "remote", "url": "${url}", "enabled": true }\n  }\n}`,
+      `// ~/.config/mimocode/mimocode.jsonc(opencode 形状,type 必填):\n{\n  "mcp": {\n    "memorysql": { "type": "remote", "url": "${url}", "enabled": true }\n  }\n}`,
     verify: ledgerVerify('mimocode')
   },
   {
@@ -584,6 +842,24 @@ export interface AgentConnectResult {
   verifyError: string | null
 }
 
+function resolveWinAppData(
+  home: string,
+  appData?: string,
+  localAppData?: string
+): { appData?: string; localAppData?: string } {
+  const effectiveAppData =
+    appData ??
+    (process.platform === 'win32'
+      ? process.env.APPDATA ?? path.join(home, 'AppData', 'Roaming')
+      : undefined)
+  const effectiveLocalAppData =
+    localAppData ??
+    (process.platform === 'win32'
+      ? process.env.LOCALAPPDATA ?? path.join(home, 'AppData', 'Local')
+      : undefined)
+  return { appData: effectiveAppData, localAppData: effectiveLocalAppData }
+}
+
 export function connectAgent(
   agentId: string,
   port: number,
@@ -593,15 +869,16 @@ export function connectAgent(
   const connector = AGENT_CONNECTORS.find((a) => a.id === agentId)
   const home = os.homedir()
   if (!connector) throw new Error(`不支持的 agent: ${agentId}`)
+  const dirs = resolveWinAppData(home, appData, localAppData)
   const url = mcpUrl(port)
   const bridge = bridgeScriptPath()
-  const detected = connector.detect(home, appData ?? localAppData)
+  const detected = connector.detect(home, dirs.appData, dirs.localAppData)
   const snippet = connector.snippet(url, bridge)
   let configPath: string | null = null
   let configured = false
   let verifyError: string | null = null
   if (detected) {
-    configPath = connector.configPath(home, appData ?? localAppData)
+    configPath = connector.configPath(home, dirs.appData, dirs.localAppData)
     connector.apply(configPath, url, bridge)
     // 写完必须回读:agent 侧可能静默丢弃我们写的配置(见 AgentConnector.verify)
     verifyError = connector.verify ? connector.verify(configPath, url) : null
@@ -618,11 +895,34 @@ export function connectAgent(
   }
 }
 
+/**
+ * 纯只读获取某家 agent 的检测状态、配置路径与手工配置片段。
+ * 绝不执行 apply / 绝不创建或修改任何外部配置文件(设置页挂载时会对全部连接器调用它)。
+ */
 export function agentSnippet(
   agentId: string,
   port: number,
   appData?: string,
   localAppData?: string
 ): AgentConnectResult {
-  return connectAgent(agentId, port, appData, localAppData)
+  const connector = AGENT_CONNECTORS.find((a) => a.id === agentId)
+  const home = os.homedir()
+  if (!connector) throw new Error(`不支持的 agent: ${agentId}`)
+  const dirs = resolveWinAppData(home, appData, localAppData)
+  const url = mcpUrl(port)
+  const bridge = bridgeScriptPath()
+  const detected = connector.detect(home, dirs.appData, dirs.localAppData)
+  const configPath = detected
+    ? connector.configPath(home, dirs.appData, dirs.localAppData)
+    : null
+  const snippet = connector.snippet(url, bridge)
+  return {
+    id: connector.id,
+    label: connector.label,
+    detected,
+    configured: false,
+    configPath,
+    snippet,
+    verifyError: null
+  }
 }

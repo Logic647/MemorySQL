@@ -197,6 +197,16 @@ const plugin: MemorySQLPlugin = {
     requires: ['core-schema']
   },
 
+  isAvailable(settings) {
+    try {
+      const configured = settings.get<string | undefined>('capture-hermes:profilesRoot', undefined)
+      const root = resolveHermesHome(configured)
+      return !!root && fs.existsSync(root)
+    } catch {
+      return true
+    }
+  },
+
   init(ctx) {
     const configured = ctx.settings.get<string | undefined>('profilesRoot', undefined)
     const profilesRoot = resolveHermesHome(configured)

@@ -253,3 +253,41 @@ describe('removeRules:写入的对称入口', () => {
     expect(fs.readFileSync(file, 'utf-8')).toBe(seed)
   })
 })
+
+describe('hermes SOUL.md 支持与显式非法 projectDir 快速失败', () => {
+  it('hermes 通过 hermesHome 解析并读写 SOUL.md', () => {
+    const fakeHermes = path.join(tmp, 'hermes-home')
+    fs.mkdirSync(fakeHermes, { recursive: true })
+    const resolved = resolveRulesTargets('hermes', rulesOf('hermes'), { hermesHome: fakeHermes })
+    expect(resolved.error).toBeUndefined()
+    expect(resolved.user?.file).toBe(path.join(fakeHermes, 'SOUL.md'))
+
+    const w = writeRules('hermes', rulesOf('hermes'), { hermesHome: fakeHermes })
+    expect(w.ok).toBe(true)
+    expect(w.written).toEqual([path.join(fakeHermes, 'SOUL.md')])
+    expect(fs.readFileSync(path.join(fakeHermes, 'SOUL.md'), 'utf-8')).toContain(MARKER_BEGIN)
+
+    const rm = removeRules('hermes', rulesOf('hermes'), { hermesHome: fakeHermes })
+    expect(rm.ok).toBe(true)
+    expect(rm.removed).toEqual([path.join(fakeHermes, 'SOUL.md')])
+  })
+
+  it('显式传入不存在或非文件夹的 projectDir 时立即报错,绝不静默只写用户级规则', () => {
+    const missingDir = path.join(tmp, 'does-not-exist')
+    const notADir = path.join(tmp, 'plain-file.txt')
+    fs.writeFileSync(notADir, 'hello', 'utf-8')
+
+    // codex 同时有 project 与 user 落点;过去传错目录会静默去写 ~/.codex/AGENTS.md
+    for (const bad of [missingDir, notADir]) {
+      const t = resolveRulesTargets('codex', rulesOf('codex'), { projectDir: bad })
+      expect(t.project).toBeNull()
+      expect(t.user).toBeNull()
+      expect(t.error).toContain('项目目录不存在或不是文件夹')
+
+      const w = writeRules('codex', rulesOf('codex'), { projectDir: bad })
+      expect(w.ok).toBe(false)
+      expect(w.written).toEqual([])
+      expect(w.error).toContain('项目目录不存在或不是文件夹')
+    }
+  })
+})

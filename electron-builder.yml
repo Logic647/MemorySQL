@@ -15,7 +15,7 @@ directories:
 #      写 `**/node_modules/<pkg>/deps/**` 对包内文件不生效 ——
 #      getNodeModuleFileMatcher 把 `!` 排除挂到 per-dep matcher,其 from = 包根。
 #   2. electron-builder 只对配置里出现的 `!` 排除做 node_modules 侧收集,
-#      正向模式(out/** 等)留在平台 files 里供主拷贝用。
+#      正向模式(out/{main,preload,renderer}/** 等)留在平台 files 里供主拷贝用。
 #
 # 只保留中文 + 英文语言包(55 个 .pak → 2 个,-47MB)。放在根级对三平台都生效
 # (electronLanguages: platformSpecificBuildOptions.electronLanguages || config.*)。
@@ -27,7 +27,7 @@ electronLanguages:
 # 原生模块不能从 asar 内加载(better-sqlite3 + sqlite-vec 的 vec0.dll)。
 # 语义检索的原生栈(onnxruntime-node / fastembed / @huggingface / @anush008)
 # 已整体排除出安装包(见各平台 files),首次启用时从 GitHub Release 下载
-# native-runtime-<plat>-<arch>.zip(scripts/gen-native-runtime.mjs 产出,
+# native-runtime-<plat>-<arch>.zip(scripts/gen-native-runtime.ts 产出,
 # 运行侧见 src/main/core/native-runtime.ts)——因此不再出现在 asarUnpack。
 asarUnpack:
   - "**/node_modules/better-sqlite3/**"
@@ -64,10 +64,11 @@ win:
   # ⚠ 若将来启用 GPU/DML 推理,删掉 DirectML.dll 那行(fastembed 现默认 CPU EP,
   #   已实测:移除 DirectML.dll 后 bge-small-zh CPU 推理照常)。
   files:
-    - out/**
-    # out/anim 是宣传片渲染物料(曾把 33MB 打进 asar)——构建产物只认
-    # electron-vite 的 main/preload/renderer 三个子目录
-    - "!out/anim/**"
+    # 显式白名单 electron-vite 的三个构建子目录 —— 绝不能写 out/**,否则本地开发期
+    # 留在 out/ 下的 downloads/、review-*/、tmp/、anim/ 等几个 GB 都会被打进 app.asar
+    - out/main/**
+    - out/preload/**
+    - out/renderer/**
     - "!**/.vite"
     - "!**/deps/**"
     - "!**/bin/napi-v3/{darwin,linux}/**"
@@ -98,8 +99,9 @@ linux:
   # 轻量化:同 win —— 只留 linux 二进制。CI 仅 x64 runner,arm64 一并排除;
   # ⚠ 若新增 linux/arm64 构建 job,删掉下面两处 arm64 行。
   files:
-    - out/**
-    - "!out/anim/**"
+    - out/main/**
+    - out/preload/**
+    - out/renderer/**
     - "!**/.vite"
     - "!**/deps/**"
     - "!**/bin/napi-v3/{win32,darwin}/**"
@@ -128,8 +130,9 @@ mac:
   # `--arm64`/`--x64` 单架构构建,单份 yml 表达不了「排除另一 arch」(无反向宏),
   # 多留 ~34MB 可接受。
   files:
-    - out/**
-    - "!out/anim/**"
+    - out/main/**
+    - out/preload/**
+    - out/renderer/**
     - "!**/.vite"
     - "!**/deps/**"
     - "!**/bin/napi-v3/{win32,linux}/**"

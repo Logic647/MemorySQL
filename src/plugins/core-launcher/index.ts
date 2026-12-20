@@ -4,8 +4,9 @@ import type { MemorySQLPlugin } from '../../main/core/plugin-host'
 
 /**
  * 开机自启动(设置页「通用 · 启动」):通过 app.setLoginItemSettings 写入
- * 登录项,Windows 落注册表 Run 键,即时生效无需重启。`--hidden` 参数让
- * 开机后只驻留托盘(托盘点击/全局热键唤起),MCP 服务照常可用。
+ * 登录项,Windows 落注册表 Run 键,macOS 落系统登录项,即时生效无需重启。
+ * Linux 上 Electron setLoginItemSettings 是空操作,按 supported=false 如实返回。
+ * `--hidden` 参数让开机后只驻留托盘(托盘点击/全局热键唤起),MCP 服务照常可用。
  */
 const plugin: MemorySQLPlugin = {
   manifest: {
@@ -15,39 +16,107 @@ const plugin: MemorySQLPlugin = {
   },
 
   init(ctx) {
-    // dev 模式注册的是 electron.exe,写登录项没有意义,UI 需按 supported=false 处理
-    const supported = (): boolean => app.isPackaged
+    // dev 模式注册的是 electron.exe,且 Electron 仅在 Windows/macOS 支持登录项 API
+    const supported = (): boolean =>
+      app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin')
 
-    const launchHiddenArg = (args: string[]): boolean => args.includes('--hidden')
-
-    // the get result doesn't echo args; on Windows the registered command
-    // line shows up in launchItems — match our own executable to find it
-    const registeredArgs = (): string[] => {
-      const s = app.getLoginItemSettings()
-      const item = (s.launchItems ?? []).find(
-        (it) => path.normalize(it.path ?? '').toLowerCase() === process.execPath.toLowerCase()
+    const isLoginItemActive = (s: Electron.LoginItemSettings): boolean =>
+      Boolean(
+        s.openAtLogin ||
+          (s as { executableWillLaunchAtLogin?: boolean }).executableWillLaunchAtLogin
       )
-      return item?.args ?? []
+
+    const readLoginState = (): { openAtLogin: boolean; launchHidden: boolean } => {
+      if (process.platform === 'win32') {
+        // Windows 的 getLoginItemSettings 按 path+args 精确比对注册表 Run 命令行
+        const hiddenSettings = app.getLoginItemSettings({
+          path: process.execPath,
+          args: ['--hidden']
+        })
+        if (isLoginItemActive(hiddenSettings)) {
+          return { openAtLogin: true, launchHidden: true }
+        }
+        const plainSettings = app.getLoginItemSettings({
+          path: process.execPath,
+          args: []
+        })
+        if (isLoginItemActive(plainSettings)) {
+          return { openAtLogin: true, launchHidden: false }
+        }
+        const item = (plainSettings.launchItems ?? []).find(
+          (it) => path.normalize(it.path ?? '').toLowerCase() === process.execPath.toLowerCase()
+        )
+        if (item) {
+          return { openAtLogin: true, launchHidden: (item.args ?? []).includes('--hidden') }
+        }
+        return { openAtLogin: false, launchHidden: false }
+      }
+      const s = app.getLoginItemSettings()
+      return { openAtLogin: Boolean(s.openAtLogin), launchHidden: false }
     }
 
     ctx.ipc.handle('get', () => {
       if (!supported()) {
         return { supported: false, openAtLogin: false, launchHidden: false }
       }
-      return { supported: true, openAtLogin: app.getLoginItemSettings().openAtLogin, launchHidden: launchHiddenArg(registeredArgs()) }
+      const state = readLoginState()
+      return { supported: true, openAtLogin: state.openAtLogin, launchHidden: state.launchHidden }
     })
 
     ctx.ipc.handle('set', (payload) => {
-      const { enabled, launchHidden = true } = (payload ?? {}) as { enabled?: boolean; launchHidden?: boolean }
+      const { enabled, launchHidden = true } = (payload ?? {}) as {
+        enabled?: boolean
+        launchHidden?: boolean
+      }
       if (typeof enabled !== 'boolean') throw new Error('set requires {enabled: boolean}')
-      if (!supported()) throw new Error('开发模式不支持开机自启动')
+      if (!supported()) throw new Error('当前平台或开发模式不支持开机自启动')
+
+      if (process.platform === 'win32') {
+        if (!enabled) {
+          // 无论之前是以带 --hidden 还是不带参数注册的,一并清干净注册表 Run 项
+          app.setLoginItemSettings({
+            openAtLogin: false,
+            path: process.execPath,
+            args: ['--hidden']
+          })
+          app.setLoginItemSettings({
+            openAtLogin: false,
+            path: process.execPath,
+            args: []
+          })
+          const s = app.getLoginItemSettings({ path: process.execPath, args: [] })
+          const sHidden = app.getLoginItemSettings({ path: process.execPath, args: ['--hidden'] })
+          return {
+            ok: true,
+            openAtLogin: isLoginItemActive(s) || isLoginItemActive(sHidden),
+            launchHidden: false
+          }
+        }
+        // 先清理另一组参数形态,再写入目标参数
+        app.setLoginItemSettings({
+          openAtLogin: false,
+          path: process.execPath,
+          args: launchHidden ? [] : ['--hidden']
+        })
+        const targetArgs = launchHidden ? ['--hidden'] : []
+        app.setLoginItemSettings({
+          openAtLogin: true,
+          path: process.execPath,
+          args: targetArgs
+        })
+        const s = app.getLoginItemSettings({ path: process.execPath, args: targetArgs })
+        return {
+          ok: true,
+          openAtLogin: isLoginItemActive(s),
+          launchHidden: Boolean(launchHidden)
+        }
+      }
+
       app.setLoginItemSettings({
-        openAtLogin: enabled,
-        args: enabled && launchHidden ? ['--hidden'] : [],
-        path: process.execPath
+        openAtLogin: enabled
       })
       const s = app.getLoginItemSettings()
-      return { ok: true, openAtLogin: s.openAtLogin, launchHidden: launchHiddenArg(registeredArgs()) }
+      return { ok: true, openAtLogin: Boolean(s.openAtLogin), launchHidden: false }
     })
   }
 }

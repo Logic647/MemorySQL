@@ -44,7 +44,7 @@ function watchPaths(): string[] {
 
 export default createCapturePlugin({
   id: 'capture-opencode',
-  name: 'Capture: OpenCode / Copilot CLI',
+  name: 'Capture: OpenCode',
   agentType: 'opencode',
   // 1 = 2026-12-05 起按表存在性读每一种布局(≥2.4 的 session_part 拆分表)。
   // 旧解析器见到旧三表就判 legacy,已升级到 2.4 的用户那些会话只读到了用户消息 ——

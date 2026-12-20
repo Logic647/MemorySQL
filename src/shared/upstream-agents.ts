@@ -175,7 +175,7 @@ export const AGENTS: AgentContract[] = [
     agentType: 'opencode',
     upstream: { kind: 'github', repo: 'anomalyco/opencode' },
     monitor: 'tracked',
-    localRoots: ['.local/share/opencode/opencode.db'],
+    localRoots: ['.local/share/opencode/opencode.db', 'AppData/Local/opencode/opencode.db'],
     source: {
       kind: 'sqlite',
       sqlite: {
@@ -445,12 +445,12 @@ export const AGENTS: AgentContract[] = [
       note: '0 条 release,更新走官网/论坛 → 只能靠 commit'
     },
     monitor: 'tracked',
-    localRoots: ['AppData/Roaming/Cursor/User/workspaceStorage'],
+    localRoots: [{ resolver: 'cursor' }],
     source: {
       kind: 'sqlite',
       sqlite: {
-        tablesAnyOf: [['blobs', 'cursorDiskKV']],
-        requiredColumns: {},
+        tablesAnyOf: [['cursorDiskKV'], ['ItemTable']],
+        requiredColumns: { cursorDiskKV: ['key', 'value'], ItemTable: ['key', 'value'] },
         note: '本机未装,parseCursorDb 的真实表结构待校准;此处为占位,首次真机验证后必须补全'
       }
     },
@@ -549,7 +549,7 @@ export const AGENTS: AgentContract[] = [
     agentType: 'zcode',
     upstream: { kind: 'github', repo: 'zai-org/ZCode' },
     monitor: 'tracked',
-    localRoots: ['.zcode/cli/db/db.sqlite', '.zcode/cli/rollout'],
+    localRoots: ['.zcode/cli/db/db.sqlite'],
     source: {
       kind: 'sqlite',
       sqlite: {
@@ -567,7 +567,7 @@ export const AGENTS: AgentContract[] = [
       }
     },
     mcp: {
-      file: '.zcode/config.json',
+      file: '.zcode/cli/config.json',
       jsonpath: '$.mcp.servers.memorysql',
       // 必填,依据上游 adapters/src/config/schema.ts:
       //   mcpServerSchema = z.discriminatedUnion("type", [stdio, http, sse])
@@ -645,9 +645,9 @@ export const AGENTS: AgentContract[] = [
     },
     monitor: 'tracked',
     localRoots: [
-      'AppData/Roaming/Block/goose/sessions', // Windows(etcetera AppStrategy: %APPDATA%\Block\goose)
-      '.local/share/goose/sessions', // Linux(XDG data)
-      'Library/Application Support/Block/goose/sessions' // macOS
+      'AppData/Roaming/Block/goose/sessions/sessions.db', // Windows(etcetera AppStrategy: %APPDATA%\Block\goose)
+      '.local/share/goose/sessions/sessions.db', // Linux(XDG data)
+      'Library/Application Support/Block/goose/sessions/sessions.db' // macOS
     ],
     source: {
       kind: 'sqlite',
@@ -946,7 +946,7 @@ export const AGENTS: AgentContract[] = [
         '会话存储官方文档未写,需黑盒探测;配置路径以 npm 包 README 为准(用户级 ~/.config/deveco/deveco.jsonc)'
     },
     monitor: 'tracked',
-    localRoots: ['.local/share/deveco', 'AppData/Local/deveco'],
+    localRoots: [{ resolver: 'deveco' }],
     source: {
       kind: 'sqlite',
       sqlite: {

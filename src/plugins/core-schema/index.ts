@@ -113,6 +113,8 @@ const plugin: MemorySQLPlugin = {
       // 子代理会话默认不占列表位置(它们挂在父会话下面,见 sessions:subagents)
       const subWhere = includeSubagents ? '' : 'AND s.is_subagent = 0'
       const params: unknown[] = agentType && agentType !== 'all' ? [agentType] : []
+      const safeLimit = Math.max(1, Math.trunc(Number(limit) || 100))
+      const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0))
       const rows = ctx.db.sqlite
         .prepare(
           `SELECT s.id, s.agent_type AS agentType, s.external_id AS externalId,
@@ -124,13 +126,13 @@ const plugin: MemorySQLPlugin = {
                   s.sort_key AS sortKey, s.project_id AS projectId,
                   s.is_subagent AS isSubagent, s.parent_session_id AS parentSessionId,
                   (SELECT COUNT(*) FROM sessions c
-                    WHERE c.parent_session_id = s.id AND c.deleted = 0) AS subagentCount
+                    WHERE c.parent_session_id = s.id AND c.deleted = 0 AND c.is_subagent = 1) AS subagentCount
            FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
            WHERE s.deleted = 0 ${archivedWhere} ${subWhere} ${where}
-           ORDER BY COALESCE(s.last_message_at, s.started_at, s.updated_at / 1000) DESC, s.id DESC
+           ORDER BY COALESCE(s.sort_key, s.last_message_at, s.started_at, s.updated_at / 1000) DESC, s.id DESC
            LIMIT ? OFFSET ?`
         )
-        .all(...params, limit, offset)
+        .all(...params, safeLimit, safeOffset)
       return rows as SessionSummaryRow[]
     })
 
@@ -150,7 +152,7 @@ const plugin: MemorySQLPlugin = {
                   s.is_subagent AS isSubagent, s.parent_session_id AS parentSessionId,
                   0 AS subagentCount
            FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
-           WHERE s.deleted = 0 AND s.parent_session_id = ?
+           WHERE s.deleted = 0 AND s.parent_session_id = ? AND s.is_subagent = 1
            -- 与 sessions:list 同口径:按最后消息时间、新的在前
            ORDER BY COALESCE(s.last_message_at, s.started_at, s.updated_at / 1000) DESC, s.id DESC`
         )
@@ -174,14 +176,14 @@ const plugin: MemorySQLPlugin = {
       if (!session) throw new Error(`session not found: ${id}`)
       // tail-first paging: the default page is the LAST `limit` messages;
       // beforeSeq walks earlier pages. `all` lifts the cap (privacy export).
-      const cap = all ? -1 : Math.min(Math.max(limit ?? 200, 1), 1000)
+      const cap = all ? -1 : Math.min(Math.max(Math.trunc(Number(limit) || 200), 1), 1000)
       const select = `SELECT id, seq, role, content, ts, tool_name AS "toolName"
            FROM session_messages WHERE session_id = ? AND deleted = 0`
       const rows =
         beforeSeq != null
           ? (ctx.db.sqlite
               .prepare(`${select} AND seq < ? ORDER BY seq DESC LIMIT ?`)
-              .all(id, beforeSeq, cap) as MessageRow[])
+              .all(id, Math.trunc(Number(beforeSeq)), cap) as MessageRow[])
           : (ctx.db.sqlite.prepare(`${select} ORDER BY seq DESC LIMIT ?`).all(id, cap) as MessageRow[])
       // harness 注入的系统文本在库里也是 user 角色(库内不清洗),读侧标注出来,
       // 详情页据此降权展示 —— 否则 45 条 "user" 里只有 2 条是人话
@@ -239,34 +241,61 @@ const plugin: MemorySQLPlugin = {
     })
 
     // manual ordering: place a session between prevId/nextId (either may be
-    // null = start/end of the list) and optionally move it to a project
+    // null = start/end of the descending list) and optionally move it to a project
     ctx.ipc.handle('sessions:move', (payload) => {
-      const { id, projectId, prevId, nextId } = (payload ?? {}) as {
+      const raw = (payload ?? {}) as {
         id?: number
         projectId?: number | null
         prevId?: number | null
         nextId?: number | null
       }
+      const { id, prevId, nextId } = raw
       if (!id) throw new Error('sessions:move requires id')
+      const hasProject =
+        payload != null &&
+        typeof payload === 'object' &&
+        Object.prototype.hasOwnProperty.call(payload, 'projectId') &&
+        raw.projectId !== undefined
+      // 渲染层未分配分组用 -1 占位;归一成 null 清空归属,避免触发 projects 外键失败
+      const targetProj = raw.projectId === -1 ? null : (raw.projectId ?? null)
       const keyOf = (rid: number): number | null => {
         const r = ctx.db.sqlite
-          .prepare(`SELECT sort_key, started_at FROM sessions WHERE id = ?`)
-          .get(rid) as { sort_key: number | null; started_at: number | null } | undefined
-        return r ? (r.sort_key ?? r.started_at ?? null) : null
+          .prepare(`SELECT sort_key, last_message_at, started_at, updated_at FROM sessions WHERE id = ?`)
+          .get(rid) as
+          | {
+              sort_key: number | null
+              last_message_at: number | null
+              started_at: number | null
+              updated_at: number
+            }
+          | undefined
+        return r
+          ? (r.sort_key ?? r.last_message_at ?? r.started_at ?? Math.floor(r.updated_at / 1000))
+          : null
       }
       const prev = prevId != null ? keyOf(prevId) : null
       const next = nextId != null ? keyOf(nextId) : null
+      // 列表按 DESC 排序:上方行(prev)键值更大,下方行(next)键值更小
       let sortKey: number | null
       if (prev != null && next != null) sortKey = (prev + next) / 2
-      else if (prev != null) sortKey = prev + 1
-      else if (next != null) sortKey = next - 1
+      else if (prev == null && next != null) sortKey = next + 1
+      else if (prev != null && next == null) sortKey = prev - 1
       else sortKey = null
-      ctx.db.sqlite
-        .prepare(
-          `UPDATE sessions SET sort_key = ?, project_id = COALESCE(?, project_id), updated_at = ?
-           WHERE id = ? AND deleted = 0`
-        )
-        .run(sortKey, projectId ?? null, Date.now(), id)
+      if (hasProject) {
+        ctx.db.sqlite
+          .prepare(
+            `UPDATE sessions SET sort_key = ?, project_id = ?, updated_at = ?
+             WHERE id = ? AND deleted = 0`
+          )
+          .run(sortKey, targetProj, Date.now(), id)
+      } else {
+        ctx.db.sqlite
+          .prepare(
+            `UPDATE sessions SET sort_key = ?, updated_at = ?
+             WHERE id = ? AND deleted = 0`
+          )
+          .run(sortKey, Date.now(), id)
+      }
       ctx.events.emit('sessions:changed')
       return { ok: true, sortKey }
     })
@@ -368,7 +397,7 @@ const plugin: MemorySQLPlugin = {
         kind?: string
         status?: string
       }
-      const cap = Math.min(Math.max(limit ?? 500, 1), 2000)
+      const cap = Math.min(Math.max(Math.trunc(Number(limit) || 500), 1), 2000)
       const where = ['m.deleted = 0']
       const params: Array<string | number> = []
       if (scope === 'global' || scope === 'project') {
@@ -399,7 +428,7 @@ const plugin: MemorySQLPlugin = {
             ORDER BY m.kind, m.updated_at DESC, m.id DESC
             LIMIT ? OFFSET ?`
         )
-        .all(...params, cap, Math.max(offset ?? 0, 0))
+        .all(...params, cap, Math.max(Math.trunc(Number(offset) || 0), 0))
     })
 
     // 记忆页的项目筛选器:只列真正有项目记忆的项目(按条数降序)。

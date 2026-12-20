@@ -118,8 +118,9 @@ export function parseClineSessionDir(dir: string): RawSession[] {
     for (const m of doc.messages ?? []) {
       const role = m.role
       if (role !== 'user' && role !== 'assistant') continue
-      const ts = secondsOf(m.ts)
-      if (sinceMs !== undefined && Number.isFinite(sinceMs) && (ts ?? 0) * 1000 < sinceMs) continue
+      const rawMs = typeof m.ts === 'number' && Number.isFinite(m.ts) ? m.ts : undefined
+      if (Number.isFinite(sinceMs) && (rawMs ?? 0) < sinceMs) continue
+      const ts = secondsOf(rawMs)
       if (ts != null) {
         if (startedAt == null || ts < startedAt) startedAt = ts
         if (endedAt == null || ts > endedAt) endedAt = ts
@@ -130,8 +131,10 @@ export function parseClineSessionDir(dir: string): RawSession[] {
     if (messages.length === 0) continue
     const title = main ? (manifest.metadata?.title?.trim() || undefined) : undefined
     const startMs = main && manifest.started_at ? Date.parse(manifest.started_at) : NaN
+    const rawSubId = entry.name.replace(/\.messages\.json$/, '')
+    const externalId = main ? id : rawSubId.startsWith(`${id}:`) ? rawSubId : `${id}:${rawSubId}`
     out.push({
-      externalId: main ? id : entry.name.replace(/\.messages\.json$/, ''),
+      externalId,
       agentType: 'cline',
       cwd: main ? manifest.cwd || undefined : undefined,
       startedAt: secondsOf(startMs) ?? startedAt,
@@ -151,6 +154,7 @@ export function clineSessionsDir(env: NodeJS.ProcessEnv = process.env, home = ''
   if (sessionDir) return sessionDir
   const dataDir = env.CLINE_DATA_DIR?.trim()
   if (dataDir) return path.join(dataDir, 'sessions')
-  const dir = env.CLINE_DIR?.trim() || home
-  return path.join(dir, '.cline', 'data', 'sessions')
+  const clineDir = env.CLINE_DIR?.trim()
+  if (clineDir) return path.join(clineDir, 'data', 'sessions')
+  return path.join(home, '.cline', 'data', 'sessions')
 }

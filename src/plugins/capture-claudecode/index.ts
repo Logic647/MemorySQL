@@ -62,15 +62,59 @@ function collectDesktopMetas(): Array<{ session: RawSession; cliSessionId?: stri
   return out
 }
 
+let activeClaudeRoot = path.join(claudeHome, 'projects')
+
+function sameFile(a: string, b: string): boolean {
+  return process.platform === 'win32'
+    ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase()
+    : path.resolve(a) === path.resolve(b)
+}
+
+/**
+ * CLI 与桌面端(CCD)各自维护一份 projects 目录;增量收到较短的桌面端缓存副本时,
+ * 检查伴生根下的同名会话并保留消息更多的一份,避免把完整 CLI 会话截断。
+ */
+function pickRicherClaudeTranscript(changedFile: string, parsed: RawSession, primaryRoot: string): RawSession {
+  let best = parsed
+  const targetNames = new Set([`${parsed.externalId}.jsonl`, path.basename(changedFile)])
+  for (const projRoot of [primaryRoot, ...desktopProjectsRoots()]) {
+    let slugs: fs.Dirent[]
+    try {
+      slugs = fs.readdirSync(projRoot, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const slug of slugs) {
+      if (!slug.isDirectory()) continue
+      for (const name of targetNames) {
+        const cand = path.join(projRoot, slug.name, name)
+        if (sameFile(cand, changedFile) || !fs.existsSync(cand)) continue
+        try {
+          const other = parseClaudeJsonl(cand, fs.readFileSync(cand, 'utf-8'))
+          if (other && other.externalId === parsed.externalId && other.messages.length > best.messages.length) {
+            best = other
+          }
+        } catch {
+          /* ignore unreadable sibling */
+        }
+      }
+    }
+  }
+  return best
+}
+
 export default createCapturePlugin({
   id: 'capture-claudecode',
   name: 'Capture: Claude Code',
   agentType: 'claudecode',
   defaultRoot: path.join(claudeHome, 'projects'),
   // CLI 源可以不在了(只用桌面版),此时桌面端会话存储就是唯一的信号
-  sourceExists: (root) =>
-    fs.existsSync(root) || desktopProjectsRoots().length > 0 || desktopStoreDirs().length > 0,
+  sourceExists: (root) => {
+    activeClaudeRoot = root
+    return fs.existsSync(root) || desktopProjectsRoots().length > 0 || desktopStoreDirs().length > 0
+  },
   collect: (root): RawSession[] => {
+    activeClaudeRoot = root
     const sessions: RawSession[] = []
     // full transcripts win: their session ids suppress the prompt-only
     // history rows and the desktop metadata wrappers for the same conversation
@@ -155,10 +199,14 @@ export default createCapturePlugin({
       // 增量单文件解析会凭空造出一条 history:xxx 副本,所以这里跳过。
       if (path.basename(file) === 'history.jsonl') return []
       const s = parseClaudeJsonl(file, fs.readFileSync(file, 'utf-8'))
-      return s ? [s] : []
+      if (!s) return []
+      return [pickRicherClaudeTranscript(file, s, activeClaudeRoot)]
     }
   },
   // 桌面端的会话目录是按需创建的,监听整个 store 根而不是当前已发现的
-  // projects 子目录,这样新建的 Code 会话也能立刻触发导入。
-  watchPaths: () => [path.join(claudeHome, 'projects'), ...desktopStoreDirs()]
+  // projects 子目录,这样新建的 Code 会话也能立刻触发导入;同时尊重用户自定义的 sourceRoot。
+  watchPaths: (sourceRoot) => {
+    activeClaudeRoot = sourceRoot
+    return [...new Set([sourceRoot, ...desktopStoreDirs()])].filter((d) => fs.existsSync(d))
+  }
 })

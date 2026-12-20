@@ -2,7 +2,7 @@ import { app, dialog } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
-import { redactWithCount } from '../../main/core/redact'
+import { redact, redactWithCount } from '../../main/core/redact'
 
 /**
  * Outbound channel: everything here crosses the "publish to others" boundary,
@@ -56,10 +56,11 @@ const plugin: MemorySQLPlugin = {
           })
           .join('\n---\n\n')
       )
+      const hitPlaceholder = '__MEMORYSQL_REDACTION_TOTAL__'
       const header = redactWithCount(
         [
           `# ${session.title ?? session.external_id}\n`,
-          `> 由 MemorySQL 导出 · 已做出口脱敏(${timeline.hits} 处敏感内容被遮蔽)\n`,
+          `> 由 MemorySQL 导出 · 已做出口脱敏(${hitPlaceholder} 处敏感内容被遮蔽)\n`,
           `- agent: ${session.agent_type}`,
           `- 会话 ID: ${session.external_id}`,
           `- 项目: ${session.project ?? '—'}`,
@@ -68,20 +69,22 @@ const plugin: MemorySQLPlugin = {
           session.summary ? `## 摘要\n\n${session.summary}\n` : ''
         ].join('\n')
       )
+      const totalHits = timeline.hits + header.hits
+      const headerText = header.text.replace(hitPlaceholder, String(totalHits))
 
-      const md = `${header.text}\n---\n\n${timeline.text}`
+      const md = `${headerText}\n---\n\n${timeline.text}`
       const { canceled, filePath } = await dialog.showSaveDialog({
         title: '导出会话(自动脱敏)',
         defaultPath: path.join(
           app.getPath('documents'),
-          `${safeName(session.title ?? session.external_id)}.md`
+          `${safeName(redact(session.title ?? session.external_id))}.md`
         ),
         filters: [{ name: 'Markdown', extensions: ['md'] }]
       })
       if (canceled || !filePath) return { saved: false as const }
       fs.writeFileSync(filePath, md, 'utf-8')
-      ctx.log.info(`exported session ${sessionId} -> ${filePath} (${timeline.hits} redactions)`)
-      return { saved: true as const, filePath, redactions: timeline.hits }
+      ctx.log.info(`exported session ${sessionId} -> ${filePath} (${totalHits} redactions)`)
+      return { saved: true as const, filePath, redactions: totalHits }
     })
   }
 }

@@ -68,13 +68,15 @@ export function collectClosure(lock: LockFile, rootName: string): string[] {
   return [...seen]
 }
 
-/** onnxruntime-node 包内只留**目标平台**的推理二进制。rel 为相对包根的 POSIX 路径。 */
+/** onnxruntime-node 包内只留**目标平台(+目标架构)**的推理二进制。rel 为相对包根的 POSIX 路径。 */
 const ORT_BIN_KEEP: Record<string, string[]> = { win32: ['x64'], linux: ['x64'], darwin: ['arm64', 'x64'] }
-export function keepOrtEntry(rel: string, platform: string): boolean {
+export function keepOrtEntry(rel: string, platform: string, arch?: string): boolean {
   if (!rel.startsWith('bin/napi-v3/')) return true
   const rest = rel.slice('bin/napi-v3/'.length)
   const [plat, archDir = ''] = rest.split('/')
-  return plat === platform && (ORT_BIN_KEEP[platform] ?? []).includes(archDir)
+  const allowed = ORT_BIN_KEEP[platform] ?? []
+  if (plat !== platform || !allowed.includes(archDir)) return false
+  return arch ? archDir === arch : true
 }
 
 /**
@@ -157,7 +159,7 @@ async function main(): Promise<void> {
     manifest.packages.push({ name: key, version: meta.version ?? '' })
     for (const f of walk(srcDir)) {
       const rel = path.relative(srcDir, f).split(path.sep).join('/')
-      if (key === 'node_modules/onnxruntime-node' && !keepOrtEntry(rel, platform)) continue
+      if (key === 'node_modules/onnxruntime-node' && !keepOrtEntry(rel, platform, arch)) continue
       if (PKG_PATH_EXCLUDE.some((re) => re.test(rel))) continue
       zip.addLocalFile(f, path.posix.dirname(path.posix.join(key, rel)))
     }

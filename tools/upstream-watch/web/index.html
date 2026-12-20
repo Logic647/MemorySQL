@@ -238,6 +238,7 @@ textarea:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
   <span class="chip" data-f="all" aria-pressed="true">全部</span>
   <span class="chip" data-f="attention" aria-pressed="false">只看需处理</span>
   <span class="chip" data-f="drift" aria-pressed="false">黑盒漂移</span>
+  <span class="chip" data-f="stale" aria-pressed="false">数据过期</span>
   <span class="chip" data-f="bb" aria-pressed="false">闭源</span>
   <span class="chip" data-f="llm" aria-pressed="false">LLM 判有影响</span>
   <span class="chip" data-f="absent" aria-pressed="false">本机未装</span>
@@ -308,6 +309,7 @@ function stats() {
     ok:   R.filter(x => x.risk === 'low' || x.risk === 'none').length,
     unk:  R.filter(x => x.risk === 'unknown').length,
     drift:P.filter(x => x.verdict === 'drift').length,
+    stale:P.filter(x => x.verdict === 'stale').length,
     broken: P.filter(x => x.verdict === 'checker_error').length,
     llmHit: L.filter(s => s.kind === 'hit').length,
     llmErr: L.filter(s => s.kind === 'err').length,
@@ -319,10 +321,11 @@ function stats() {
     ['ok',   counts.ok,   '无风险信号', 'ok'],
     ['unk',  counts.unk,  '无法评估', ''],
     ['drift',counts.drift,'黑盒漂移', 'high'],
+    ['stale',counts.stale,'黑盒数据过期','med'],
     ['broken',counts.broken,'检查器故障','broken']
   ];
   let html = cells
-    .filter(c => c[0] !== 'drift' && c[0] !== 'broken' || P.length)
+    .filter(c => (c[0] !== 'drift' && c[0] !== 'stale' && c[0] !== 'broken') || P.length)
     .map(c => `<div class="stat ${c[3]}"><div class="n">${c[1]}</div><div class="l">${c[2]}</div></div>`)
     .join('');
   // LLM 统计:未启用时不显示这一组,避免"0"被误读成"跑了但没问题"
@@ -420,7 +423,7 @@ function summaryPanel() {
   const b = S?.brief;
   if (!b) return '';
 
-  const hot = b.whitebox.high > 0 || b.blackbox.drift > 0 || b.llm.hit > 0 || b.blackbox.checkerError > 0;
+  const hot = b.whitebox.high > 0 || b.blackbox.drift > 0 || b.llm.hit > 0 || b.blackbox.checkerError > 0 || b.blackbox.stale > 0;
 
   // ---- 第一层:程序统计(永远可信,与 LLM 无关) ----
   const facts = [];
@@ -429,7 +432,7 @@ function summaryPanel() {
     facts.push(`<span class="fact${b.llm.hit ? ' warn' : ''}">LLM 判有影响 <b>${b.llm.hit}</b> · 无影响 ${b.llm.clear}${b.llm.error ? ` · 失败 ${b.llm.error}` : ''}</span>`);
   }
   facts.push(b.blackbox.reported
-    ? `<span class="fact${b.blackbox.drift ? ' bad' : ''}">黑盒 漂移 <b>${b.blackbox.drift}</b> · 匹配 ${b.blackbox.ok} · 未装/仅黑盒 ${b.blackbox.absent}${b.blackbox.checkerError ? ` · 检查器故障 <b>${b.blackbox.checkerError}</b>` : ''}</span>`
+    ? `<span class="fact${b.blackbox.drift || b.blackbox.checkerError ? ' bad' : b.blackbox.stale ? ' warn' : ''}">黑盒 漂移 <b>${b.blackbox.drift}</b>${b.blackbox.stale ? ` · 数据过期 <b>${b.blackbox.stale}</b>` : ''} · 匹配 ${b.blackbox.ok} · 未装/仅黑盒 ${b.blackbox.absent}${b.blackbox.checkerError ? ` · 检查器故障 <b>${b.blackbox.checkerError}</b>` : ''}</span>`
     : `<span class="fact bad">黑盒 <b>尚未上报</b> —— 闭源 agent 的漂移目前无人看守</span>`);
   if (b.fetchErrors.length) facts.push(`<span class="fact bad">抓取失败 <b>${b.fetchErrors.length}</b> 家</span>`);
   // 白盒整体失效 = 结论不可信,单独一条红事实,不藏在"抓取失败 N"里
@@ -506,7 +509,7 @@ function card(r) {
   const pb = p ? VERDICT[p.verdict] : null;
   const bb = r.risk === 'unknown';
   const attention = r.risk === 'high' || ls.kind === 'hit' || (p && p.verdict === 'drift');
-  const warnish = r.risk === 'medium' || (p && p.verdict === 'checker_error');
+  const warnish = r.risk === 'medium' || (p && (p.verdict === 'checker_error' || p.verdict === 'stale'));
 
   const cls = attention ? 'attention' : warnish ? 'warnish' : (r.risk === 'unknown' ? 'dimmed' : '');
   const riskBadge = `<span class="badge b-${esc(r.risk)}">白盒 ${esc(RISK_LABEL[r.risk] ?? r.risk)}</span>`;
@@ -576,6 +579,7 @@ function match(r) {
   if (FILTER === 'all') return true;
   if (FILTER === 'attention') return r.risk === 'high' || r.risk === 'medium' || s.kind === 'hit' || (p && (p.verdict === 'drift' || p.verdict === 'checker_error' || p.verdict === 'stale'));
   if (FILTER === 'drift') return p && p.verdict === 'drift';
+  if (FILTER === 'stale') return p && p.verdict === 'stale';
   if (FILTER === 'bb') return r.risk === 'unknown';
   if (FILTER === 'llm') return s.kind === 'hit' || s.kind === 'err';
   if (FILTER === 'absent') return p && (p.verdict === 'absent' || p.verdict === 'blackbox_only');

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { RuleFileExpect } from '../../shared/upstream-agents'
+import { resolveHermesHome } from '../../plugins/capture-hermes/resolve-home'
 import { backupOnce } from './backup'
 
 /**
@@ -73,27 +74,48 @@ function pickExisting(candidates: string[], base: string): string | null {
 export function resolveRulesTargets(
   agentId: string,
   rules: RuleFileExpect,
-  opts: { projectDir?: string }
+  opts: { projectDir?: string; hermesHome?: string | null }
 ): ResolvedRules {
   const base: ResolvedRules = { agentId, project: null, user: null, evidence: rules.evidence, note: rules.note }
+  const projectDir = opts.projectDir?.trim() || undefined
+
+  // 用户显式填了非空项目目录但目录不存在或不是文件夹 → 立即失败,绝不静默只写用户级规则
+  if (projectDir) {
+    let isDir = false
+    try {
+      isDir = fs.existsSync(projectDir) && fs.statSync(projectDir).isDirectory()
+    } catch {
+      isDir = false
+    }
+    if (!isDir) {
+      return { ...base, error: `项目目录不存在或不是文件夹: ${projectDir}` }
+    }
+  }
+
   let softError: string | undefined
 
   if (rules.project.length > 0) {
-    if (!opts.projectDir) {
+    if (!projectDir) {
       // 不急着报错:codex 这类同时有用户级落点的,不给目录也该把用户级写了
       softError = '该 agent 认项目级规则文件,需要提供项目根目录'
-    } else if (!fs.existsSync(opts.projectDir)) {
-      softError = `项目目录不存在: ${opts.projectDir}`
     } else {
       const cand = rules.project[0]
       const file = cand.endsWith('/')
-        ? path.join(opts.projectDir, cand, 'memorysql.md')
-        : pickExisting(rules.project, opts.projectDir) ?? path.join(opts.projectDir, cand)
+        ? path.join(projectDir, cand, 'memorysql.md')
+        : pickExisting(rules.project, projectDir) ?? path.join(projectDir, cand)
       base.project = { file, existed: fs.existsSync(file) }
     }
   }
 
-  if ((rules.user?.length ?? 0) > 0) {
+  if (agentId === 'hermes') {
+    const hermesHome = opts.hermesHome !== undefined ? opts.hermesHome : resolveHermesHome(undefined)
+    if (hermesHome && fs.existsSync(hermesHome)) {
+      const file = path.join(hermesHome, 'SOUL.md')
+      base.user = { file, existed: fs.existsSync(file) }
+    } else {
+      softError = softError ?? '未找到 Hermes 安装目录(hermes-home)'
+    }
+  } else if ((rules.user?.length ?? 0) > 0) {
     const home = os.homedir()
     const file = pickExisting(rules.user ?? [], home)
     if (file) base.user = { file, existed: fs.existsSync(file) }
@@ -186,7 +208,7 @@ export interface RulesRemoveOutcome {
 export function removeRules(
   agentId: string,
   rules: RuleFileExpect,
-  opts: { projectDir?: string; makeBackup?: boolean }
+  opts: { projectDir?: string; makeBackup?: boolean; hermesHome?: string | null }
 ): RulesRemoveOutcome {
   const target = resolveRulesTargets(agentId, rules, opts)
   if (target.error && !target.project && !target.user) {
@@ -215,7 +237,7 @@ export function removeRules(
 export function writeRules(
   agentId: string,
   rules: RuleFileExpect,
-  opts: { projectDir?: string; makeBackup?: boolean }
+  opts: { projectDir?: string; makeBackup?: boolean; hermesHome?: string | null }
 ): RulesWriteOutcome {
   const target = resolveRulesTargets(agentId, rules, opts)
   if (target.error && !target.project && !target.user) {

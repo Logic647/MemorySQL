@@ -28,6 +28,107 @@ function tableExists(tables: Set<string>, name: string): boolean {
   return tables.has(name)
 }
 
+function rowToMeta(r: SummaryRow): AntigravityMeta {
+  const parentId =
+    typeof r.parent_conversation_id === 'string' && r.parent_conversation_id.trim()
+      ? r.parent_conversation_id.trim()
+      : undefined
+  const depth = typeof r.nesting_depth === 'number' ? r.nesting_depth : 0
+  return {
+    title: typeof r.title === 'string' && r.title.trim() ? r.title.trim() : undefined,
+    cwd: firstWorkspacePath(r.workspace_uris),
+    projectId: typeof r.project_id === 'string' && r.project_id.trim() ? r.project_id.trim() : undefined,
+    parentExternalId: parentId,
+    isSubagent: Boolean(parentId || depth > 0) || undefined,
+    lastModifiedSec: parseAntigravityTimestamp(r.last_modified_time)
+  }
+}
+
+/**
+ * 按单个 conversationId 精确读取元数据(供增量 watcher 使用,避免每次流式写入都全表扫 FTS 与摘要库)。
+ */
+export function readAntigravitySummaryForId(
+  root: string,
+  conversationId: string
+): AntigravityMeta | undefined {
+  if (!conversationId) return undefined
+  const dbPath = path.join(root, 'conversation_summaries.db')
+  if (!fs.existsSync(dbPath)) return undefined
+
+  let handle: ReturnType<typeof openForeignDb>
+  try {
+    handle = openForeignDb(dbPath)
+  } catch (e) {
+    if (e instanceof ForeignDbOpenError && e.reason === 'missing') return undefined
+    return undefined
+  }
+
+  let meta: AntigravityMeta | undefined
+  try {
+    const { db } = handle
+    const tables = new Set(
+      (
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name)
+    )
+
+    if (tableExists(tables, 'conversation_summaries')) {
+      const cols = new Set(
+        (db.prepare('PRAGMA table_info(conversation_summaries)').all() as Array<{ name: string }>).map(
+          (r) => r.name
+        )
+      )
+      if (cols.has('conversation_id')) {
+        const pick = (name: string): string => (cols.has(name) ? name : `NULL AS ${name}`)
+        const sql = `SELECT conversation_id, ${pick('title')}, ${pick('workspace_uris')}, ${pick('project_id')}, ${pick('parent_conversation_id')}, ${pick('nesting_depth')}, ${pick('last_modified_time')} FROM conversation_summaries WHERE conversation_id = ?`
+        const row = db.prepare(sql).get(conversationId) as SummaryRow | undefined
+        if (row?.conversation_id) {
+          meta = rowToMeta(row)
+        }
+      }
+    }
+
+    if (tableExists(tables, 'conversation_parents')) {
+      try {
+        const p = db
+          .prepare('SELECT parent_id FROM conversation_parents WHERE conversation_id = ?')
+          .get(conversationId) as { parent_id?: string | null } | undefined
+        if (p?.parent_id) {
+          meta = meta ?? {}
+          if (!meta.parentExternalId) meta.parentExternalId = p.parent_id
+          meta.isSubagent = true
+        }
+      } catch {
+        /* schema optional */
+      }
+    }
+
+    if (tableExists(tables, 'conversations_fts')) {
+      try {
+        const arch = db
+          .prepare(
+            'SELECT 1 AS hit FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1 AND archived = 1 LIMIT 1'
+          )
+          .get(conversationId) as { hit?: number } | undefined
+        if (arch?.hit) {
+          meta = meta ?? {}
+          meta.archived = true
+        }
+      } catch {
+        /* fts schema optional */
+      }
+    }
+  } catch {
+    /* 摘要库受损不影响主 JSONL 捕获 */
+  } finally {
+    handle.cleanup()
+  }
+
+  return meta
+}
+
 export function readAntigravitySummaries(root: string): Map<string, AntigravityMeta> {
   const out = new Map<string, AntigravityMeta>()
   const dbPath = path.join(root, 'conversation_summaries.db')

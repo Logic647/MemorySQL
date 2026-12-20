@@ -20,6 +20,7 @@
  * 常驻:见 scripts/nas-panel.service(systemd,%h 展开为 User 的 home)
  */
 import http from 'node:http'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -76,8 +77,22 @@ export function findLoginTarget(id) {
   return LOGIN_TARGETS.find((t) => t.id === id) ?? null
 }
 
+/** 严格报告基名白名单(与 /api/report 共用,防止异常文件名落进列表触发反射/存储型注入) */
+const REPORT_NAME_RE = /^(?:\d{4}-\d{2}-\d{2}|discover-[A-Za-z0-9_.-]+)\.md$/
+export function isValidReportName(name) {
+  return typeof name === 'string' && REPORT_NAME_RE.test(name) && !name.includes('..')
+}
+
+/** 定长比较:防止 PANEL_TOKEN 按前缀时序被逐字符探测 */
+function safeEqual(a, b) {
+  const ab = Buffer.from(String(a ?? ''))
+  const bb = Buffer.from(String(b ?? ''))
+  if (ab.length !== bb.length) return false
+  return crypto.timingSafeEqual(ab, bb)
+}
+
 /** 读面板状态:versions.json 的 lastRun + 报告文件列表。坏/缺文件都给空态,不抛 */
-export function loadPanelState() {
+export function loadPanelState(reportsDir = REPORTS) {
   let lastRun = null
   try {
     lastRun = JSON.parse(fs.readFileSync(NAS_STATE, 'utf-8')).lastRun ?? null
@@ -87,8 +102,8 @@ export function loadPanelState() {
   let reports = []
   try {
     reports = fs
-      .readdirSync(REPORTS)
-      .filter((f) => f.endsWith('.md'))
+      .readdirSync(reportsDir)
+      .filter((f) => isValidReportName(f))
       .sort()
       .reverse()
       .slice(0, 7)
@@ -206,18 +221,26 @@ function readBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x')
-
-  // 鉴权(可选):设了 PANEL_TOKEN 才启用,与看板同一套 Bearer/?token= 形态
-  if (TOKEN) {
-    const h = req.headers.authorization ?? ''
-    const q = url.searchParams.get('token') ?? ''
-    if (h !== `Bearer ${TOKEN}` && q !== TOKEN) return json(res, 401, { error: 'unauthorized' })
+  let url
+  try {
+    url = new URL(req.url, 'http://x')
+  } catch {
+    return json(res, 400, { error: 'bad url' })
   }
 
+  // 静态页面骨架不含任何动态数据或密钥:允许直接打开以便前端持久化 ?token= 或在 401 时弹框输入
   if (url.pathname === '/' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     return res.end(PAGE)
+  }
+
+  // 鉴权(可选):设了 PANEL_TOKEN 才启用,与看板同一套 Bearer/?token= 形态(定长比较)
+  if (TOKEN) {
+    const h = req.headers.authorization ?? ''
+    const q = url.searchParams.get('token') ?? ''
+    if (!safeEqual(h, `Bearer ${TOKEN}`) && !safeEqual(q, TOKEN)) {
+      return json(res, 401, { error: 'unauthorized' })
+    }
   }
 
   if (url.pathname === '/api/state' && req.method === 'GET') {
@@ -269,7 +292,7 @@ const server = http.createServer(async (req, res) => {
     const f = url.searchParams.get('file') ?? ''
     // 两种报告:每日探针 `YYYY-MM-DD.md` 与发现器 `discover-<stamp>.md`。
     // 仍只接受**基名**(无路径分隔符)防穿越。
-    if (!/^(?:\d{4}-\d{2}-\d{2}|discover-[\w.-]+)\.md$/.test(f)) return json(res, 400, { error: 'bad file' })
+    if (!isValidReportName(f)) return json(res, 400, { error: 'bad file' })
     const p = path.join(REPORTS, f)
     if (!fs.existsSync(p)) return json(res, 404, { error: 'not found' })
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
@@ -280,7 +303,8 @@ const server = http.createServer(async (req, res) => {
   res.end('not found')
 })
 
-const isMain = process.argv[1] && import.meta.url.endsWith(path.basename(process.argv[1]))
+const isMain =
+  process.argv[1] != null && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isMain) {
   server.listen(PORT, BIND, () => {
     // 打实际端口而不是 PORT 变量:PORT=0(系统分配)时打变量会输出一个
@@ -365,12 +389,49 @@ overflow:auto;max-height:320px;white-space:pre-wrap;word-break:break-all;margin:
 
 <script>
 const $ = (s) => document.querySelector(s);
-const esc = (t) => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = (t) => String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const VERDICT = { ok:['b-ok','🟢 匹配'], drift:['b-high','🔴 漂移'], checker_error:['b-checker','🟣 检查器故障'],
   stale:['b-medium','🟠 数据过期'], absent:['b-none','🟡 本机未装'], blackbox_only:['b-bb','⚪ 仅黑盒'] };
 const pollers = {};
 
-async function api(p, opts) { const r = await fetch(p, opts); if (!r.ok && r.status !== 409) throw new Error(p + ' ' + r.status); return r; }
+const TOKEN_KEY = 'msql_nas_panel_token';
+let panelToken = (() => {
+  const q = new URLSearchParams(location.search).get('token');
+  if (q) {
+    try { localStorage.setItem(TOKEN_KEY, q); } catch {}
+    try {
+      const clean = new URL(location.href);
+      clean.searchParams.delete('token');
+      history.replaceState(null, '', clean.pathname + clean.search + clean.hash);
+    } catch {}
+    return q;
+  }
+  try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
+})();
+
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (panelToken) h.Authorization = 'Bearer ' + panelToken;
+  return h;
+}
+
+async function authFetch(p, opts) {
+  const init = Object.assign({}, opts || {});
+  init.headers = authHeaders(init.headers);
+  let r = await fetch(p, init);
+  if (r.status === 401) {
+    const entered = (window.prompt('面板已启用 PANEL_TOKEN 鉴权,请输入 token:') || '').trim();
+    if (entered) {
+      panelToken = entered;
+      try { localStorage.setItem(TOKEN_KEY, entered); } catch {}
+      init.headers = authHeaders(opts && opts.headers);
+      r = await fetch(p, init);
+    }
+  }
+  return r;
+}
+
+async function api(p, opts) { const r = await authFetch(p, opts); if (!r.ok && r.status !== 409) throw new Error(p + ' ' + r.status); return r; }
 
 function sessionDot(ok) {
   if (ok === true) return '<span class="dot ok" title="最近一轮最小会话成功"></span>登录有效';
@@ -401,19 +462,19 @@ function renderAgents(st) {
      * 按钮禁用而不是隐藏:保留位置,让人知道"这家要靠 SSH 上 TUI"。
      */
     const loginBtn = t.loginCmd
-      ? '<button onclick="startLogin(\\'' + t.id + '\\')">发起登录</button>'
+      ? '<button onclick="startLogin(\\'' + esc(t.id) + '\\')">发起登录</button>'
       : '<button disabled title="该 CLI 没有非交互登录子命令,需 SSH 进 TUI">仅 SSH 登录</button>';
     // 注意:这里是**字符串拼接**,不是数组 —— 中途漏掉 `+` 会变成逗号表达式,
     // 整个 return 只保留最后一段(曾因此丢掉整张卡片的头部与 rulesRow)。
     return '<div class="card">' +
-      '<div class="nm">' + esc(t.label) + ' <span class="badge ' + cls + '">' + label + '</span></div>' +
+      '<div class="nm">' + esc(t.label) + ' <span class="badge ' + esc(cls) + '">' + esc(label) + '</span></div>' +
       '<div class="row"><span class="k">版本</span><span class="v">' + esc(a.version ?? '—') + '</span></div>' +
       '<div class="row"><span class="k">登录</span><span class="v">' + sessionDot(a.sessionOk) + (a.sessionAt ? ' · ' + esc(String(a.sessionAt).slice(5, 10)) : '') + '</span></div>' +
       '<div class="row"><span class="k">数据</span><span class="v">' + (a.dataAt ? esc(String(a.dataAt).slice(0, 10)) : '—') + '</span></div>' +
       rulesRow(st, t.id) +
       '<div class="actions">' + loginBtn +
       '<span class="hint">不行就 SSH:' + esc(t.sshFallback) + '</span></div>' +
-      '<pre class="term" id="out-' + t.id + '" style="display:none"></pre>' +
+      '<pre class="term" id="out-' + esc(t.id) + '" style="display:none"></pre>' +
       '</div>';
   }).join('');
 }
@@ -427,12 +488,14 @@ function renderSub(st) {
   if (st.endpoint) bits.push('看板 <a href="' + esc(st.endpoint) + '/probe" target="_blank" rel="noreferrer">' + esc(st.endpoint) + '/probe</a>');
   $('#sub').innerHTML = bits.join(' · ') || '尚无探针数据 —— 点下方「跑一轮探针」';
   $('#reports').innerHTML = st.reports.length
-    ? st.reports.map(f => '<a href="#" onclick="showReport(\\'' + f + '\\');return false">' + f + '</a>').join(' · ')
+    ? st.reports.map(f => '<a href="#" onclick="showReport(\\'' + esc(f) + '\\');return false">' + esc(f) + '</a>').join(' · ')
     : '<span class="hint">还没有报告</span>';
 }
 
 async function showReport(f) {
-  const t = await fetch('/api/report?file=' + encodeURIComponent(f)).then(r => r.text());
+  const r = await authFetch('/api/report?file=' + encodeURIComponent(f));
+  if (!r.ok) return;
+  const t = await r.text();
   const el = $('#probeOut');
   el.style.display = 'block';
   el.textContent = t;
@@ -450,7 +513,7 @@ function poll(key, elId) {
     const el = document.getElementById(elId);
     if (!el) return; // 元素还没渲染出来,下一 tick 再试
     let v = null;
-    try { v = await fetch('/api/proc?key=' + encodeURIComponent(key)).then(r => r.json()); } catch (e) { v = null; }
+    try { v = await authFetch('/api/proc?key=' + encodeURIComponent(key)).then(r => r.ok ? r.json() : null); } catch (e) { v = null; }
     if (!v) return;
     el.textContent = v.out || '(等待输出…)';
     el.scrollTop = el.scrollHeight;
@@ -466,7 +529,7 @@ function poll(key, elId) {
 window.startLogin = async (id) => {
   const elId = 'out-' + id;
   try {
-    const r = await fetch('/api/login', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ id }) });
+    const r = await authFetch('/api/login', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ id }) });
     // 409 = 该家登录已在进行中(可能上一轮还挂着等 OAuth):**直接附加到现有输出**
     // —— 那里面就是等着的授权 URL。旧版这里弹 alert,用户侧被抑制时表现为
     // 「点了没反应」,而他要的链接其实一直在服务端躺着
@@ -499,7 +562,12 @@ $('#runProbe').onclick = async () => {
 
 async function load() {
   let st;
-  try { st = await fetch('/api/state').then(r => r.json()); }
+  try {
+    const r = await authFetch('/api/state');
+    if (r.status === 401) { $('#sub').textContent = '未授权(401):请刷新页面输入有效 PANEL_TOKEN'; return; }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    st = await r.json();
+  }
   catch (e) { $('#sub').textContent = '加载失败:' + e.message; return; }
   renderAgents(st);
   renderSub(st);

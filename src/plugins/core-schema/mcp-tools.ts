@@ -195,7 +195,14 @@ export function createMcpTools(deps: {
   }
 
   const stmtAllProjects = sqlite.prepare(
-    'SELECT id, name, path, tech_stack, updated_at AS activity FROM projects WHERE deleted = 0'
+    `SELECT p.id, p.name, p.path, p.tech_stack,
+            MAX(p.updated_at, COALESCE((
+              SELECT MAX(COALESCE(s.last_message_at, s.started_at) * 1000)
+              FROM sessions s
+              WHERE s.project_id = p.id AND s.deleted = 0 AND s.is_subagent = 0
+            ), 0)) AS activity
+       FROM projects p
+      WHERE p.deleted = 0`
   )
   const matchProjectKeyword = (keyword: string): ProjectMatch | null =>
     matchProjects(stmtAllProjects.all() as ProjectCandidate[], keyword)
@@ -230,7 +237,7 @@ export function createMcpTools(deps: {
       (sqlite
         .prepare(
           `SELECT p.id, p.name, p.path, p.tech_stack FROM projects p
-           JOIN sessions s ON s.project_id = p.id
+           JOIN sessions s ON s.project_id = p.id AND s.deleted = 0 AND s.is_subagent = 0
            WHERE p.deleted = 0
            GROUP BY p.id ORDER BY MAX(COALESCE(s.last_message_at, s.started_at, s.updated_at / 1000)) DESC LIMIT 1`
         )
@@ -339,7 +346,7 @@ export function createMcpTools(deps: {
           .prepare(
             `SELECT summary, recent, per_session, todos, model, sessions_covered, created_at FROM project_digests
              WHERE project_id IN (${ids.map(() => '?').join(',')}) AND deleted = 0
-             ORDER BY created_at DESC LIMIT 1`
+             ORDER BY created_at DESC, id DESC LIMIT 1`
           )
           .get(...ids) as typeof row
       } catch {
@@ -348,7 +355,7 @@ export function createMcpTools(deps: {
           .prepare(
             `SELECT summary, todos, model, sessions_covered, created_at FROM project_digests
              WHERE project_id IN (${ids.map(() => '?').join(',')}) AND deleted = 0
-             ORDER BY created_at DESC LIMIT 1`
+             ORDER BY created_at DESC, id DESC LIMIT 1`
           )
           .get(...ids) as
           | { summary: string; todos: string; model: string; sessions_covered: number; created_at: number }
@@ -636,8 +643,8 @@ export function createMcpTools(deps: {
         const keyword = typeof args.project === 'string' ? args.project : undefined
         const agent = typeof args.agent === 'string' && args.agent.trim() ? args.agent.trim() : undefined
         const sinceDays = Number(args.since)
-        const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 100)
-        const offset = Math.max(Number(args.offset) || 0, 0)
+        const limit = Math.min(Math.max(Math.trunc(Number(args.limit) || 20), 1), 100)
+        const offset = Math.max(Math.trunc(Number(args.offset) || 0), 0)
         const includeSubagents = args.includeSubagents === true
 
         // 同名项目全部纳入(换机/斜杠写法),子串兜底只取最近活跃的一个;
@@ -698,19 +705,21 @@ export function createMcpTools(deps: {
       description:
         '【何时调用】已有会话编号、需要逐条看原始对话时(排查"当时到底怎么说的"、复核某个决定)。只要结论不要细节时,优先 memory_get_project_digest。\n' +
         '任何未删除的会话都能按编号读,包括默认清单里不列的子代理/辅助对话会话(用户在界面折叠条里看得到它们的编号)。\n' +
-        '返回消息时间线(角色/内容/时间/工具名);默认取最后若干条并按 4 万字符预算截断,要更早内容用 tail,单条长消息用 full=true。',
+        '返回消息时间线(角色/内容/时间/工具名);默认取最后若干条并按 4 万字符预算截断,超长会话可用 before_seq 向前翻页或用 tail,单条长消息用 full=true。',
       inputSchema: {
         type: 'object',
         properties: {
           id: { type: 'number', description: '会话数字 id' },
           tail: { type: 'number', description: '只取最后 N 条消息(省略则全量)' },
+          before_seq: { type: 'number', description: '只取 seq < before_seq 的更早消息(长会话向前翻页)' },
           full: { type: 'boolean', description: 'true 时单条消息最多 20000 字符(默认 2000)' }
         },
         required: ['id']
       },
       handler: (args) => {
-        const id = Number(args.id)
-        if (!id || Number.isNaN(id)) return '参数错误:需要数字 id'
+        const rawId = Number(args.id)
+        if (!Number.isFinite(rawId) || Math.trunc(rawId) <= 0) return '参数错误:需要数字 id'
+        const id = Math.trunc(rawId)
         // 子代理标记一起取:读到折叠的子代理/辅助对话时要在抬头里说明,
         // 否则 agent 会疑惑「清单里没有,这里怎么有」
         const session = sqlite
@@ -732,29 +741,49 @@ export function createMcpTools(deps: {
         // 拿那个 id 来查只会得到「未找到」—— 把取编号的正路一并给出
         if (!session)
           return `未找到会话 #${id}(编号以 memory_list_sessions / memory_get_context 列出的 #数字 为准;其它工具里的会话 id 不是这个编号)`
-        const tail = Number(args.tail)
+        const rawTail = args.tail != null ? Number(args.tail) : NaN
+        const tail = Number.isFinite(rawTail) && Math.trunc(rawTail) > 0 ? Math.trunc(rawTail) : 0
+        const rawBeforeSeq = args.before_seq != null ? Number(args.before_seq) : NaN
+        const beforeSeq =
+          Number.isFinite(rawBeforeSeq) && Math.trunc(rawBeforeSeq) >= 0 ? Math.trunc(rawBeforeSeq) : null
         const totalMsgs = (
           sqlite.prepare('SELECT count(*) AS n FROM session_messages WHERE session_id = ? AND deleted = 0').get(id) as {
             n: number
           }
         ).n
-        // tail is pushed into SQL: a 7.3k-message session used to be read in full
+        // tail & before_seq are pushed into SQL: a 7.3k-message session used to be read in full
         // (3.6 MB) and then sliced — 10.99 ms vs 0.19 ms with LIMIT.
-        let messages = (
-          tail > 0
-            ? sqlite
-                .prepare(
-                  'SELECT role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 ORDER BY seq DESC LIMIT ?'
-                )
-                .all(id, tail)
-                .reverse()
-            : sqlite
-                .prepare(
-                  'SELECT role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 ORDER BY seq'
-                )
-                .all(id)
-        ) as Array<{ role: string; content: string; ts: number | null; tool_name: string | null }>
-        const omitted = tail > 0 && totalMsgs > messages.length ? totalMsgs - messages.length : 0
+        let messages: Array<{ seq: number; role: string; content: string; ts: number | null; tool_name: string | null }>
+        if (beforeSeq != null && tail > 0) {
+          messages = (
+            sqlite
+              .prepare(
+                'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 AND seq < ? ORDER BY seq DESC LIMIT ?'
+              )
+              .all(id, beforeSeq, tail) as typeof messages
+          ).reverse()
+        } else if (beforeSeq != null) {
+          messages = sqlite
+            .prepare(
+              'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 AND seq < ? ORDER BY seq'
+            )
+            .all(id, beforeSeq) as typeof messages
+        } else if (tail > 0) {
+          messages = (
+            sqlite
+              .prepare(
+                'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 ORDER BY seq DESC LIMIT ?'
+              )
+              .all(id, tail) as typeof messages
+          ).reverse()
+        } else {
+          messages = sqlite
+            .prepare(
+              'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 ORDER BY seq'
+            )
+            .all(id) as typeof messages
+        }
+        const omitted = tail > 0 && beforeSeq == null && totalMsgs > messages.length ? totalMsgs - messages.length : 0
         const perMessage = args.full === true ? 20000 : 2000
         /**
          * 总输出预算。过去是 120_000 —— 实测一次 memory_get_session 真能吐
@@ -781,6 +810,7 @@ export function createMcpTools(deps: {
          */
         let budget = TOTAL_CAP
         const kept: string[] = []
+        let earliestKeptIdx = messages.length
         for (let i = messages.length - 1; i >= 0; i -= 1) {
           const m = messages[i]
           // harness 注入(# Environment/运行时提醒等)在库里也是 USER —— 不标注的话
@@ -798,18 +828,23 @@ export function createMcpTools(deps: {
             break
           }
           kept.push(line)
+          earliestKeptIdx = i
           budget -= extra
         }
         kept.reverse()
         const lines = kept
         const droppedByCap = messages.length - kept.length
+        const earliestSeq =
+          kept.length > 0 && earliestKeptIdx < messages.length ? messages[earliestKeptIdx].seq : null
         const body = lines.join(SEP)
         const subLine = session.is_subagent
           ? `- 类型: 子代理会话${session.parent_session_id ? `(父会话 #${session.parent_session_id})` : ''} —— 不在默认清单里,但按编号可读\n`
           : ''
-        const head = `# ${session.title ?? `会话 #${id}`}\n- id: ${id}\n- agent: ${session.agent_type}\n${subLine}- 开始: ${when(session.started_at)}\n- 最后: ${when(session.last_message_at)}\n- 消息数: ${totalMsgs}${omitted > 0 ? `(本次取最后 ${messages.length} 条,已省略前 ${omitted} 条 — 用 tail 调整)` : ''}\n`
+        const pageTag = beforeSeq != null ? `(筛选 seq < ${beforeSeq})` : ''
+        const head = `# ${session.title ?? `会话 #${id}`}\n- id: ${id}\n- agent: ${session.agent_type}\n${subLine}- 开始: ${when(session.started_at)}\n- 最后: ${when(session.last_message_at)}\n- 消息数: ${totalMsgs}${pageTag}${omitted > 0 ? `(本次取最后 ${messages.length} 条,已省略前 ${omitted} 条 — 用 tail 调整)` : ''}\n`
+        const beforeSeqHint = earliestSeq != null ? `before_seq=${earliestSeq} 向前翻页,或 ` : ''
         const capNote = capped
-          ? `\n\n> [输出已达 ${TOTAL_CAP} 字符上限,保留了**最近** ${lines.length}/${messages.length} 条(最早 ${droppedByCap} 条未显示)。要看更早的内容:tail=N 取最近 N 条,或先读本会话的 summary/项目总结再决定是否深读]`
+          ? `\n\n> [输出已达 ${TOTAL_CAP} 字符上限,保留了**最近** ${lines.length}/${messages.length} 条(最早 ${droppedByCap} 条未显示)。要看更早的内容:${beforeSeqHint}tail=N 取最近 N 条,或先读本会话的 summary/项目总结再决定是否深读]`
           : ''
         return `${head}\n${session.summary ? `> 摘要: ${clip(session.summary, 200)}\n\n` : ''}${body}${capNote}`
       }
@@ -839,7 +874,7 @@ export function createMcpTools(deps: {
           return `参数错误:memory_search 需要 query 检索词${hint}`
         }
         const q = args.query.trim()
-        const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 100)
+        const limit = Math.min(Math.max(Math.trunc(Number(args.limit) || 20), 1), 100)
         const kind = typeof args.kind === 'string' ? args.kind : undefined
         if (kind && !SEARCH_KINDS.has(kind)) {
           return `参数错误:kind 必须是 session/message/memory`
@@ -936,7 +971,8 @@ export function createMcpTools(deps: {
                   | undefined
                 if (!row) continue
                 if (agent && row.agent_type !== agent) continue
-                if (projectId != null && row.project_id !== projectId) continue
+                const allowedIds = projectIds ?? (projectId != null ? [projectId] : null)
+                if (allowedIds && (row.project_id == null || !allowedIds.includes(row.project_id))) continue
                 if (sinceSec != null && (row.last_message_at ?? row.started_at ?? 0) < sinceSec) continue
                 const first = row.summary ? clip(row.summary.split('\n')[0] ?? '', 120) : ''
                 extra.push(
@@ -945,8 +981,12 @@ export function createMcpTools(deps: {
               }
             }
             if (extra.length > 0) {
+              let nextIdx = hits.length + 1
               if (lines.length === 0) lines.push(`(字面未命中,语义检索召回 ${extra.length} 条)`)
-              for (const l of extra) lines.push(`${lines.length + 1}. ${l}`)
+              for (const l of extra) {
+                lines.push(`${nextIdx}. ${l}`)
+                nextIdx++
+              }
             }
           } catch {
             /* semantic search not available — pure FTS result stands */

@@ -32,149 +32,173 @@ function currentPort(): number {
   return Number(runtimeCtx?.settings.get('port', 8642) ?? 8642)
 }
 
-function startServer(): void {
-  if (!runtimeCtx) return
+function startServer(): Promise<void> {
+  if (!runtimeCtx) return Promise.resolve()
   const ctx = runtimeCtx
   const enabled = ctx.settings.get('enabled', true)
   if (!enabled) {
     ctx.log.info('disabled in settings, not starting')
-    return
+    return Promise.resolve()
   }
   const requested = currentPort()
   let attempts = 0
   let port = requested
   portNote = null
 
-  const listen = (): void => {
-    server = http.createServer((req, res) => {
-      // DNS-rebinding / cross-origin hardening: browsers always send Origin on
-      // cross-site POSTs; MCP clients send neither. Anything unexpected → 403.
-      const hostHeader = String(req.headers.host ?? '')
-      const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`])
-      if (!allowedHosts.has(hostHeader)) {
-        res.writeHead(403).end()
-        return
+  return new Promise<void>((resolve) => {
+    let settled = false
+    const finish = (): void => {
+      if (!settled) {
+        settled = true
+        resolve()
       }
-      const origin = req.headers.origin
-      if (origin && origin !== `http://127.0.0.1:${port}` && origin !== `http://localhost:${port}`) {
-        res.writeHead(403).end()
-        return
-      }
-      if (req.method === 'GET' && req.url === '/health') {
-        // version/tools 让外部探活脚本一眼判定"活着 + 哪个版本 + 工具全不全",
-        // 不必再走一遍 MCP 握手(过去只能拿 ok/port,判版本要额外握手)
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            ok: true,
-            server: 'memorysql-mcp',
-            port,
-            version: app.getVersion(),
-            tools: ctx.mcp.list().length
-          })
-        )
-        return
-      }
-      if (req.url === '/mcp' && req.method !== 'POST') {
-        // MCP Streamable HTTP 规范(2025-03-26/2025-06-18):不支持服务端主动 SSE 流时对 GET/DELETE 返回 405
-        res.writeHead(405, { Allow: 'POST' }).end()
-        return
-      }
-      if (req.method !== 'POST' || req.url !== '/mcp') {
-        res.writeHead(404).end()
-        return
-      }
-      const chunks: Buffer[] = []
-      let bytes = 0
-      let tooLarge = false
-      req.on('data', (c: Buffer) => {
-        bytes += c.length
-        if (bytes > 10 * 1024 * 1024) {
-          tooLarge = true
-          res.writeHead(413).end()
-          req.destroy()
+    }
+
+    const listen = (): void => {
+      const srv = http.createServer((req, res) => {
+        // DNS-rebinding / cross-origin hardening: browsers always send Origin on
+        // cross-site POSTs; MCP clients send neither. Anything unexpected → 403.
+        const hostHeader = String(req.headers.host ?? '')
+        const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`])
+        if (!allowedHosts.has(hostHeader)) {
+          res.writeHead(403).end()
           return
         }
-        if (!tooLarge) chunks.push(c)
-      })
-      req.on('error', () => {
-        /* client aborted mid-request — nothing to answer */
-      })
-      res.on('error', () => {
-        /* socket closed before response finished */
-      })
-      req.on('end', () => {
-        if (tooLarge || res.writableEnded) return
-        void (async () => {
-          const msg = parseRpcMessage(Buffer.concat(chunks).toString('utf-8'))
-          if (!msg) {
-            res.writeHead(400, { 'Content-Type': 'application/json' })
-            res.end(
-              JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
-            )
-            return
-          }
-          const response = await handleRpc(
-            msg as JsonRpcRequest,
-            ctx.mcp.list(),
-            { name: 'memorysql', version: app.getVersion() },
-            MEMORYSQL_INSTRUCTIONS
-          )
-          if (response === null) {
-            res.writeHead(202).end()
-            return
-          }
+        const origin = req.headers.origin
+        if (origin && origin !== `http://127.0.0.1:${port}` && origin !== `http://localhost:${port}`) {
+          res.writeHead(403).end()
+          return
+        }
+        if (req.method === 'GET' && req.url === '/health') {
+          // version/tools 让外部探活脚本一眼判定"活着 + 哪个版本 + 工具全不全",
+          // 不必再走一遍 MCP 握手(过去只能拿 ok/port,判版本要额外握手)
           res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify(response))
-        })().catch((e) => {
-          ctx.log.error('mcp request failed:', e)
-          if (!res.headersSent) res.writeHead(500)
-          res.end()
+          res.end(
+            JSON.stringify({
+              ok: true,
+              server: 'memorysql-mcp',
+              port,
+              version: app.getVersion(),
+              tools: ctx.mcp.list().length
+            })
+          )
+          return
+        }
+        if (req.url === '/mcp' && req.method !== 'POST') {
+          // MCP Streamable HTTP 规范(2025-03-26/2025-06-18):不支持服务端主动 SSE 流时对 GET/DELETE 返回 405
+          res.writeHead(405, { Allow: 'POST' }).end()
+          return
+        }
+        if (req.method !== 'POST' || req.url !== '/mcp') {
+          res.writeHead(404).end()
+          return
+        }
+        const chunks: Buffer[] = []
+        let bytes = 0
+        let tooLarge = false
+        req.on('data', (c: Buffer) => {
+          bytes += c.length
+          if (bytes > 10 * 1024 * 1024) {
+            tooLarge = true
+            res.writeHead(413).end()
+            req.destroy()
+            return
+          }
+          if (!tooLarge) chunks.push(c)
+        })
+        req.on('error', () => {
+          /* client aborted mid-request — nothing to answer */
+        })
+        res.on('error', () => {
+          /* socket closed before response finished */
+        })
+        req.on('end', () => {
+          if (tooLarge || res.writableEnded) return
+          void (async () => {
+            const msg = parseRpcMessage(Buffer.concat(chunks).toString('utf-8'))
+            if (!msg) {
+              res.writeHead(400, { 'Content-Type': 'application/json' })
+              res.end(
+                JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
+              )
+              return
+            }
+            const response = await handleRpc(
+              msg as JsonRpcRequest,
+              ctx.mcp.list(),
+              { name: 'memorysql', version: app.getVersion() },
+              MEMORYSQL_INSTRUCTIONS
+            )
+            if (response === null) {
+              res.writeHead(202).end()
+              return
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify(response))
+          })().catch((e) => {
+            ctx.log.error('mcp request failed:', e)
+            if (!res.headersSent) res.writeHead(500)
+            res.end()
+          })
         })
       })
-    })
-    server.on('error', (e: NodeJS.ErrnoException) => {
-      if (e.code === 'EADDRINUSE' && attempts < 10) {
-        attempts++
-        // 端口一变,agent 配置里写的旧 URL 就连不上了:提示必须给出恢复动作
-        portNote = `端口 ${port} 被占用,已自动顺延到 ${port + 1};agent 配置里的旧端口需在「连接向导」重跑「一键连接」才会更新(也可在设置中固定端口后重启)`
-        ctx.log.warn(portNote)
-        port += 1
-        server?.close()
-        listen()
-        return
-      }
-      ctx.log.error(`MCP server error on port ${port}:`, e)
-    })
-    // localhost only — the knowledge base is private, never expose it
-    server.listen(port, '127.0.0.1', () => {
-      running = true
-      effectivePort = port
-      listeningSince = Date.now()
-      earlyAgents = findAgentsStartedBefore(listeningSince)
-      void earlyAgents.then((list) => {
-        if (list.length > 0) {
-          ctx.log.warn(
-            `MCP 已监听,但 ${list.map((a) => a.agent).join('/')} 比它先启动:那之前打开的会话里没有 memorysql 工具,需要重连`
-          )
+      server = srv
+      srv.on('error', (e: NodeJS.ErrnoException) => {
+        if (!settled && e.code === 'EADDRINUSE' && attempts < 10) {
+          attempts++
+          // 端口一变,agent 配置里写的旧 URL 就连不上了:提示必须给出恢复动作
+          portNote = `端口 ${port} 被占用,已自动顺延到 ${port + 1};agent 配置里的旧端口需在「连接向导」重跑「一键连接」才会更新(也可在设置中固定端口后重启)`
+          ctx.log.warn(portNote)
+          port += 1
+          try {
+            srv.close()
+          } catch {
+            /* ignore */
+          }
+          listen()
+          return
+        }
+        ctx.log.error(`MCP server error on port ${port}:`, e)
+        if (!settled) {
+          running = false
+          effectivePort = 0
+          finish()
         }
       })
-      // conflict bump is runtime-only — the user's configured port stays put
-      ctx.log.info(`MCP server on http://127.0.0.1:${port}/mcp (${ctx.mcp.list().length} tools)`)
-    })
-  }
+      // localhost only — the knowledge base is private, never expose it
+      srv.listen(port, '127.0.0.1', () => {
+        running = true
+        effectivePort = port
+        listeningSince = Date.now()
+        earlyAgents = findAgentsStartedBefore(listeningSince)
+        void earlyAgents.then((list) => {
+          if (list.length > 0) {
+            ctx.log.warn(
+              `MCP 已监听,但 ${list.map((a) => a.agent).join('/')} 比它先启动:那之前打开的会话里没有 memorysql 工具,需要重连`
+            )
+          }
+        })
+        // conflict bump is runtime-only — the user's configured port stays put
+        ctx.log.info(`MCP server on http://127.0.0.1:${port}/mcp (${ctx.mcp.list().length} tools)`)
+        finish()
+      })
+    }
 
-  listen()
+    listen()
+  })
 }
 
-function stopServer(): void {
-  if (server) {
-    server.close()
-    server = null
-  }
+async function stopServer(): Promise<void> {
+  const srv = server
+  server = null
   running = false
+  effectivePort = 0
+  portNote = null
   listeningSince = null
   earlyAgents = null
+  if (!srv) return
+  srv.closeAllConnections?.()
+  await new Promise<void>((r) => srv.close(() => r()))
 }
 
 const plugin: MemorySQLPlugin = {
@@ -198,20 +222,21 @@ const plugin: MemorySQLPlugin = {
       earlyAgents: running && earlyAgents ? await earlyAgents : []
     }))
 
-    ctx.ipc.handle('restart', () => {
-      stopServer()
-      startServer()
+    ctx.ipc.handle('restart', async () => {
+      await stopServer()
+      await startServer()
       return { ok: true, running }
     })
   },
 
   start() {
-    startServer()
+    return startServer()
   },
 
   stop() {
-    stopServer()
+    const p = stopServer()
     runtimeCtx = null
+    return p
   }
 }
 

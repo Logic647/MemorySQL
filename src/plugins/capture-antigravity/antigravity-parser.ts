@@ -129,25 +129,30 @@ export function decodeFileUri(uri: string): string | undefined {
 export function parseAntigravityTimestamp(v: unknown): number | undefined {
   if (typeof v !== 'string' || !v.trim()) return undefined
   let s = v.trim()
-  // Go/SQLite `YYYY-MM-DD HH:MM:SS.nnnnnnn+00:00` 把空格换成 T 并截断到毫秒,防老引擎 parse 失败
+  // Go/SQLite `YYYY-MM-DD HH:MM:SS.nnnnnnn[+00:00]` 把空格换成 T 并截断到毫秒;
+  // 若无时区偏移(SQLite CURRENT_TIMESTAMP 默认 UTC 但无 Z),显式补 Z 免得按本地时区偏移
   s = s.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})/, '$1T$2')
   s = s.replace(/(\.\d{3})\d+/, '$1')
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(s)) {
+    s += 'Z'
+  }
   const ms = Date.parse(s)
   return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : undefined
 }
 
 /**
  * 清理 `USER_INPUT.content` 外层包装:
- * 真实样本形如 `<USER_REQUEST>\n实际提问\n</USER_REQUEST>\n<ADDITIONAL_METADATA>...`
- * 有 `<USER_REQUEST>` 块时取其正文;没有时剥去已知元数据标签后兜底。
+ * 先剥去 `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` / `<CONTEXT_SUMMARY>`,
+ * 再贪婪剥离最外层 `<USER_REQUEST>...</USER_REQUEST>`,防止用户正文中引用 `</USER_REQUEST>` 时被提前截断。
  */
 export function cleanAntigravityUserInput(raw: string): string {
-  const req = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(raw)
-  if (req && req[1].trim()) return req[1].trim()
   const stripped = raw
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
+    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/g, '')
     .trim()
+  const outer = /^\s*<USER_REQUEST>\s*([\s\S]*)\s*<\/USER_REQUEST>\s*$/.exec(stripped)
+  if (outer) return outer[1].trim()
   return stripped
 }
 
@@ -259,13 +264,11 @@ export function parseAntigravityTranscript(
     }
     if (!ev || typeof ev !== 'object') continue
     const idx = typeof ev.step_index === 'number' && Number.isFinite(ev.step_index) ? ev.step_index : null
-    // step_index 回退说明用户编辑/重发了历史消息:裁掉旧分支(idx >= 当前)
+    // step_index 回退说明用户编辑/重发了历史消息:往前扫描首个 idx >= 当前的位置并整体截断,
+    // 防止中间夹着的 idx === null 系统通知阻断对更早步骤的回滚
     if (idx !== null) {
-      while (steps.length > 0) {
-        const last = steps[steps.length - 1]
-        if (last.idx !== null && last.idx >= idx) steps.pop()
-        else break
-      }
+      const k = steps.findIndex((s) => s.idx !== null && s.idx >= idx)
+      if (k >= 0) steps.length = k
     }
     steps.push({ idx, ev })
   }
@@ -345,13 +348,19 @@ export function parseAntigravityTranscript(
   return session
 }
 
-/** 选一个会话目录里的转录文件:优先完整的 transcript_full.jsonl,缺则回落 transcript.jsonl */
+export const MAX_ANTIGRAVITY_TRANSCRIPT_BYTES = 128 * 1024 * 1024
+
+/**
+ * 选一个会话目录里的转录文件:优先非空且未超上限的 transcript_full.jsonl,
+ * 若刚创建为 0 字节则回落到非空的 transcript.jsonl。
+ */
 export function pickTranscriptFile(sessionDir: string): string | null {
   const logsDir = path.join(sessionDir, '.system_generated', 'logs')
   for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
     const file = path.join(logsDir, name)
     try {
-      if (fs.lstatSync(file).isFile()) return file
+      const st = fs.lstatSync(file)
+      if (st.isFile() && st.size > 0 && st.size <= MAX_ANTIGRAVITY_TRANSCRIPT_BYTES) return file
     } catch {
       /* missing */
     }
@@ -361,7 +370,7 @@ export function pickTranscriptFile(sessionDir: string): string | null {
 
 /**
  * 解析单个 `brain/<conversationId>` 会话目录。
- * `metaOverride` 由上层从 `conversation_summaries.db` 批量读好传入;缺省时从同根的
+ * `metaOverride` 由上层从 `conversation_summaries.db` 读好传入;缺省时从同根的
  * `annotations/<id>.pbtxt` 补 title/archived(保证无 SQLite 依赖的路径如 upstream/check.ts 也能工作)。
  */
 export function parseAntigravitySessionDir(
@@ -373,6 +382,7 @@ export function parseAntigravitySessionDir(
   if (!transcript) return null
   let text: string
   try {
+    if (fs.statSync(transcript).size > MAX_ANTIGRAVITY_TRANSCRIPT_BYTES) return null
     text = fs.readFileSync(transcript, 'utf-8')
   } catch {
     return null

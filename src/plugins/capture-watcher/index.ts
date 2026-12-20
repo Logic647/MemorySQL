@@ -17,7 +17,7 @@ interface WatchEntry {
   patterns: string
 }
 
-function patternToRegExp(patterns: string): RegExp {
+export function patternToRegExp(patterns: string): RegExp {
   const parts = patterns
     .split(/[,\s]+/)
     .map((p) => p.trim())
@@ -26,7 +26,50 @@ function patternToRegExp(patterns: string): RegExp {
       const escaped = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\\\*/g, '.*')
       return `(^|[/\\\\])${escaped}$`
     })
+  // 空模式必须永不匹配,绝不能生成 `/(?:)/i`(会匹配目录下所有文件)
+  if (parts.length === 0) return /(?!)/
   return new RegExp(parts.join('|'), 'i')
+}
+
+/** 开发铁律 4:任何密钥/鉴权/连接配置文件一律拒绝导入,即使用户通配符命中也不读 */
+export function isSecretFileName(filePath: string): boolean {
+  const lower = path.basename(filePath).toLowerCase()
+  if (!lower) return false
+  if (
+    lower === '.env' ||
+    lower.startsWith('.env.') ||
+    lower.startsWith('credentials') ||
+    lower === 'auth.json' ||
+    lower.startsWith('oauth') ||
+    lower.includes('secret') ||
+    (lower.includes('token') && lower.endsWith('.json')) ||
+    lower.startsWith('id_rsa') ||
+    lower.startsWith('id_ed25519') ||
+    /\.(pem|key|p12|pfx)$/i.test(lower) ||
+    lower === 'config.yaml' ||
+    lower === 'config.yml' ||
+    lower === 'config.toml' ||
+    lower === 'mcp_config.json'
+  ) {
+    return true
+  }
+  return false
+}
+
+const MAX_WATCH_READ_BYTES = 32 * 1024
+
+function readBoundedUtf8(file: string, maxBytes = MAX_WATCH_READ_BYTES): string {
+  if (fs.lstatSync(file).isSymbolicLink()) return ''
+  const fd = fs.openSync(file, 'r')
+  try {
+    const st = fs.fstatSync(fd)
+    if (!st.isFile()) return ''
+    const buf = Buffer.allocUnsafe(maxBytes)
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0)
+    return bytesRead > 0 ? buf.subarray(0, bytesRead).toString('utf-8') : ''
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 function sanitizeAgent(name: string): string {
@@ -46,9 +89,14 @@ const plugin: MemorySQLPlugin = {
 
     const importFile = (abs: string, agent: string, root: string): void => {
       try {
-        // 登记目录由用户指定,但读取前仍确认文件确实位于该目录内
+        // 登记目录由用户指定,但读取前仍确认文件确实位于该目录内且不是敏感配置
         const file = withinRoot(root, abs, '登记文件')
-        const content = fs.readFileSync(file, 'utf-8').trim()
+        if (isSecretFileName(file)) {
+          ctx.log.info(`skipped secret/config file: ${path.basename(file)}`)
+          return
+        }
+        if (!fs.existsSync(file)) return
+        const content = readBoundedUtf8(file).trim()
         if (!content) return
         const memories = ctx.services.use<MemoriesService>('memories')
         const res = memories.upsertMemory({
@@ -65,7 +113,9 @@ const plugin: MemorySQLPlugin = {
     const importRoot = (entry: WatchEntry): void => {
       const re = patternToRegExp(entry.patterns)
       for (const e of listWithin(entry.root, entry.root)) {
-        if (e.isFile() && re.test(e.name)) importFile(path.join(entry.root, e.name), entry.agent, entry.root)
+        if (e.isFile() && !isSecretFileName(e.name) && re.test(e.name)) {
+          importFile(path.join(entry.root, e.name), entry.agent, entry.root)
+        }
       }
     }
 

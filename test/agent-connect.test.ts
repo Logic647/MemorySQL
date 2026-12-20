@@ -2,7 +2,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AGENT_CONNECTORS, hermesConfigInRoots, type AgentConnector } from '../src/main/core/agent-connect'
+import {
+  AGENT_CONNECTORS,
+  agentSnippet,
+  connectAgent,
+  hermesConfigInRoots,
+  upsertTomlBlock,
+  type AgentConnector
+} from '../src/main/core/agent-connect'
+import { upsertGooseConfig, upsertGooseExtension } from '../src/main/core/goose-patch'
 import { AGENT_BY_ID } from '../src/shared/upstream-agents'
 
 /**
@@ -445,5 +453,161 @@ describe('hermesConfigInRoots(hermes-home 里挑 ACTIVE profile 的 config.yaml)
   it('第一个根(探测链命中的安装位置)优先于后面的兜底根', () => {
     const io = fakeIo({ '/first/config.yaml': 1, '/fallback/config.yaml': 100 })
     expect(hermesConfigInRoots(['/first', '/fallback'], io)).toBe(path.join('/first', 'config.yaml'))
+  })
+})
+
+describe('P1-05: agentSnippet 纯只读保证与连接器细节修复', () => {
+  it('agentSnippet 在 detected=true 时绝不创建或修改任何配置文件或备份', () => {
+    const fakeHome = path.join(tmp, 'home')
+    const fakeRoaming = path.join(tmp, 'Roaming')
+    const fakeLocal = path.join(tmp, 'Local')
+    // 布置多家已安装痕迹(一部分尚无配置文件,一部分已有配置文件)
+    fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true })
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true })
+    fs.mkdirSync(path.join(fakeLocal, 'opencode'), { recursive: true })
+    const existingClaudeCfg = path.join(fakeHome, '.claude.json')
+    const seed = '{"existing":true}\n'
+    fs.writeFileSync(existingClaudeCfg, seed, 'utf-8')
+
+    const spy = vi.spyOn(os, 'homedir').mockReturnValue(fakeHome)
+    try {
+      const rCodex = agentSnippet('codex', 8642, fakeRoaming, fakeLocal)
+      expect(rCodex.detected).toBe(true)
+      expect(rCodex.configured).toBe(false)
+      expect(rCodex.configPath).toBe(path.join(fakeHome, '.codex', 'config.toml'))
+      expect(fs.existsSync(rCodex.configPath!)).toBe(false)
+
+      const rClaude = agentSnippet('claudecode', 8642, fakeRoaming, fakeLocal)
+      expect(rClaude.detected).toBe(true)
+      expect(rClaude.configured).toBe(false)
+      expect(fs.readFileSync(existingClaudeCfg, 'utf-8')).toBe(seed)
+      expect(fs.existsSync(`${existingClaudeCfg}.bak-memorysql`)).toBe(false)
+
+      const rOpencode = agentSnippet('opencode', 8642, fakeRoaming, fakeLocal)
+      expect(rOpencode.detected).toBe(true)
+      expect(rOpencode.label).toBe('OpenCode')
+      expect(fs.existsSync(rOpencode.configPath!)).toBe(false)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('appData(Roaming) 与 localAppData(Local) 分流:opencode/deveco/mimocode 认 Local,cursor/goose 认 Roaming', () => {
+    const fakeHome = path.join(tmp, 'winhome')
+    const fakeRoaming = path.join(tmp, 'AppDataRoaming')
+    const fakeLocal = path.join(tmp, 'AppDataLocal')
+    fs.mkdirSync(fakeHome, { recursive: true })
+    fs.mkdirSync(path.join(fakeLocal, 'opencode'), { recursive: true })
+    fs.mkdirSync(path.join(fakeLocal, 'deveco'), { recursive: true })
+    fs.mkdirSync(path.join(fakeLocal, 'mimocode'), { recursive: true })
+    fs.mkdirSync(path.join(fakeRoaming, 'Cursor'), { recursive: true })
+    fs.mkdirSync(path.join(fakeRoaming, 'Block', 'goose'), { recursive: true })
+
+    const spy = vi.spyOn(os, 'homedir').mockReturnValue(fakeHome)
+    try {
+      for (const id of ['opencode', 'deveco', 'mimocode', 'cursor', 'goose']) {
+        const res = agentSnippet(id, 8642, fakeRoaming, fakeLocal)
+        expect(res.detected, `${id} 应当被检测到`).toBe(true)
+      }
+      // connectAgent 同样分流正确
+      const connected = connectAgent('deveco', 8642, fakeRoaming, fakeLocal)
+      expect(connected.detected).toBe(true)
+      expect(connected.configured).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('stdio 连接器(codex/gemini/qwencode):非 8642 端口时写入 MEMORYSQL_MCP_PORT,默认 8642 不写冗余 env', () => {
+    const url8643 = 'http://127.0.0.1:8643/mcp'
+    const codexCfg = path.join(tmp, 'config.toml')
+    connector('codex').apply(codexCfg, url8643, BRIDGE)
+    expect(fs.readFileSync(codexCfg, 'utf-8')).toContain('env = { MEMORYSQL_MCP_PORT = "8643" }')
+    expect(connector('codex').snippet(url8643, BRIDGE)).toContain('MEMORYSQL_MCP_PORT = "8643"')
+    // 回到 8642 后去掉 env
+    connector('codex').apply(codexCfg, URL, BRIDGE)
+    expect(fs.readFileSync(codexCfg, 'utf-8')).not.toContain('MEMORYSQL_MCP_PORT')
+
+    for (const id of ['gemini', 'qwencode']) {
+      const cfg = path.join(tmp, `${id}-settings.json`)
+      connector(id).apply(cfg, url8643, BRIDGE)
+      const parsed = readJson(cfg) as { mcpServers: { memorysql: { env?: Record<string, string> } } }
+      expect(parsed.mcpServers.memorysql.env).toEqual({ MEMORYSQL_MCP_PORT: '8643' })
+      expect(connector(id).snippet(url8643, BRIDGE)).toContain('"MEMORYSQL_MCP_PORT": "8643"')
+      expect(connector(id).verify?.(cfg, url8643)).toBeNull()
+    }
+  })
+
+  it('JSONC + UTF-8 BOM + 尾逗号:deveco.jsonc/mimocode.jsonc 含注释时可合并与回读,非对象根拒写', () => {
+    const cfg = path.join(tmp, 'deveco.jsonc')
+    fs.writeFileSync(
+      cfg,
+      '\uFEFF{\n  // 行注释里带 http://127.0.0.1:8642/mcp 不应误删\n  /* 块注释 */\n  "theme": "dark",\n  "mcp": {\n    "other": { "type": "remote", "url": "http://localhost:9000/mcp", },\n  },\n}\n',
+      'utf-8'
+    )
+    connector('deveco').apply(cfg, URL, BRIDGE)
+    expect(connector('deveco').verify?.(cfg, URL)).toBeNull()
+    const parsed = readJson(cfg) as { theme: string; mcp: Record<string, unknown> }
+    expect(parsed.theme).toBe('dark')
+    expect(parsed.mcp.other).toBeDefined()
+
+    const arrayRoot = path.join(tmp, 'bad-array.json')
+    fs.writeFileSync(arrayRoot, '[1, 2, 3]', 'utf-8')
+    expect(() => connector('deveco').apply(arrayRoot, URL, BRIDGE)).toThrow(/不是有效 JSON/)
+    expect(connector('deveco').verify?.(arrayRoot, URL)).toContain('不是有效 JSON')
+  })
+
+  it('upsertTomlBlock 锚定行首:注释掉的 # [mcp_servers.memorysql] 不会被误替换破坏文件', () => {
+    const cfg = path.join(tmp, 'commented.toml')
+    const seed = 'model = "o3"\n# [mcp_servers.memorysql]\n# 旧注释保留\n\n[mcp_servers.other]\ncommand = "npx"\n'
+    fs.writeFileSync(cfg, seed, 'utf-8')
+    upsertTomlBlock(cfg, '[mcp_servers.memorysql]\ncommand = "node"\nargs = ["b.mjs"]', 'memorysql')
+    const out = fs.readFileSync(cfg, 'utf-8')
+    expect(out).toContain('# [mcp_servers.memorysql]')
+    expect(out).toContain('# 旧注释保留')
+    expect(out).toContain('[mcp_servers.other]')
+    expect(out.match(/^\[mcp_servers\.memorysql\]$/gm)).toHaveLength(1)
+  })
+
+  it('Hermes 与 Goose YAML:兼容 CRLF、空映射 {} 与行尾注释', () => {
+    const hermesCfg = path.join(hermesHome, 'config.yaml')
+    fs.writeFileSync(hermesCfg, 'model: default\r\nmcp_servers: {} # empty map\r\n', 'utf-8')
+    connector('hermes').apply('', URL, BRIDGE)
+    const hText = fs.readFileSync(hermesCfg, 'utf-8')
+    expect(hText).toContain('\r\n')
+    expect(hText).not.toContain('{}')
+    expect(hText).toContain('mcp_servers: # empty map')
+    expect(hText).toContain('  memorysql:')
+    // CRLF 下再次运行保持幂等单条目
+    connector('hermes').apply('', 'http://127.0.0.1:8643/mcp', BRIDGE)
+    const hText2 = fs.readFileSync(hermesCfg, 'utf-8')
+    expect(hText2.match(/^ {2}memorysql:/gm)).toHaveLength(1)
+    expect(hText2).toContain('8643')
+
+    const gooseLines = upsertGooseExtension(['GOOSE_MODEL: gpt-4o', 'extensions: {} # initial'], URL)
+    expect(gooseLines[1]).toBe('extensions: # initial')
+    expect(gooseLines).toContain('  memorysql:')
+    const gooseCfg = path.join(tmp, 'goose.yaml')
+    fs.writeFileSync(gooseCfg, 'extensions: {}\r\n', 'utf-8')
+    upsertGooseConfig(gooseCfg, URL)
+    expect(fs.readFileSync(gooseCfg, 'utf-8')).not.toContain('{}')
+  })
+
+  it('cursor snippet 含 type:http;omp/omo 挂有 verify 且 omo 兼容 .senpi;gemini.detect 不误认纯 Antigravity 目录', () => {
+    expect(connector('cursor').snippet(URL, BRIDGE)).toContain('"type": "http"')
+    expect(connector('omp').verify).toBeTypeOf('function')
+    expect(connector('omo').verify).toBeTypeOf('function')
+
+    const senpiHome = path.join(tmp, 'senpi-only')
+    fs.mkdirSync(path.join(senpiHome, '.senpi'), { recursive: true })
+    expect(connector('omo').detect(senpiHome)).toBe(true)
+    expect(connector('omo').configPath(senpiHome)).toBe(path.join(senpiHome, '.senpi', 'agent', 'mcp.json'))
+
+    const agyOnlyHome = path.join(tmp, 'agy-only')
+    fs.mkdirSync(path.join(agyOnlyHome, '.gemini', 'antigravity'), { recursive: true })
+    fs.mkdirSync(path.join(agyOnlyHome, '.gemini', 'config'), { recursive: true })
+    expect(connector('gemini').detect(agyOnlyHome)).toBe(false)
+    fs.writeFileSync(path.join(agyOnlyHome, '.gemini', 'settings.json'), '{}', 'utf-8')
+    expect(connector('gemini').detect(agyOnlyHome)).toBe(true)
   })
 })

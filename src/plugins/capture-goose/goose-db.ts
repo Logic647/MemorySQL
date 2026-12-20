@@ -1,5 +1,5 @@
 import type { RawMessage, RawSession } from '../../shared/types'
-import { openForeignDb } from '../../main/core/sqlite-ro.ts'
+import { ForeignDbOpenError, openForeignDb } from '../../main/core/sqlite-ro.ts'
 
 /**
  * Goose (Block → aaif-goose/goose,Rust)会话库。2026-11 源码核对
@@ -129,8 +129,9 @@ export function parseGooseSessions(dbPath: string, since?: number): RawSession[]
   let cleanup: () => void
   try {
     ;({ db, cleanup } = openForeignDb(dbPath))
-  } catch {
-    return []
+  } catch (err) {
+    if (err instanceof ForeignDbOpenError && err.reason === 'missing') return []
+    throw err
   }
   try {
     const tables = new Set(
@@ -165,7 +166,7 @@ export function parseGooseSessions(dbPath: string, since?: number): RawSession[]
         updated_at: string | null
       }>
       const keep = new Set(
-        stamps.filter((r) => (secondsOf(r.updated_at) ?? 0) > sinceSec).map((r) => r.id)
+        stamps.filter((r) => (secondsOf(r.updated_at) ?? 0) >= sinceSec).map((r) => r.id)
       )
       sessions = []
       const full = db.prepare(`SELECT ${select} FROM sessions WHERE id = ?`)
@@ -175,7 +176,7 @@ export function parseGooseSessions(dbPath: string, since?: number): RawSession[]
     }
 
     const msgStmt = db.prepare(
-      'SELECT role, content_json, created_timestamp FROM messages WHERE session_id = ? ORDER BY created_timestamp, id'
+      'SELECT role, content_json, created_timestamp FROM messages WHERE session_id = ? ORDER BY created_timestamp, rowid'
     )
 
     const out: RawSession[] = []

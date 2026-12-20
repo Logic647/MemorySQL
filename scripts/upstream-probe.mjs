@@ -105,13 +105,27 @@ function attachDataAt(blackbox) {
   return blackbox
 }
 
-/** 报告要进 git(public 仓库):本机绝对路径必须脱敏,只留 `~` 起的相对位置 */
-function scrubPath(text) {
-  const t = String(text ?? '').replaceAll(os.homedir(), '~')
-  // 整条就是本机绝对路径(G 盘的 Hermes 路径还带空格)→ 整体替换,不能按
-  // 「遇到空格停」切,否则后半截路径照样落进 public 报告
-  if (/^[A-Za-z]:[\\/]/.test(t)) return '<path>'
-  return t.replace(/[A-Za-z]:[\\/][^\s"'`|,;)]*/g, '<path>')
+/**
+ * 报告要进 git(public 仓库):本机绝对路径必须脱敏,只留 `~` 起的相对位置。
+ * 同时兼容 os.homedir() 的 `\` 与 `/` 两种分隔符及大小写差异,并覆盖带空格的盘符路径。
+ */
+export function scrubPath(text, homeDir = os.homedir()) {
+  let t = String(text ?? '')
+  if (homeDir) {
+    const parts = homeDir.replace(/[\\/]+$/, '').split(/[\\/]+/).filter(Boolean)
+    if (parts.length > 0) {
+      const escParts = parts.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      const homeRe = new RegExp(escParts.join('[\\\\/]+'), 'gi')
+      t = t.replace(homeRe, '~')
+    }
+  }
+  t = t.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`|,;():]+/gi, '~')
+  // 整条就是本机绝对路径(G 盘的 Hermes 路径还带空格)→ 整体替换,不能按「遇到空格停」切
+  if (/^[A-Za-z]:[\\/][^"'`|\r\n]*$/.test(t)) return '<path>'
+  return t.replace(
+    /[A-Za-z]:[\\/](?:[^\\/"'`|,;:\r\n]+[\\/])*[^\\/\s"'`|,;():\r\n]+(?: +[A-Za-z0-9._-]+)*/g,
+    '<path>'
+  )
 }
 
 /** 生成 Markdown 报告(进 git,供 review 与追溯) */
@@ -270,25 +284,33 @@ async function report(blackbox) {
   }
 }
 
-const blackbox = attachDataAt(runBlackbox())
-const { day, text } = renderReport(blackbox)
+async function main() {
+  const blackbox = attachDataAt(runBlackbox())
+  const { day, text } = renderReport(blackbox)
 
-const file = path.join(REPORTS, `${day}.md`)
-if (dryRun) {
-  console.log('\n--- (dry-run,未写盘) ---')
-  console.log(text)
-} else {
-  fs.mkdirSync(REPORTS, { recursive: true })
-  fs.writeFileSync(file, text, 'utf-8')
-  log(`报告已写入 ${path.relative(REPO, file)}`)
+  const file = path.join(REPORTS, `${day}.md`)
+  if (dryRun) {
+    console.log('\n--- (dry-run,未写盘) ---')
+    console.log(text)
+  } else {
+    fs.mkdirSync(REPORTS, { recursive: true })
+    fs.writeFileSync(file, text, 'utf-8')
+    log(`报告已写入 ${path.relative(REPO, file)}`)
+  }
+
+  if (!dryRun) await report(blackbox)
+
+  const drift = blackbox.results.filter((r) => r.verdict === 'drift')
+  const broken = blackbox.results.filter((r) => r.verdict === 'checker_error')
+  log(
+    `完成:🔴 ${drift.length} 漂移 · 🟣 ${broken.length} 检查器故障` +
+      (drift.length ? ` —— 见报告,需适配发版` : '')
+  )
+  process.exit(drift.length ? 1 : 0)
 }
 
-if (!dryRun) await report(blackbox)
-
-const drift = blackbox.results.filter((r) => r.verdict === 'drift')
-const broken = blackbox.results.filter((r) => r.verdict === 'checker_error')
-log(
-  `完成:🔴 ${drift.length} 漂移 · 🟣 ${broken.length} 检查器故障` +
-    (drift.length ? ` —— 见报告,需适配发版` : '')
-)
-process.exit(drift.length ? 1 : 0)
+const invokedDirectly =
+  process.argv[1] != null && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (invokedDirectly) {
+  await main()
+}

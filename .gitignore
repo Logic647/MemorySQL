@@ -7,6 +7,9 @@ dist/
 # local knowledge base data — memory.db holds PRIVATE agent sessions and
 # vault/ 是生成文件目录(项目日志/记忆分发/digest);连同 memory.db 属本机数据,不发布
 data/
+*.db
+*.db-wal
+*.db-shm
 
 # editor / agent workspace metadata
 .zcode/
@@ -30,3 +33,6 @@ scripts/upstream-probe.env
 
 # 连接向导/规则写入器的原文件备份
 *.bak-memorysql
+
+# 域名/RDAP 诊断缓存
+.rdap-*.json

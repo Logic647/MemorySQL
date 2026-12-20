@@ -84,7 +84,11 @@ export default createCapturePlugin({
         const art = ompArtifactParent(file)
         if (art) {
           const s = parsePiSessionFile(file, 'omp')
-          return s ? [{ ...s, isSubagent: true, parentExternalId: art.parentId }] : []
+          if (!s) return []
+          const externalId = s.externalId.startsWith(`${art.parentId}:`)
+            ? s.externalId
+            : `${art.parentId}:${s.externalId}`
+          return [{ ...s, externalId, isSubagent: true, parentExternalId: art.parentId }]
         }
         const out = []
         const s = parsePiSessionFile(file, 'omp')

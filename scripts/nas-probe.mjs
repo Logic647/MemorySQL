@@ -325,6 +325,52 @@ function renderReport(data, sponsored, downgraded) {
   return { day, text: L.join('\n') }
 }
 
+/**
+ * 上传云端前的隐私清洗:剥掉本机 home 目录、绝对路径与会话 UUID/rollout 文件名,
+ * 且不传本地 `source` 路径字段(与 dev 探针对齐)。
+ */
+export function scrubNasText(text, homeDir = HOME) {
+  let t = String(text ?? '')
+  if (homeDir) {
+    const parts = homeDir.replace(/[\\/]+$/, '').split(/[\\/]+/).filter(Boolean)
+    if (parts.length > 0) {
+      const escParts = parts.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      const prefix = homeDir.startsWith('/') ? '\\/' : ''
+      const homeRe = new RegExp(prefix + escParts.join('[\\\\/]+'), 'gi')
+      t = t.replace(homeRe, '~')
+    }
+  }
+  t = t.replace(/\/(?:home|Users)\/[^/\s"'`|,;():]+/g, '~')
+  t = t.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`|,;():]+/gi, '~')
+  t = t.replace(
+    /[A-Za-z]:[\\/](?:[^\\/"'`|,;:\r\n]+[\\/])*[^\\/\s"'`|,;():\r\n]+(?: +[A-Za-z0-9._-]+)*/g,
+    '<path>'
+  )
+  t = t.replace(/rollout-[0-9T:-]+-[0-9a-f-]{8,}(\.[A-Za-z0-9._-]+)?/gi, '<session>$1')
+  t = t.replace(
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[A-Za-z0-9._-]+)?/gi,
+    '<uuid>$1'
+  )
+  return t
+}
+
+export function scrubNasProbePayload(data, homeDir = HOME) {
+  const scrubbed = (data?.results ?? []).slice(0, 64).map((r) => ({
+    id: r.id,
+    verdict: r.verdict,
+    version: r.version ?? null,
+    dataAt: r.dataAt ?? null,
+    ...(r.detail != null ? { detail: scrubNasText(r.detail, homeDir).slice(0, 240) } : {}),
+    ...(Array.isArray(r.missingTables) ? { missingTables: r.missingTables } : {}),
+    ...(r.missingColumns && typeof r.missingColumns === 'object' ? { missingColumns: r.missingColumns } : {}),
+    ...(Array.isArray(r.hits) ? { hits: r.hits.slice(0, 10) } : {})
+  }))
+  return {
+    checkedAt: data?.checkedAt ?? new Date().toISOString(),
+    results: scrubbed
+  }
+}
+
 async function report(data) {
   if (!endpoint) {
     log('未设 PROBE_ENDPOINT,跳过云端上报')
@@ -340,8 +386,9 @@ async function report(data) {
     } catch (e) {
       log(`读不到台账,契约指纹留空: ${e?.message ?? e}`)
     }
-    // source:'nas' —— 云端按 agent 合并两源(dev/nas),谁也不能整体覆盖谁
-    const payload = { ...data, ledgerHash: hash, source: 'nas' }
+    // source:'nas' —— 云端按 agent 合并两源(dev/nas),谁也不能整体覆盖谁;
+    // 上传前剥掉本机路径与会话文件名
+    const payload = { ...scrubNasProbePayload(data), ledgerHash: hash, source: 'nas' }
 
     // 同 dev 探针:链路抖动按「重试是正常路径」处理
     const MAX_ATTEMPTS = 4
@@ -395,84 +442,92 @@ async function report(data) {
 
 // ── 主流程 ───────────────────────────────────────────────────────────────────
 
-// 台账/检查器跟随 main:NAS 的契约判定必须与看板服务端同源,否则指纹校验
-// 会报「契约不一致」。github 的 git 链路抖动是常态(见 DEPLOY.md),重试 3 次;
-// 全部失败用本地版本继续 —— 检查不能因链路问题整体罢工,报告里可见。
-for (let i = 1; i <= 3; i++) {
-  const pull = runStep(['git', '-C', REPO, 'pull', '--ff-only'], 120_000)
-  if (pull.ok) {
-    log(`git pull: ${firstLine(pull.out) || '已是最新'}`)
-    break
+async function main() {
+  // 台账/检查器跟随 main:NAS 的契约判定必须与看板服务端同源,否则指纹校验
+  // 会报「契约不一致」。github 的 git 链路抖动是常态(见 DEPLOY.md),重试 3 次;
+  // 全部失败用本地版本继续 —— 检查不能因链路问题整体罢工,报告里可见。
+  for (let i = 1; i <= 3; i++) {
+    const pull = runStep(['git', '-C', REPO, 'pull', '--ff-only'], 120_000)
+    if (pull.ok) {
+      log(`git pull: ${firstLine(pull.out) || '已是最新'}`)
+      break
+    }
+    log(`⚠ git pull 第 ${i}/3 次失败(${pull.out})${i < 3 ? ',6s 后重试' : ' —— 用本地版本继续'}`)
+    if (i < 3) await new Promise((r) => setTimeout(r, 6_000))
   }
-  log(`⚠ git pull 第 ${i}/3 次失败(${pull.out})${i < 3 ? ',6s 后重试' : ' —— 用本地版本继续'}`)
-  if (i < 3) await new Promise((r) => setTimeout(r, 6_000))
-}
 
-const nasState = loadNasState()
-const ledgerRoots = dataRootsFromLedger()
-const sponsored = updateAndSession(ledgerRoots, nasState)
-// versions 已在 updateAndSession 里逐家写入,这里只清掉已不在看守表/台账里的旧条目
-nasState.versions = Object.fromEntries(
-  Object.entries(nasState.versions ?? {}).filter(([id]) => id in sponsored)
-)
-nasState.lastRunAt = new Date().toISOString()
-
-const blackbox = runBlackbox()
-const { results, downgraded } = applyFreshness(blackbox.results, sponsored)
-const data = { ...blackbox, results }
-
-/**
- * lastRun:面板(scripts/nas-panel.mjs)的唯一数据源 —— 每轮结束把「这轮发生了
- * 什么」压成结构化摘要落盘。没有它,面板只能解析 markdown 报告或 SSH 翻日志。
- * 登录态信号 = sessionOk:本轮跑了最小会话(版本变了)记本轮成败;没跑(版本
- * 未变)沿用上轮值 —— 没跑会话就没有新信号,不能把「没测」写成「通过」。
- * upload 由 report() 回填(上报发生在写盘之后)。
- */
-const prevAgents = nasState.lastRun?.agents ?? {}
-nasState.lastRun = {
-  at: nasState.lastRunAt,
-  agents: Object.fromEntries(
-    Object.entries(sponsored).map(([id, s]) => {
-      const ran = s.sessionRan === true
-      return [
-        id,
-        {
-          version: s.version,
-          verdict: results.find((r) => r.id === id)?.verdict ?? null,
-          sessionOk: ran ? !s.sessionError : (prevAgents[id]?.sessionOk ?? null),
-          sessionAt: ran ? nasState.lastRunAt : (prevAgents[id]?.sessionAt ?? null),
-          sessionError: ran && s.sessionError ? s.sessionError : null,
-          dataAt: s.dataAt ?? null
-        }
-      ]
-    })
+  const nasState = loadNasState()
+  const ledgerRoots = dataRootsFromLedger()
+  const sponsored = updateAndSession(ledgerRoots, nasState)
+  // versions 已在 updateAndSession 里逐家写入,这里只清掉已不在看守表/台账里的旧条目
+  nasState.versions = Object.fromEntries(
+    Object.entries(nasState.versions ?? {}).filter(([id]) => id in sponsored)
   )
+  nasState.lastRunAt = new Date().toISOString()
+
+  const blackbox = runBlackbox()
+  const { results, downgraded } = applyFreshness(blackbox.results, sponsored)
+  const data = { ...blackbox, results }
+
+  /**
+   * lastRun:面板(scripts/nas-panel.mjs)的唯一数据源 —— 每轮结束把「这轮发生了
+   * 什么」压成结构化摘要落盘。没有它,面板只能解析 markdown 报告或 SSH 翻日志。
+   * 登录态信号 = sessionOk:本轮跑了最小会话(版本变了)记本轮成败;没跑(版本
+   * 未变)沿用上轮值 —— 没跑会话就没有新信号,不能把「没测」写成「通过」。
+   * upload 由 report() 回填(上报发生在写盘之后)。
+   */
+  const prevAgents = nasState.lastRun?.agents ?? {}
+  nasState.lastRun = {
+    at: nasState.lastRunAt,
+    agents: Object.fromEntries(
+      Object.entries(sponsored).map(([id, s]) => {
+        const ran = s.sessionRan === true
+        return [
+          id,
+          {
+            version: s.version,
+            verdict: results.find((r) => r.id === id)?.verdict ?? null,
+            sessionOk: ran ? !s.sessionError : (prevAgents[id]?.sessionOk ?? null),
+            sessionAt: ran ? nasState.lastRunAt : (prevAgents[id]?.sessionAt ?? null),
+            sessionError: ran && s.sessionError ? s.sessionError : null,
+            dataAt: s.dataAt ?? null
+          }
+        ]
+      })
+    )
+  }
+
+  if (!dryRun) saveNasState({ ...nasState, lastError: null })
+
+  const rep = renderReport(data, sponsored, downgraded)
+  if (dryRun) {
+    console.log('\n--- (dry-run,未写盘未上报) ---')
+    console.log(rep.text)
+  } else {
+    fs.mkdirSync(REPORTS, { recursive: true })
+    const file = path.join(REPORTS, `${rep.day}.md`)
+    fs.writeFileSync(file, rep.text, 'utf-8')
+    log(`报告已写入 ${file}`)
+    // 上报结果回填 lastRun 并再落一次盘 —— 面板要能显示「上报到云端成没成」
+    const upload = await report(data)
+    const st = loadNasState()
+    st.lastRun = nasState.lastRun
+    st.lastRun.upload = { at: new Date().toISOString(), ok: upload.ok, error: upload.error ?? null }
+    saveNasState({ ...st, lastError: null })
+  }
+
+  const drift = results.filter((r) => r.verdict === 'drift')
+  const stale = results.filter((r) => r.verdict === 'stale')
+  log(
+    `完成:🔴 ${drift.length} 漂移 · 🟠 ${stale.length} 数据过期` +
+      (drift.length ? ` —— 需适配发版` : '') +
+      (stale.length ? ` —— 过期家需人工检查登录态` : '')
+  )
+  process.exit(drift.length ? 1 : 0)
 }
 
-if (!dryRun) saveNasState({ ...nasState, lastError: null })
-
-const rep = renderReport(data, sponsored, downgraded)
-if (dryRun) {
-  console.log('\n--- (dry-run,未写盘未上报) ---')
-  console.log(rep.text)
-} else {
-  fs.mkdirSync(REPORTS, { recursive: true })
-  const file = path.join(REPORTS, `${rep.day}.md`)
-  fs.writeFileSync(file, rep.text, 'utf-8')
-  log(`报告已写入 ${file}`)
-  // 上报结果回填 lastRun 并再落一次盘 —— 面板要能显示「上报到云端成没成」
-  const upload = await report(data)
-  const st = loadNasState()
-  st.lastRun = nasState.lastRun
-  st.lastRun.upload = { at: new Date().toISOString(), ok: upload.ok, error: upload.error ?? null }
-  saveNasState({ ...st, lastError: null })
+const invokedDirectly =
+  process.argv[1] != null && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (invokedDirectly) {
+  await main()
 }
-
-const drift = results.filter((r) => r.verdict === 'drift')
-const stale = results.filter((r) => r.verdict === 'stale')
-log(
-  `完成:🔴 ${drift.length} 漂移 · 🟠 ${stale.length} 数据过期` +
-    (drift.length ? ` —— 需适配发版` : '') +
-    (stale.length ? ` —— 过期家需人工检查登录态` : '')
-)
-process.exit(drift.length ? 1 : 0)

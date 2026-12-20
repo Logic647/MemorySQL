@@ -1,5 +1,20 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import type { AppEnv } from './env'
+
+const TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+let tmpSeq = 0
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      /* fallback spin */
+    }
+  }
+}
 
 /**
  * Flat key-value settings persisted to <dataDir>/settings.json.
@@ -8,8 +23,6 @@ import type { AppEnv } from './env'
  */
 export class SettingsStore {
   private data: Record<string, unknown> = {}
-  /** 本进程写过的键:落盘时只让这些键覆盖磁盘,其余键以磁盘现状为准 */
-  private dirty = new Set<string>()
   private env: AppEnv
   /**
    * 配置读取失败时的说明(设置页可展示)。正常首次启动(没有文件)为 null。
@@ -25,12 +38,24 @@ export class SettingsStore {
 
   constructor(env: AppEnv) {
     this.env = env
-    let raw: string
-    try {
-      raw = fs.readFileSync(env.settingsPath, 'utf-8')
-    } catch {
-      return // 首次启动:还没有配置文件
+    let raw: string | null = null
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        raw = fs.readFileSync(env.settingsPath, 'utf-8')
+        break
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code
+        if (code === 'ENOENT') return // 首次启动:还没有配置文件
+        if (code && TRANSIENT_FS_CODES.has(code) && attempt < 2) {
+          sleepSync(10 * (attempt + 1))
+          continue
+        }
+        this.loadError = `settings.json 读取失败: ${err instanceof Error ? err.message : String(err)}`
+        console.error('[settings]', this.loadError)
+        return
+      }
     }
+    if (raw === null) return
     // BOM 不是 JSON 的一部分;剥掉再解析,其余内容照常生效
     const text = raw.replace(/^\uFEFF/, '')
     try {
@@ -63,37 +88,73 @@ export class SettingsStore {
     return defaultValue
   }
 
-  /** 读磁盘现状;文件不存在/解析失败返回 null(交给调用方空对象起步) */
-  private readDisk(): Record<string, unknown> | null {
-    try {
-      const raw = fs.readFileSync(this.env.settingsPath, 'utf-8').replace(/^\uFEFF/, '')
-      const parsed: unknown = JSON.parse(raw)
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null
-    } catch {
-      return null
+  /**
+   * 读磁盘最新状态:
+   * - ENOENT(文件不存在)→ 返回 `{}`
+   * - EPERM / EBUSY / EACCES 或半写瞬态错误 → 短暂重试最多 3 次
+   * - 文件存在但仍读取/解析失败 → 回退到 `{ ...this.data }`,绝不返回 `{}` 把已有 API key / deviceId 洗空
+   */
+  private readDisk(): Record<string, unknown> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let raw: string
+      try {
+        raw = fs.readFileSync(this.env.settingsPath, 'utf-8')
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code
+        if (code === 'ENOENT') return {}
+        if (code && TRANSIENT_FS_CODES.has(code) && attempt < 2) {
+          sleepSync(10 * (attempt + 1))
+          continue
+        }
+        return { ...this.data }
+      }
+      try {
+        const parsed: unknown = JSON.parse(raw.replace(/^\uFEFF/, ''))
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ...(parsed as Record<string, unknown>) }
+        }
+      } catch {
+        if (attempt < 2) {
+          sleepSync(10 * (attempt + 1))
+          continue
+        }
+      }
+      return fs.existsSync(this.env.settingsPath) ? { ...this.data } : {}
     }
+    return { ...this.data }
   }
 
   set(key: string, value: unknown): void {
-    // read-modify-write:多个进程(无头 import:scan 与 GUI)会同时写这份文件。
-    // 过去每次 set 都用**启动时的旧快照**整份覆盖,另一个进程刚改的键被静默还原
-    // (GUI 改的插件开关/LLM key 消失,或水位被回退导致下次全量重扫)。
-    const base = this.readDisk() ?? {}
+    // 每次写入只以最新磁盘状态为基准更新当前 key(per-key LWW),不再永久重放历史 dirty 集合,
+    // 避免 GUI 稍后写无关设置时把无头 --scan/--sync 刚推进的水位回退成旧值。
+    const base = this.readDisk()
     base[key] = value
-    this.dirty.add(key)
-    // 本进程之前写过的键也要保住(它们可能还没被别的进程读到)
-    for (const k of this.dirty) {
-      if (k !== key) base[k] = this.data[k]
-    }
     this.data = base
-    // atomic-ish write: temp file + rename, so a crash mid-write can't
-    // wipe the whole settings file. 临时名带 pid+时间戳:两个进程用同一个
-    // `.tmp` 时,一个已经把 tmp rename 走,另一个 rename 会 ENOENT。
-    const tmp = `${this.env.settingsPath}.${process.pid}.${Date.now()}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify(base, null, 2), 'utf-8')
-    fs.renameSync(tmp, this.env.settingsPath)
+
+    fs.mkdirSync(path.dirname(this.env.settingsPath), { recursive: true })
+    const tmp = `${this.env.settingsPath}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(base, null, 2), 'utf-8')
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          fs.renameSync(tmp, this.env.settingsPath)
+          break
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code
+          if (code && TRANSIENT_FS_CODES.has(code) && attempt < 2) {
+            sleepSync(10 * (attempt + 1))
+            continue
+          }
+          throw err
+        }
+      }
+    } finally {
+      try {
+        if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true })
+      } catch {
+        /* ignore tmp cleanup error */
+      }
+    }
   }
 
   all(): Record<string, unknown> {

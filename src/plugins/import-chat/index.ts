@@ -96,7 +96,29 @@ export function parseConversation(text: string): RawMessage[] {
 
   const messages: RawMessage[] = []
   let current: { role: 'user' | 'assistant'; lines: string[] } | null = null
+  let inFence: { char: '`' | '~'; len: number } | null = null
   for (const line of trimmed.split('\n')) {
+    const trimmedStart = line.trimStart()
+    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmedStart)
+    if (inFence) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === inFence.char &&
+        fenceMatch[1].length >= inFence.len &&
+        fenceMatch[2].trim() === ''
+      ) {
+        inFence = null
+      }
+      if (!current) current = { role: 'user', lines: [] }
+      current.lines.push(line)
+      continue
+    }
+    if (fenceMatch && (fenceMatch[1][0] !== '`' || !fenceMatch[2].includes('`'))) {
+      inFence = { char: fenceMatch[1][0] as '`' | '~', len: fenceMatch[1].length }
+      if (!current) current = { role: 'user', lines: [] }
+      current.lines.push(line)
+      continue
+    }
     const marker = splitRoleLine(line)
     if (marker) {
       if (current && current.lines.join('').trim()) {
@@ -133,23 +155,39 @@ const plugin: MemorySQLPlugin = {
       const messages = parseConversation(text)
       if (messages.length === 0) throw new Error('没有识别到任何对话内容')
 
-      // content-hash externalId: same paste re-imported is a no-op (ingest skips)
+      // content-hash externalId: same paste re-imported is a no-op (ingest skips).
+      // 若库里已有同一 externalId,沿用其原 started_at/ended_at(否则每次导入的 Date.now()
+      // 都会触发 ended_at 单调刷新而变成 updated=1),并在 skipped 时回填已有 sessionId。
       const externalId = `imported:${crypto.createHash('sha256').update(text.trim()).digest('hex').slice(0, 16)}`
+      const existing = ctx.db.sqlite
+        .prepare('SELECT id, started_at, ended_at FROM sessions WHERE agent_type = ? AND external_id = ? AND deleted = 0')
+        .get('imported', externalId) as
+        | { id: number; started_at: number | null; ended_at: number | null }
+        | undefined
       const nowSec = Math.floor(Date.now() / 1000)
       const session: RawSession = {
         externalId,
         agentType: 'imported',
-        startedAt: nowSec,
-        endedAt: nowSec,
+        startedAt: existing?.started_at ?? nowSec,
+        endedAt: existing?.ended_at ?? nowSec,
         title: typeof title === 'string' && title.trim() ? title.trim() : undefined,
         messages,
         rawPath: typeof source === 'string' && source.trim() ? `paste:${source.trim()}` : 'paste'
       }
       const ingest = ctx.services.use<IngestService>('ingest')
       const res = await ingest.ingestSessions([session])
+      const sessionId =
+        res.sessionIds[0] ??
+        existing?.id ??
+        (
+          ctx.db.sqlite
+            .prepare('SELECT id FROM sessions WHERE agent_type = ? AND external_id = ?')
+            .get('imported', externalId) as { id: number } | undefined
+        )?.id ??
+        null
       ctx.log.info(`import ok: ${messages.length} messages, ${res.imported + res.updated} written`)
       return {
-        sessionId: res.sessionIds[0] ?? null,
+        sessionId,
         messages: messages.length,
         imported: res.imported + res.updated,
         skipped: res.skipped

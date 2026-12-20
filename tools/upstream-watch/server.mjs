@@ -22,9 +22,9 @@ import { fileURLToPath } from 'node:url'
 import { fetchUpstream } from './fetch.mjs'
 import { evaluate, llmEnhance } from './evaluate.mjs'
 import { summarize } from './summarize.mjs'
-import { ledgerFingerprint, compareFingerprints } from './fingerprint.mjs'
+import { ledgerFingerprint } from './fingerprint.mjs'
 import { mapLimit } from './map-limit.mjs'
-import { mergeProbes } from './merge-probes.mjs'
+import { mergeProbes, computeSourcesAgreement } from './merge-probes.mjs'
 import { probeHealthView } from './probe-health.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -67,9 +67,9 @@ function currentLedgerHash() {
   }
 }
 
-/** 探针上报的指纹 vs 本机指纹。三态,见 compareFingerprints 的说明。 */
+/** 所有非空探针源上报的指纹 vs 本机指纹:任一活跃源不一致即报 mismatch。 */
 function ledgerAgreement() {
-  return compareFingerprints(currentLedgerHash(), state.probe?.ledgerHash ?? null)
+  return computeSourcesAgreement(currentLedgerHash(), state.probeSources, state.probe?.ledgerHash ?? null)
 }
 
 function loadLedger() {
@@ -267,10 +267,10 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(ab, bb)
 }
 
-function auth(req, res) {
+function auth(req, res, url) {
   if (!TOKEN) return true
   const h = req.headers.authorization ?? ''
-  const q = req.url.includes('token=') ? new URL(req.url, 'http://x').searchParams.get('token') : ''
+  const q = url.searchParams.get('token') ?? ''
   if (safeEqual(h, `Bearer ${TOKEN}`) || safeEqual(q, TOKEN)) return true
   res.writeHead(401, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify({ error: 'unauthorized' }))
@@ -280,6 +280,74 @@ function auth(req, res) {
 function json(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
   res.end(JSON.stringify(obj))
+}
+
+const MAX_BODY_BYTES = 512 * 1024
+
+/** 读取 POST JSON 请求体,硬限 512KB 防打爆内存(超限回 413)。 */
+function readBody(req, res, onBody) {
+  let bytes = 0
+  const chunks = []
+  let tooLarge = false
+  let done = false
+  let killTimer = null
+  const reply413 = (closeNow = false) => {
+    if (done) return
+    done = true
+    if (killTimer) clearTimeout(killTimer)
+    if (!res.headersSent) {
+      res.writeHead(413, {
+        'Content-Type': 'application/json; charset=utf-8',
+        ...(closeNow ? { Connection: 'close' } : {})
+      })
+      res.end(JSON.stringify({ error: 'payload too large' }))
+    }
+    if (closeNow) {
+      res.once('finish', () => setTimeout(() => { if (!req.destroyed) req.destroy() }, 50).unref())
+    }
+  }
+  const markTooLarge = () => {
+    if (tooLarge) return
+    tooLarge = true
+    chunks.length = 0
+    killTimer = setTimeout(() => reply413(true), 2000)
+    killTimer.unref?.()
+  }
+  const declared = Number(req.headers['content-length'])
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    if (declared > MAX_BODY_BYTES * 8) {
+      reply413(true)
+      return
+    }
+    markTooLarge()
+  }
+  req.on('data', (c) => {
+    bytes += c.length
+    if (bytes > MAX_BODY_BYTES * 8) {
+      reply413(true)
+      if (!req.destroyed) req.destroy()
+      return
+    }
+    if (tooLarge || bytes > MAX_BODY_BYTES) {
+      markTooLarge()
+      return
+    }
+    chunks.push(c)
+  })
+  req.on('end', () => {
+    if (killTimer) clearTimeout(killTimer)
+    if (done) return
+    if (tooLarge) {
+      reply413(false)
+      return
+    }
+    done = true
+    onBody(Buffer.concat(chunks).toString('utf-8'))
+  })
+  req.on('error', () => {
+    if (killTimer) clearTimeout(killTimer)
+    done = true
+  })
 }
 
 /* ── /updates/*:electron-updater 更新源镜像 ────────────────────────────────
@@ -367,8 +435,13 @@ async function serveUpdateAsset(req, res, name) {
 }
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://x')
-  if (!auth(req, res)) return
+  let url
+  try {
+    url = new URL(req.url, 'http://x')
+  } catch {
+    return json(res, 400, { error: 'bad url' })
+  }
+  if (!auth(req, res, url)) return
 
   if (url.pathname.startsWith('/updates/')) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'GET only' })
@@ -402,9 +475,7 @@ const server = http.createServer((req, res) => {
    * 合并进 state.probe,看板据此显示双栏(白盒 / 黑盒)。
    */
   if (url.pathname === '/api/probe' && req.method === 'POST') {
-    let body = ''
-    req.on('data', (c) => (body += c))
-    req.on('end', () => {
+    readBody(req, res, (body) => {
       try {
         const data = JSON.parse(body || '{}')
         if (!Array.isArray(data.results)) return json(res, 400, { error: 'bad payload' })
@@ -481,9 +552,7 @@ const server = http.createServer((req, res) => {
 
   // 闭源 agent:手动粘贴 changelog,让「无法评估」变成「可评估」
   if (url.pathname === '/api/manual' && req.method === 'POST') {
-    let body = ''
-    req.on('data', (c) => (body += c))
-    req.on('end', () => {
+    readBody(req, res, (body) => {
       try {
         const { agentId, notes } = JSON.parse(body || '{}')
         const { agents } = loadLedger()

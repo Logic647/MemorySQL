@@ -84,9 +84,15 @@ function contentToRaw(content: unknown, role: 'user' | 'assistant', ts: number |
 
 /** 解析一个 minimax 会话目录 */
 export function parseMinimaxSessionDir(dir: string): RawSession | null {
-  const jsonls = fs
-    .readdirSync(dir)
+  let allFiles: string[]
+  try {
+    allFiles = fs.readdirSync(dir)
+  } catch {
+    return null
+  }
+  const jsonls = allFiles
     .filter((f) => f === 'messages.jsonl' || /^messages.*\.jsonl$/.test(f))
+    .sort()
   if (jsonls.length === 0) return null
   const messages: RawMessage[] = []
   const seen = new Set<string>()
@@ -129,7 +135,7 @@ export function parseMinimaxSessionDir(dir: string): RawSession | null {
   // 元数据兜底:目录内的其他 *.json(meta/session 信息)探测 title/cwd
   let title: string | undefined
   let cwd: string | undefined
-  for (const f of fs.readdirSync(dir)) {
+  for (const f of allFiles) {
     if (!f.endsWith('.json') || f === 'history-catalog.json' || f.startsWith('messages')) continue
     try {
       const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf-8')) as Record<string, unknown>

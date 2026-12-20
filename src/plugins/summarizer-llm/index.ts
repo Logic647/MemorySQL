@@ -77,30 +77,56 @@ export class LlmTruncatedError extends Error {
   }
 }
 
+function coerceContent(raw: unknown): string {
+  if (typeof raw === 'string') return raw
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => {
+        if (typeof item === 'string') return item
+        if (item && typeof item === 'object') {
+          const rec = item as { type?: unknown; text?: unknown }
+          if (rec.type === 'thinking' || rec.type === 'reasoning') return ''
+          return typeof rec.text === 'string' ? rec.text : ''
+        }
+        return ''
+      })
+      .join('')
+  }
+  return ''
+}
+
+/** 剥离推理模型混入正文的 `<think>...</think>`(以及被上限截在半路的未闭合 `<think>...`)。 */
+export function stripThinkBlocks(raw: string): string {
+  if (!/<think\b/i.test(raw)) return raw
+  let s = raw.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '')
+  const unclosed = s.search(/<think\b[^>]*>/i)
+  if (unclosed >= 0) s = s.slice(0, unclosed)
+  return s.trimStart()
+}
+
 /** 从三家响应里取正文与「是否被上限截断」(纯函数,各家字段由单测锁定)。 */
 export function readLlmReply(
   provider: LlmProviderId,
   data: Record<string, unknown>
 ): { text: string; truncated: boolean } {
   if (provider === 'anthropic') {
-    const content = data.content as Array<{ type: string; text?: string }> | undefined
     return {
-      text: content?.map((c) => c.text ?? '').join('') ?? '',
+      text: stripThinkBlocks(coerceContent(data.content)),
       truncated: data.stop_reason === 'max_tokens'
     }
   }
   if (provider === 'ollama') {
-    const message = data.message as { content?: string } | undefined
+    const message = data.message as { content?: unknown } | undefined
     return {
-      text: message?.content ?? '',
+      text: stripThinkBlocks(coerceContent(message?.content)),
       truncated: String(data.done_reason ?? '').toLowerCase() === 'length'
     }
   }
   const choices = data.choices as
-    | Array<{ message?: { content?: string }; finish_reason?: string }>
+    | Array<{ message?: { content?: unknown }; finish_reason?: string }>
     | undefined
   return {
-    text: choices?.[0]?.message?.content ?? '',
+    text: stripThinkBlocks(coerceContent(choices?.[0]?.message?.content)),
     truncated: String(choices?.[0]?.finish_reason ?? '').toLowerCase() === 'length'
   }
 }
@@ -127,21 +153,79 @@ export function buildTranscript(messages: RawMessage[]): string {
   return parts.join('\n')
 }
 
-/** Tolerant parser: strict JSON preferred, line-heuristic fallback. */
-export function parseLlmResponse(text: string): { title: string; summary: string } | null {
-  const cleaned = text.replace(/```json|```/g, '').trim()
+function balancedBraceEnd(s: string, start: number): number {
+  let depth = 0
+  let inStr = false
+  let esc = false
+  for (let i = start; i < s.length; i++) {
+    const c = s[i]
+    if (esc) {
+      esc = false
+      continue
+    }
+    if (c === '\\') {
+      esc = true
+      continue
+    }
+    if (c === '"') {
+      inStr = !inStr
+      continue
+    }
+    if (inStr) continue
+    if (c === '{') depth++
+    else if (c === '}') {
+      depth--
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+function tryParseSummaryJson(raw: string): { title: string; summary: string } | null {
   try {
-    const parsed = JSON.parse(cleaned) as { title?: unknown; summary?: unknown }
-    if (typeof parsed.title === 'string' && parsed.title.trim()) {
-      return { title: parsed.title.trim().slice(0, 80), summary: String(parsed.summary ?? '').slice(0, 600) }
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === 'object') {
+      const rec = parsed as { title?: unknown; summary?: unknown }
+      if (typeof rec.title === 'string' && rec.title.trim()) {
+        return {
+          title: rec.title.trim().slice(0, 80),
+          summary: String(rec.summary ?? '').slice(0, 600)
+        }
+      }
     }
   } catch {
-    // fall through to line parsing
+    /* fall through */
   }
-  const lines = cleaned.split('\n').map((l) => l.trim()).filter(Boolean)
-  const title = lines.find((l) => l.length >= 4 && !l.startsWith('{'))
-  if (!title) return null
-  return { title: title.replace(/^["']|["']$/g, '').slice(0, 80), summary: lines.slice(1).join('\n').slice(0, 600) }
+  return null
+}
+
+/** Tolerant parser: strict JSON / balanced `{...}` preferred, line-heuristic fallback. */
+export function parseLlmResponse(text: string): { title: string; summary: string } | null {
+  const cleaned = stripThinkBlocks(text).replace(/```json|```/gi, '').trim()
+  if (!cleaned) return null
+  const direct = tryParseSummaryJson(cleaned)
+  if (direct) return direct
+  for (let i = 0; i < cleaned.length; i++) {
+    if (cleaned[i] !== '{') continue
+    const end = balancedBraceEnd(cleaned, i)
+    if (end < 0) break
+    const hit = tryParseSummaryJson(cleaned.slice(i, end + 1))
+    if (hit) return hit
+    i = end
+  }
+  const isIgnoredLine = (l: string): boolean =>
+    /^<\/?think\b/i.test(l) || /^[{[\]},"]/.test(l) || l.includes('":')
+  const lines = cleaned
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !isIgnoredLine(l))
+  const titleIdx = lines.findIndex((l) => l.length >= 4)
+  if (titleIdx < 0) return null
+  const title = lines[titleIdx]
+  return {
+    title: title.replace(/^["']|["']$/g, '').slice(0, 80),
+    summary: lines.slice(titleIdx + 1).join('\n').slice(0, 600)
+  }
 }
 
 /**
@@ -167,20 +251,23 @@ export function openaiCompatRequest(
     headers.Authorization = `Bearer ${key}`
     headers['api-key'] = key
   }
+  const effort = normalizeReasoningEffort(cfg.reasoningEffort)
   const body: Record<string, unknown> = {
     model: cfg.openaiModel,
     messages: [
       { role: 'system', content: system },
       { role: 'user', content: transcript }
     ],
-    temperature: 0.2,
     max_tokens: maxTokens
+  }
+  // OpenAI o 系列 / gpt-5 在开启推理时拒绝非默认 temperature(直接 400)
+  if (!effort || effort === 'none') {
+    body.temperature = 0.2
   }
   if ((presetById(cfg.preset)?.tokens ?? 'max_tokens') === 'both') {
     body.max_completion_tokens = maxTokens
   }
   // 推理强度:只在用户显式填了合法值时发送(不填就不带这个字段)
-  const effort = normalizeReasoningEffort(cfg.reasoningEffort)
   if (effort) body.reasoning_effort = effort
   return {
     url: `${cfg.openaiBaseUrl.replace(/\/$/, '')}/chat/completions`,
@@ -206,6 +293,62 @@ export function isLlmReady(cfg: LlmConfig): boolean {
   if (cfg.provider === 'openai') return isOpenaiReady(cfg)
   if (cfg.provider === 'anthropic') return cfg.anthropicKey.trim().length > 0
   return cfg.ollamaUrl.trim().length > 0
+}
+
+/**
+ * 把 UI 传入的未保存草稿字段合并到已保存配置上(测试连接 / 拉模型列表共用)。
+ * 掩码 Key(`••••••••`)与非法枚举值自动跳过,不会污染内存副本。
+ */
+export function applyDraftPatch(base: LlmConfig, payload: unknown): LlmConfig {
+  const cfg: LlmConfig = { ...base }
+  if (!payload || typeof payload !== 'object') return cfg
+  const patch = payload as Partial<LlmConfig>
+  const masked = (k: string): boolean => k.endsWith('Key')
+  for (const key of Object.keys(LLM_DEFAULTS) as Array<keyof LlmConfig>) {
+    const v = patch[key]
+    if (typeof v !== 'string' || (masked(key) && v.startsWith('•'))) continue
+    if (key === 'provider' && !['none', 'openai', 'anthropic', 'ollama'].includes(v)) continue
+    if (key === 'preset' && !LLM_PRESET_IDS.includes(v) && v !== '') continue
+    ;(cfg as unknown as Record<string, string>)[key] = v
+  }
+  return cfg
+}
+
+function adaptOpenai400Body(
+  body: Record<string, unknown>,
+  errText: string,
+  maxTokens: number
+): boolean {
+  let adapted = false
+  if (/reasoning_effort/i.test(errText) && 'reasoning_effort' in body) {
+    delete body.reasoning_effort
+    adapted = true
+  }
+  if (/max_(?:completion_)?tokens/i.test(errText)) {
+    const hasMax = 'max_tokens' in body
+    const hasComp = 'max_completion_tokens' in body
+    if (hasMax && hasComp) {
+      if (/['"`]?max_tokens['"`]?\s+is\s+not\s+supported/i.test(errText)) {
+        delete body.max_tokens
+      } else {
+        delete body.max_completion_tokens
+      }
+      adapted = true
+    } else if (hasMax) {
+      delete body.max_tokens
+      body.max_completion_tokens = maxTokens
+      adapted = true
+    } else if (hasComp) {
+      delete body.max_completion_tokens
+      body.max_tokens = maxTokens
+      adapted = true
+    }
+  }
+  if (/\btemperature\b/i.test(errText) && 'temperature' in body) {
+    delete body.temperature
+    adapted = true
+  }
+  return adapted
 }
 
 async function callLlm(
@@ -261,12 +404,25 @@ async function callLlm(
         options: { temperature: 0.2, num_predict: maxTokens }
       }
     }
-    const res = await fetch(url, {
+    let res = await fetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
       signal: controller.signal
     })
+    if (!res.ok && cfg.provider === 'openai' && res.status === 400) {
+      const errText = await res.text()
+      if (adaptOpenai400Body(body as Record<string, unknown>, errText, maxTokens)) {
+        res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal
+        })
+      } else {
+        throw new Error(`LLM HTTP ${res.status}: ${errText.slice(0, 200)}`)
+      }
+    }
     if (!res.ok) throw new Error(`LLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
     const data = (await res.json()) as Record<string, unknown>
     const reply = readLlmReply(cfg.provider, data)
@@ -350,17 +506,7 @@ const plugin: MemorySQLPlugin = {
     // 真发一次补全的连通性自检 —— listModels 只证明鉴权通过,不证明模型能用。
     // 接受可选的未保存配置(UI 直接测界面当前值,不落盘;掩码 Key 会被跳过)。
     ctx.ipc.handle('testConnection', async (payload) => {
-      const cfg = getConfig()
-      const patch = (payload ?? {}) as Partial<LlmConfig>
-      const masked = (k: string): boolean => k.endsWith('Key')
-      for (const key of Object.keys(LLM_DEFAULTS) as Array<keyof LlmConfig>) {
-        const v = patch[key]
-        if (typeof v !== 'string' || (masked(key) && v.startsWith('•'))) continue
-        if (key === 'provider' && !['none', 'openai', 'anthropic', 'ollama'].includes(v)) continue
-        if (key === 'preset' && !LLM_PRESET_IDS.includes(v) && v !== '') continue
-        // 全部字段都是 string,经 Record 视图写入以通过 keyof 的索引赋值检查
-        ;(cfg as unknown as Record<string, string>)[key] = v
-      }
+      const cfg = applyDraftPatch(getConfig(), payload)
       if (cfg.provider === 'none') return { ok: false as const, message: '请先选择 LLM 引擎' }
       if (!isLlmReady(cfg)) return { ok: false as const, message: '配置不完整(缺 API Key 或 Base URL)' }
       const t0 = Date.now()
@@ -393,18 +539,25 @@ const plugin: MemorySQLPlugin = {
       }
     })
 
-    // fetch available models from the configured provider
-    ctx.ipc.handle('listModels', async () => {
-      const cfg = getConfig()
+    // fetch available models from the configured (or draft) provider
+    ctx.ipc.handle('listModels', async (payload) => {
+      const cfg = applyDraftPatch(getConfig(), payload)
       try {
         if (cfg.provider === 'none') return { ok: false as const, message: '请先选择 LLM 引擎' }
+        if (!isLlmReady(cfg)) return { ok: false as const, message: '配置不完整(缺 API Key 或 Base URL)' }
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), 15_000)
         let models: string[]
         try {
           if (cfg.provider === 'openai') {
+            const key = cfg.openaiKey.trim()
+            const headers: Record<string, string> = {}
+            if (key) {
+              headers.Authorization = `Bearer ${key}`
+              headers['api-key'] = key
+            }
             const res = await fetch(`${cfg.openaiBaseUrl.replace(/\/$/, '')}/models`, {
-              headers: { Authorization: `Bearer ${cfg.openaiKey}` },
+              headers,
               signal: controller.signal
             })
             if (!res.ok) throw new Error(`HTTP ${res.status}`)

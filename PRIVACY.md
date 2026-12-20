@@ -19,7 +19,7 @@ MemorySQL 会在你的电脑上**明文保存**你与所有 AI agent 的完整�
 
 ## 1. 会摄入并明文保存什么
 
-MemorySQL 自动监听本机已安装的 AI agent(Codex、ZCode、Claude Code、Gemini CLI、Cursor、OpenCode、
+MemorySQL 自动监听本机已安装的 25 家 AI agent(Codex、ZCode、Claude Code、Gemini CLI、Google Antigravity、Cursor、OpenCode、
 Hermes、Qwen Code、Kimi CLI、CodeBuddy、WorkBuddy、Qoder 等),把它们产生的数据写入本地数据库
 (`%APPDATA%/memorysql/data/memory.db`)与生成文件目录。以下内容全部是**明文**:
 
@@ -53,10 +53,12 @@ Hermes、Qwen Code、Kimi CLI、CodeBuddy、WorkBuddy、Qoder 等),把它们产�
 | | 相对 dataDir 的路径 |
 |---|---|
 | 数据库 | `memory.db` |
-| 生成文件(项目日志 / 记忆分发) | `vault/` |
+| 生成文件(项目日志 / 记忆分发 / 滚动总结) | `vault/` |
 | 设置 | `settings.json` |
-| 外部插件(用户自装,可执行 JS) | `plugins/` |
-| 语义检索原生组件缓存(可选,约 20MB) | `native-runtime/` |
+| 归档备份目录(默认位置,可自定义) | `backups/` |
+| 外部插件(用户自装,单文件 CJS `main.js`) | `plugins/` |
+| 语义检索原生组件缓存(可选,首次启用按需下载约 20MB) | `native-runtime/` |
+| 本地语义模型缓存(可选,首次启用按需下载约 100MB) | `fastembed-cache/` |
 
 这是一个**可整体搬迁**的目录 —— 复制整个 `data\` 即可带走全部数据。
 卸载**不会**自动删除它(需你手动清理),因为它们是你的数据。
@@ -76,7 +78,7 @@ Hermes、Qwen Code、Kimi CLI、CodeBuddy、WorkBuddy、Qoder 等),把它们产�
 | **项目记忆自动整理(随项目总结)** | 最新项目总结 + 已有全局/项目记忆条目(先脱敏,构成见 3.1) | 同上:当前 LLM 引擎;未配置 LLM 时不执行,现有记忆不变 |
 | **检查更新** | 一份版本清单请求(`latest.yml`)与一次 `api.github.com` 的版本查询(每次检查都会发;官网不可达时清单改从 GitHub 取) | `memorysql.top`(清单,见 3.2)、`api.github.com` / `github.com` |
 | **首次启用语义检索** | 下载约 20MB 推理组件 zip 与约 100MB 模型 | `github.com` Releases(组件)与 `huggingface.co`(模型);下载内容进入数据目录,不回传任何数据 |
-| **MCP 连接** | 本机 stdio 进程启动 | 无网络 |
+| **MCP 连接** | 本机 HTTP(`127.0.0.1`) / stdio 桥(`mcp-bridge.mjs`) | 无网络(仅本机回环) |
 
 LLM 引擎(供会话摘要、项目总结、记忆精炼共用)支持预设与自定义:**智谱 GLM、
 SiliconFlow、DeepSeek、小米 MiMo、本地反代(如 OpenCode Zen 的反代网关)、

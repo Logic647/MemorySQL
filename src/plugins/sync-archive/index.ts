@@ -5,6 +5,7 @@ import { app, dialog } from 'electron'
 import Database from 'better-sqlite3'
 import AdmZip from 'adm-zip'
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
+import { withinRoot } from '../../main/core/safe-path'
 
 /**
  * Knowledge-base portability. The data dir (db + vault) is self-contained:
@@ -13,6 +14,24 @@ import type { MemorySQLPlugin } from '../../main/core/plugin-host'
  * surgery), then relaunch.
  */
 const MARKER = '.import-pending.json'
+
+function isSecretSettingKey(k: string): boolean {
+  return (
+    /(?:api[_-]?key|(?:openai|anthropic)key|token|secret|password)$/i.test(k) &&
+    !/hotkey$/i.test(k)
+  )
+}
+
+export function scrubArchiveSettings(obj: Record<string, unknown>): void {
+  for (const k of Object.keys(obj)) {
+    const val = obj[k]
+    if (isSecretSettingKey(k) && typeof val === 'string' && val) {
+      obj[k] = '[REDACTED]'
+    } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+      scrubArchiveSettings(val as Record<string, unknown>)
+    }
+  }
+}
 
 const plugin: MemorySQLPlugin = {
   manifest: {
@@ -60,14 +79,9 @@ const plugin: MemorySQLPlugin = {
           // the archive is meant for migration/sharing — API keys never leave
           // the machine (iron rule 2). Import keeps existing keys (summarizer-llm
           // already ignores empty/masked values), so redacting here is safe.
-          const settings = JSON.parse(fs.readFileSync(ctx.env.settingsPath, 'utf-8')) as Record<string, unknown>
-          const scrub = (obj: Record<string, unknown>): void => {
-            for (const k of Object.keys(obj)) {
-              if (/key$/i.test(k) && typeof obj[k] === 'string' && obj[k]) obj[k] = '[REDACTED]'
-              else if (obj[k] && typeof obj[k] === 'object') scrub(obj[k] as Record<string, unknown>)
-            }
-          }
-          scrub(settings)
+          const raw = fs.readFileSync(ctx.env.settingsPath, 'utf-8').replace(/^\uFEFF/, '')
+          const settings = JSON.parse(raw) as Record<string, unknown>
+          scrubArchiveSettings(settings)
           zip.addFile('settings.json', Buffer.from(JSON.stringify(settings, null, 2), 'utf-8'))
         }
         if (fs.existsSync(ctx.env.vaultDir)) zip.addLocalFolder(ctx.env.vaultDir, 'vault')
@@ -113,8 +127,9 @@ const plugin: MemorySQLPlugin = {
       // validate before touching anything live
       const checkDb = path.join(staging, `.import-check-${Date.now()}.db`)
       fs.writeFileSync(checkDb, dbEntry.getData())
-      const check = new Database(checkDb, { readonly: true, fileMustExist: true })
+      let check: Database.Database | null = null
       try {
+        check = new Database(checkDb, { readonly: true, fileMustExist: true })
         const n = (
           check
             .prepare(
@@ -125,28 +140,56 @@ const plugin: MemorySQLPlugin = {
         if (n < 3) throw new Error('不是 MemorySQL 数据库(缺核心表)')
       } catch (err) {
         // 校验失败:关库、别把半个 staging 留在数据目录里
-        try { check.close() } catch { /* 已关 */ }
+        try {
+          check?.close()
+        } catch {
+          /* 已关 */
+        }
         fs.rmSync(staging, { recursive: true, force: true })
         throw err
       }
       check.close()
 
-      // 同目录 rename:同设备,保持原子性
-      fs.renameSync(checkDb, path.join(staging, 'memory.db'))
-      const settingsEntry = zip.getEntry('settings.json')
-      if (settingsEntry) fs.writeFileSync(path.join(staging, 'settings.json'), settingsEntry.getData())
-      for (const entry of zip.getEntries()) {
-        if (entry.entryName.startsWith('vault/') && !entry.isDirectory) {
-          zip.extractEntryTo(entry, staging, true, true)
+      try {
+        // 同目录 rename:同设备,保持原子性
+        fs.renameSync(checkDb, path.join(staging, 'memory.db'))
+        const settingsEntry = zip.getEntry('settings.json')
+        if (settingsEntry) {
+          fs.writeFileSync(path.join(staging, 'settings.json'), settingsEntry.getData())
         }
+        const stagedVaultRoot = path.join(staging, 'vault')
+        for (const entry of zip.getEntries()) {
+          if (entry.isDirectory) continue
+          const rawName = entry.entryName.replace(/\\/g, '/')
+          if (!rawName.startsWith('vault/')) continue
+          if (rawName.includes('\0')) {
+            throw new Error(`归档路径包含非法字符: ${entry.entryName}`)
+          }
+          const rel = path.posix.normalize(rawName)
+          if (!rel.startsWith('vault/') || rel.startsWith('vault/..') || rel === 'vault') {
+            throw new Error(`归档文件路径越界: ${entry.entryName}`)
+          }
+          const dest = withinRoot(stagedVaultRoot, path.join(staging, rel), '归档文件')
+          fs.mkdirSync(path.dirname(dest), { recursive: true })
+          fs.writeFileSync(dest, entry.getData())
+        }
+        fs.writeFileSync(
+          path.join(ctx.env.dataDir, MARKER),
+          JSON.stringify({ stagingDir: staging, from: archivePath }),
+          'utf-8'
+        )
+      } catch (err) {
+        fs.rmSync(staging, { recursive: true, force: true })
+        throw err
       }
-      fs.writeFileSync(
-        path.join(ctx.env.dataDir, MARKER),
-        JSON.stringify({ stagingDir: staging, from: archivePath }),
-        'utf-8'
-      )
 
       ctx.log.info(`import staged from ${archivePath} — relaunching`)
+      try {
+        if (ctx.db.close) ctx.db.close()
+        else ctx.db.sqlite?.close()
+      } catch {
+        /* ignore */
+      }
       app.relaunch()
       app.exit(0)
       return { relaunched: true }

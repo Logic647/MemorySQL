@@ -18,22 +18,43 @@ interface Pending {
   reject: (err: Error) => void
 }
 
+export interface EmbedClientInit {
+  dataDir: string
+  cacheDir: string
+  /** 测试替身注入点;生产默认起真实 worker_threads */
+  workerFactory?: (opts: { workerData: { dataDir: string; cacheDir: string } }) => Worker
+}
+
+interface WorkerHandle {
+  worker: Worker
+  pending: Map<number, Pending>
+  intentionalClose: boolean
+  failAll: (err: Error) => void
+}
+
 const IDLE_MS = 15 * 60_000
 
-export function createEmbedClient(init: { dataDir: string; cacheDir: string }): EmbedClient {
-  let worker: Worker | null = null
+export function createEmbedClient(init: EmbedClientInit): EmbedClient {
+  const makeWorker = init.workerFactory ?? createWorker
+  const workerData = { dataDir: init.dataDir, cacheDir: init.cacheDir }
+  let current: WorkerHandle | null = null
   let seq = 0
   let busy = 0
   let lastUsed = 0
-  const pending = new Map<number, Pending>()
 
-  const failAll = (err: Error): void => {
-    for (const p of pending.values()) p.reject(err)
-    pending.clear()
-  }
-
-  const spawn = (): Worker => {
-    const w = createWorker({ workerData: init })
+  const spawn = (): WorkerHandle => {
+    const pending = new Map<number, Pending>()
+    const failAll = (err: Error): void => {
+      for (const p of pending.values()) p.reject(err)
+      pending.clear()
+    }
+    const w = makeWorker({ workerData })
+    const handle: WorkerHandle = {
+      worker: w,
+      pending,
+      intentionalClose: false,
+      failAll
+    }
     w.on('message', (msg: { id: number; ok: boolean; vectors?: number[][]; error?: string }) => {
       const p = pending.get(msg.id)
       if (!p) return
@@ -42,26 +63,37 @@ export function createEmbedClient(init: { dataDir: string; cacheDir: string }): 
       else p.reject(new Error(msg.error ?? 'embedding failed'))
     })
     w.on('error', (err) => {
-      if (worker === w) worker = null
+      if (current === handle) current = null
       failAll(err instanceof Error ? err : new Error(String(err)))
     })
     w.on('exit', (code) => {
-      if (worker === w) worker = null
-      // 0 = 我们主动 terminate 的,不算故障
-      if (code !== 0) failAll(new Error(`embedder worker exited with code ${code}`))
+      if (current === handle) current = null
+      // Node worker_threads 的 worker.terminate() 会发 exit code=1;
+      // 每个 worker 拥有独立的 pending 与 intentionalClose,闲置回收 w1 时
+      // 绝不误杀刚拉起的 w2;反之非预期退出(即使 code=0)只要还有挂起请求就必须唤醒调用方。
+      if (handle.intentionalClose && pending.size === 0) return
+      if (pending.size > 0) {
+        failAll(
+          new Error(
+            handle.intentionalClose
+              ? 'embedder worker closed'
+              : `embedder worker exited with code ${code}`
+          )
+        )
+      }
     })
-    return w
+    return handle
   }
 
   const request = (payload: { type: 'docs'; texts: string[] } | { type: 'query'; text: string }): Promise<number[][]> => {
-    if (!worker) worker = spawn()
+    if (!current) current = spawn()
     const id = ++seq
     busy++
     lastUsed = Date.now()
-    const w = worker
+    const h = current
     return new Promise<number[][]>((resolve, reject) => {
-      pending.set(id, { resolve, reject })
-      w.postMessage({ id, ...payload })
+      h.pending.set(id, { resolve, reject })
+      h.worker.postMessage({ id, ...payload })
     }).finally(() => {
       busy--
       lastUsed = Date.now()
@@ -75,16 +107,19 @@ export function createEmbedClient(init: { dataDir: string; cacheDir: string }): 
       return vectors[0]
     },
     releaseIfIdle: () => {
-      if (!worker || busy > 0 || Date.now() - lastUsed < IDLE_MS) return
-      const w = worker
-      worker = null
-      void w.terminate().catch(() => {})
+      if (!current || busy > 0 || Date.now() - lastUsed < IDLE_MS) return
+      const h = current
+      current = null
+      h.intentionalClose = true
+      void h.worker.terminate().catch(() => {})
     },
     dispose: () => {
-      const w = worker
-      worker = null
-      failAll(new Error('embedder disposed'))
-      void w?.terminate().catch(() => {})
+      if (!current) return
+      const h = current
+      current = null
+      h.intentionalClose = true
+      h.failAll(new Error('embedder disposed'))
+      void h.worker.terminate().catch(() => {})
     }
   }
 }

@@ -14,26 +14,45 @@
 
 const isWin = (): boolean => process.platform === 'win32'
 
+/** 是否为 Windows 盘符路径(`C:\...` / `C:/...` / `C:`)或 UNC 路径(`\\server\share`) */
+export function isWindowsProjectPath(raw: string): boolean {
+  const p = (raw ?? '').trim()
+  return /^[A-Za-z]:(?:[\\/]|$)/.test(p) || /^\\\\/.test(p) || (isWin() && /^\/\/[^/]/.test(p))
+}
+
 export function canonicalProjectPath(raw: string): string {
   const p = (raw ?? '').trim()
   if (!p) return p
-  if (isWin()) {
-    // UNC(\\server\share)开头两个分隔符必须保留
-    if (/^[\\/]{2}/.test(p)) {
-      const rest = p.slice(2).replace(/[\\/]+/g, '\\').replace(/\\+$/, '')
-      return `\\\\${rest}`
-    }
+  // 1. Windows 盘符路径(跨平台统一识别:macOS/Linux 同步过来的 C:/x 也归一成 C:\x)
+  if (/^[A-Za-z]:(?:[\\/]|$)/.test(p)) {
     let s = p.replace(/\//g, '\\').replace(/\\{2,}/g, '\\')
     s = s.replace(/\\+$/, '')
     if (/^[A-Za-z]:$/.test(s)) s += '\\' // 盘根保留 "C:\"
     return s.replace(/^([a-z]):/, (_m, d: string) => `${d.toUpperCase()}:`)
   }
-  const s = p.replace(/\/{2,}/g, '/').replace(/\/+$/, '')
-  return s === '' ? '/' : s
+  // 2. UNC(\\server\share,以及 Windows 下的 //server/share)开头两个分隔符必须保留
+  if (/^\\\\/.test(p) || (isWin() && /^\/\/[^/]/.test(p))) {
+    const rest = p.slice(2).replace(/[\\/]+/g, '\\').replace(/\\+$/, '')
+    return `\\\\${rest}`
+  }
+  // 3. 单前导斜杠 POSIX 路径(/Users/dev/app、/home/dev/app、/):即使在 Windows 上也保留 `/`
+  //    否则跨系统同步进来的 macOS/Linux 路径会被改成 `\Users\...` 再被 isAbsolutePath 丢弃
+  if (/^\/(?!\/)/.test(p) || p.startsWith('/')) {
+    return p.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+  }
+  // 4. 其余相对路径按当前平台归一
+  if (isWin()) {
+    return p.replace(/\//g, '\\').replace(/\\{2,}/g, '\\').replace(/\\+$/, '')
+  }
+  return p.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
 }
 
-/** 比较键:Windows 大小写不敏感;其余平台原样 */
+/** 比较键:Windows 盘符/UNC 路径在任何平台上都大小写不敏感;POSIX 路径保持区分大小写 */
 export function projectPathKey(raw: string): string {
   const c = canonicalProjectPath(raw)
-  return isWin() ? c.toLowerCase() : c
+  if (!c) return c
+  if (isWindowsProjectPath(c) || (isWin() && !c.startsWith('/'))) {
+    return c.toLowerCase()
+  }
+  return c
 }

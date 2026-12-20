@@ -37,10 +37,13 @@ interface PiLine {
   parentSession?: string
   name?: string
   title?: string
+  timestamp?: string | number
+  ts?: string | number
   message?: {
     role?: string
     content?: unknown
-    timestamp?: string
+    timestamp?: string | number
+    ts?: string | number
   }
 }
 
@@ -51,20 +54,25 @@ interface PiPart {
   arguments?: unknown
 }
 
-/** 只认行内显式 "timestamp":"…"(用于 header:fallback 到 mtime 会误判 fork) */
-function explicitTsSec(line: string): number | undefined {
-  const i = line.indexOf('"timestamp":"')
-  if (i < 0) return undefined
-  const rest = line.slice(i + 13)
-  const j = rest.indexOf('"')
-  if (j < 0 || j > 40) return undefined
-  const ms = Date.parse(rest.slice(0, j))
-  return Number.isFinite(ms) ? Math.floor(ms / 1000) : undefined
+function parsePiTimestampSec(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+    return Math.floor(v > 1e11 ? v / 1000 : v)
+  }
+  if (typeof v === 'string' && v.trim()) {
+    const ms = Date.parse(v.trim())
+    if (Number.isFinite(ms) && ms > 0) return Math.floor(ms / 1000)
+  }
+  return undefined
 }
 
-/** 从一行 JSON 提取 ISO timestamp(与 magpie tsAt 同口径:只认 "timestamp":"…") */
-function lineTsSec(line: string, mtimeMs: number): number | undefined {
-  return explicitTsSec(line) ?? (mtimeMs > 0 ? Math.floor(mtimeMs / 1000) : undefined)
+/** 从解析后的 JSON 对象读取显式时间戳(避免字符串搜 `"timestamp":"` 误命中用户正文) */
+function explicitEntryTsSec(entry: PiLine): number | undefined {
+  return (
+    parsePiTimestampSec(entry.timestamp) ??
+    parsePiTimestampSec(entry.message?.timestamp) ??
+    parsePiTimestampSec(entry.ts) ??
+    parsePiTimestampSec(entry.message?.ts)
+  )
 }
 
 function contentToRaw(content: unknown, ts: number | undefined, role: 'user' | 'assistant'): RawMessage[] {
@@ -131,17 +139,18 @@ export function parsePiSessionFile(file: string, agentType: string): RawSession 
   for (const line of lines) {
     const t = line.trim()
     if (!t) continue
-    const ts = lineTsSec(t, mtimeMs)
     let entry: PiLine
     try {
       entry = JSON.parse(t) as PiLine
     } catch {
       continue // 半行,下次增量再收
     }
+    const explicitTs = explicitEntryTsSec(entry)
+    const ts = explicitTs ?? (mtimeMs > 0 ? Math.floor(mtimeMs / 1000) : undefined)
     if (!header && entry.type === 'session') {
       header = entry
       headerTs = ts
-      headerHasExplicitTs = explicitTsSec(t) != null
+      headerHasExplicitTs = explicitTs != null
       if (entry.title?.trim()) title = entry.title.trim()
       continue
     }
@@ -235,7 +244,10 @@ export function parseOmpArtifacts(file: string, agentType: string): RawSession[]
     try {
       const s = parsePiSessionFile(path.join(artifactDir, e.name), agentType)
       if (!s) continue
-      out.push({ ...s, isSubagent: true, parentExternalId: parentId })
+      const externalId = s.externalId.startsWith(`${parentId}:`)
+        ? s.externalId
+        : `${parentId}:${s.externalId}`
+      out.push({ ...s, externalId, isSubagent: true, parentExternalId: parentId })
     } catch {
       continue
     }

@@ -11,9 +11,12 @@ import { parseQwenJsonl } from './qwencode-parser'
  * logs, plans) stays out. This also covers both the current
  * `projects/<proj>/chats/` and the legacy `tmp/<project_id>/chats/` layout.
  */
-function findQwenChatFiles(root: string): string[] {
+const SKIP_QWEN_DIRS = new Set(['.lock', 'tmp_install', 'node_modules', '.git'])
+
+export function findQwenChatFiles(root: string, maxDepth = 8): string[] {
   const out: string[] = []
-  const walk = (dir: string): void => {
+  const walk = (dir: string, depth: number): void => {
+    if (depth > maxDepth) return
     let entries: fs.Dirent[]
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -21,15 +24,15 @@ function findQwenChatFiles(root: string): string[] {
       return
     }
     for (const e of entries) {
-      if (e.name === '.lock' || e.name === 'tmp_install') continue
+      if (SKIP_QWEN_DIRS.has(e.name)) continue
       const full = path.join(dir, e.name)
-      if (e.isDirectory()) walk(full)
+      if (e.isDirectory()) walk(full, depth + 1)
       else if (e.isFile() && e.name.endsWith('.jsonl') && path.basename(dir) === 'chats') {
         out.push(full)
       }
     }
   }
-  walk(root)
+  walk(root, 0)
   return out
 }
 

@@ -1,4 +1,5 @@
 import { app } from 'electron'
+import type Database from 'better-sqlite3'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
@@ -43,9 +44,92 @@ export interface SemanticStatus {
  * lazy and retryable: installRuntime downloads the zip and brings the core up
  * without an app restart.
  */
-/** 推理 worker 句柄(init 里创建,stop 时终止)——init 是单个闭包,stop 拿不到局部变量 */
+const GENERIC_SESSION_TITLES = new Set(['', '(no user message)', 'untitled', '(无标题)'])
+
+function isGenericSessionTitle(title: string | null | undefined): boolean {
+  return GENERIC_SESSION_TITLES.has((title ?? '').trim().toLowerCase())
+}
+
+/**
+ * handoff-dedup: 把高度相似的后续会话标为前序会话的续接(`similar_to`,仅展示折叠)。
+ * 约束:
+ *   1. 目标与候选都必须是非子代理(`is_subagent = 0`)
+ *   2. 跳过通用占位标题(`(no user message)` / `Untitled` / 空串)
+ *   3. 项目严格相等(`project_id IS ?`:未分配只匹配未分配,项目 X 只匹配项目 X)
+ *   4. 写入前用递归链检查确认 `sid` 不在 `candId` 的续接链上(防用户手设 setRelay 后成环)
+ */
+export async function markSessionSimilarity(
+  sqlite: Database.Database,
+  core: Pick<SemanticCore, 'similarSessions'>,
+  sessionIds: number[],
+  onWarn?: (sid: number, err: unknown) => void
+): Promise<void> {
+  const stmtSelf = sqlite.prepare(
+    `SELECT title, similar_to, project_id, is_subagent FROM sessions WHERE id = ? AND deleted = 0`
+  )
+  const stmtSameTitle = sqlite.prepare(
+    `SELECT id FROM sessions
+     WHERE title = ? AND id != ? AND deleted = 0 AND is_subagent = 0
+       AND started_at < (SELECT started_at FROM sessions WHERE id = ?)
+       AND project_id IS ?
+     ORDER BY started_at DESC, id DESC`
+  )
+  const stmtCand = sqlite.prepare(
+    `SELECT title, project_id, started_at FROM sessions
+     WHERE id = ? AND deleted = 0 AND is_subagent = 0
+       AND project_id IS ?
+       AND started_at < (SELECT started_at FROM sessions WHERE id = ?)`
+  )
+  const stmtWouldCycle = sqlite.prepare(
+    `WITH RECURSIVE chain(id) AS (
+       SELECT ?
+       UNION
+       SELECT s.similar_to FROM sessions s JOIN chain c ON s.id = c.id
+       WHERE s.similar_to IS NOT NULL
+     )
+     SELECT 1 AS hit FROM chain WHERE id = ? LIMIT 1`
+  )
+  const stmtLink = sqlite.prepare(`UPDATE sessions SET similar_to = ? WHERE id = ?`)
+
+  for (const sid of sessionIds) {
+    try {
+      const self = stmtSelf.get(sid) as
+        | { title: string | null; similar_to: number | null; project_id: number | null; is_subagent: number }
+        | undefined
+      if (!self || self.similar_to != null || self.is_subagent !== 0 || isGenericSessionTitle(self.title)) {
+        continue
+      }
+
+      const sameTitleRows = stmtSameTitle.all(self.title, sid, sid, self.project_id) as Array<{ id: number }>
+      const titleHit = sameTitleRows.find((r) => !stmtWouldCycle.get(r.id, sid))
+      if (titleHit) {
+        stmtLink.run(titleHit.id, sid)
+        continue
+      }
+
+      const sims = await core.similarSessions(sid, 4)
+      for (const s of sims) {
+        // normalized embeddings: L2 d ∈ [0,2] → cosine = 1 - d²/2
+        const cosine = 1 - (s.distance * s.distance) / 2
+        if (cosine < 0.85) break
+        const cand = stmtCand.get(s.refId, self.project_id, sid) as
+          | { title: string | null; project_id: number | null; started_at: number | null }
+          | undefined
+        if (!cand || isGenericSessionTitle(cand.title)) continue
+        if (stmtWouldCycle.get(s.refId, sid)) continue
+        stmtLink.run(s.refId, sid)
+        break
+      }
+    } catch (err) {
+      onWarn?.(sid, err)
+    }
+  }
+}
+
+/** 推理 worker 与防抖清理句柄(init 是闭包,stop 统一清) */
 let activeClient: EmbedClient | null = null
 let activeIdleTimer: NodeJS.Timeout | null = null
+const activeCleanups = new Set<() => void>()
 
 const plugin: MemorySQLPlugin = {
   manifest: {
@@ -89,114 +173,78 @@ const plugin: MemorySQLPlugin = {
     }
 
     let core: SemanticCore | null = null
+    let initPromise: Promise<boolean> | null = null
     let unavailable: { reason: string; runtimeMissing?: boolean } | null = null
     let idleTimer: NodeJS.Timeout | null = null
     let embedClient: EmbedClient | null = null
     const cacheDir = path.join(ctx.env.dataDir, 'fastembed-cache')
 
-    const tryInit = async (): Promise<boolean> => {
-      if (core) return true
+    const tryInit = (): Promise<boolean> => {
+      if (core) return Promise.resolve(true)
       // 环境性失败(非缺组件)不自动重试,免得每次 status 都白跑一遍
-      if (unavailable && !unavailable.runtimeMissing) return false
-      try {
-        // 这里只校验依赖装没装(缺组件要在 status 里报 runtimeMissing);
-        // 模型加载与推理都在 worker 里,主进程不碰 ONNX。
-        await importFastembed()
-        const dims = 512
-        // 上次下载失败会在缓存里留一个 399 字节的错误响应体(伪装成 .tar.gz),
-        // 不清掉的话每次重试都直接解压失败 —— 永不自愈(2026-11-23 报告 P2-3)
-        const removed = sanitizeModelCache(cacheDir)
-        if (removed.length > 0) ctx.log.warn(`removed corrupt model cache: ${removed.join(', ')}`)
-        embedClient = createEmbedClient({
-          dataDir: ctx.env.dataDir,
-          cacheDir
-        })
-        // 空闲 15 分钟释放推理内存(worker 直接 terminate,arena 全还给系统)
-        if (idleTimer) clearInterval(idleTimer)
-        idleTimer = setInterval(() => embedClient?.releaseIfIdle(), 5 * 60_000)
-        idleTimer.unref?.()
-        const client = embedClient
-        activeClient = client
-        activeIdleTimer = idleTimer
-        const created = createSemanticCore({
-          sqlite: ctx.db.sqlite,
-          dims,
-          model: 'bge-small-zh-v1.5',
-          embedDocs: (texts) => client.docs(texts),
-          embedQuery: (q) => client.query(q)
-        })
-        core = created
-        ctx.services.provide<SemanticCore>('semantic-search', created)
-        unavailable = null
-        ctx.log.info('semantic search ready — model downloads on first embed')
-        return true
-      } catch (err) {
-        const msg = String(err instanceof Error ? err.message : err)
-        unavailable = msg.includes('语义组件未安装')
-          ? {
-              reason: '语义组件未下载 —— 安装包已瘦身,点下方按钮下载(约 15MB;模型 ~100MB 仍在首次使用时另下)',
-              runtimeMissing: true
-            }
-          : { reason: `初始化失败: ${msg}` }
-        ctx.log.warn('semantic search unavailable — staying degraded:', msg)
-        return false
-      }
+      if (unavailable && !unavailable.runtimeMissing) return Promise.resolve(false)
+      if (initPromise) return initPromise
+      initPromise = (async (): Promise<boolean> => {
+        try {
+          // 这里只校验依赖装没装(缺组件要在 status 里报 runtimeMissing);
+          // 模型加载与推理都在 worker 里,主进程不碰 ONNX。
+          await importFastembed()
+          const dims = 512
+          // 上次下载失败会在缓存里留一个 399 字节的错误响应体(伪装成 .tar.gz),
+          // 不清掉的话每次重试都直接解压失败 —— 永不自愈(2026-11-23 报告 P2-3)
+          const removed = sanitizeModelCache(cacheDir)
+          if (removed.length > 0) ctx.log.warn(`removed corrupt model cache: ${removed.join(', ')}`)
+          embedClient = createEmbedClient({
+            dataDir: ctx.env.dataDir,
+            cacheDir
+          })
+          // 空闲 15 分钟释放推理内存(worker 直接 terminate,arena 全还给系统)
+          if (idleTimer) clearInterval(idleTimer)
+          idleTimer = setInterval(() => embedClient?.releaseIfIdle(), 5 * 60_000)
+          idleTimer.unref?.()
+          const client = embedClient
+          activeClient = client
+          activeIdleTimer = idleTimer
+          const created = createSemanticCore({
+            sqlite: ctx.db.sqlite,
+            dims,
+            model: 'bge-small-zh-v1.5',
+            embedDocs: (texts) => client.docs(texts),
+            embedQuery: (q) => client.query(q)
+          })
+          core = created
+          ctx.services.provide<SemanticCore>('semantic-search', created)
+          unavailable = null
+          ctx.log.info('semantic search ready — model downloads on first embed')
+          return true
+        } catch (err) {
+          const msg = String(err instanceof Error ? err.message : err)
+          unavailable = msg.includes('语义组件未安装')
+            ? {
+                reason: '语义组件未下载 —— 安装包已瘦身,点下方按钮下载(约 15MB;模型 ~100MB 仍在首次使用时另下)',
+                runtimeMissing: true
+              }
+            : { reason: `初始化失败: ${msg}` }
+          ctx.log.warn('semantic search unavailable — staying degraded:', msg)
+          return false
+        }
+      })().finally(() => {
+        initPromise = null
+      })
+      return initPromise
     }
 
-    // handoff-dedup: a session very similar to an earlier one is a "relay"
-    // continuation — mark similar_to (report-only, UI folds it). Two signals:
-    // identical normalized titles (cheap, precise) or cosine >= 0.72.
     const markSimilarity = async (sessionIds: number[]): Promise<void> => {
       if (!core) return
-      for (const sid of sessionIds) {
-        try {
-          const self = ctx.db.sqlite
-            .prepare(`SELECT title, similar_to, project_id FROM sessions WHERE id = ?`)
-            .get(sid) as { title: string | null; similar_to: number | null; project_id: number | null } | undefined
-          if (!self || self.similar_to != null || !self.title) continue
-
-          const sameTitle = ctx.db.sqlite
-            .prepare(
-              `SELECT id FROM sessions
-               WHERE title = ? AND id != ? AND deleted = 0
-                 AND started_at < (SELECT started_at FROM sessions WHERE id = ?)
-                 -- 与余弦路径同一条项目隔离:harness 注入的占位标题
-                 -- (「>>> TRANSCRIPT START」等)会被多个项目共用,不加这条件
-                 -- 会把不同项目的会话标成「续接」,拖一个会话就整棵子树搬走
-                 AND (? IS NULL OR project_id IS NULL OR project_id = ?)
-               ORDER BY started_at DESC LIMIT 1`
-            )
-            .get(self.title, sid, sid, self.project_id, self.project_id) as { id: number } | undefined
-          if (sameTitle) {
-            ctx.db.sqlite.prepare(`UPDATE sessions SET similar_to = ? WHERE id = ?`).run(sameTitle.id, sid)
-            continue
-          }
-
-          const sims = await core.similarSessions(sid, 4)
-          for (const s of sims) {
-            // normalized embeddings: L2 d ∈ [0,2] → cosine = 1 - d²/2
-            const cosine = 1 - (s.distance * s.distance) / 2
-            if (cosine < 0.85) break
-            const cand = ctx.db.sqlite
-              .prepare(
-                `SELECT project_id, started_at FROM sessions WHERE id = ? AND deleted = 0 AND started_at < (SELECT started_at FROM sessions WHERE id = ?)`
-              )
-              .get(s.refId, sid) as { project_id: number | null; started_at: number | null } | undefined
-            if (!cand) continue // a relay always starts AFTER its origin
-            if (self.project_id != null && cand.project_id != null && self.project_id !== cand.project_id) continue
-            ctx.db.sqlite.prepare(`UPDATE sessions SET similar_to = ? WHERE id = ?`).run(s.refId, sid)
-            break
-          }
-        } catch (err) {
-          ctx.log.warn(`similarity mark failed for session ${sid}:`, err)
-        }
-      }
+      await markSessionSimilarity(ctx.db.sqlite, core, sessionIds, (sid, err) =>
+        ctx.log.warn(`similarity mark failed for session ${sid}:`, err)
+      )
     }
 
     const allSessionIds = (): number[] =>
       (
         ctx.db.sqlite
-          .prepare(`SELECT id FROM sessions WHERE deleted = 0 AND (title != '' OR summary != '')`)
+          .prepare(`SELECT id FROM sessions WHERE deleted = 0 AND is_subagent = 0 AND (title != '' OR summary != '')`)
           .all() as Array<{ id: number }>
       ).map((r) => r.id)
 
@@ -213,13 +261,26 @@ const plugin: MemorySQLPlugin = {
       }
     }
     let debounce: ReturnType<typeof setTimeout> | null = null
+    activeCleanups.add(() => {
+      if (debounce) {
+        clearTimeout(debounce)
+        debounce = null
+      }
+      if (idleTimer) {
+        clearInterval(idleTimer)
+        idleTimer = null
+      }
+      embedClient?.dispose()
+      embedClient = null
+    })
     const schedule = (): void => {
-      if (!core) return
+      if (ctx.headless || !core) return
       if (debounce) clearTimeout(debounce)
       debounce = setTimeout(() => {
         debounce = null
         void refresh()
       }, 30_000)
+      debounce.unref?.()
     }
     ctx.events.on('ingest:result', schedule)
     ctx.events.on('sessions:changed', schedule)
@@ -264,24 +325,35 @@ const plugin: MemorySQLPlugin = {
     /**
      * 下载嵌入模型(HF 镜像 → model 目录)。上游 GCS 桶已 403,fastembed 的
      * 自带下载不可用;这里直接取模型文件,之后 fastembed 只做本地加载。
+     * 并发调用共享同一个进行中的 Promise,避免多窗口/重复点击争抢 `.part` 文件。
      */
-    ctx.ipc.handle('downloadModel', async () => {
-      try {
-        // 允许用户配一个镜像(如自建反代);不配就走内置 hf-mirror → 官方 HF
-        const mirror = (ctx.settings.get<string>('modelMirror', '') ?? '').trim()
-        const res = await downloadModel({
-          cacheDir,
-          mirrors: mirror ? [mirror] : undefined,
-          onProgress: (line) => ctx.log.info(line)
-        })
-        // 之前若因缺模型失败过,清掉失败态让下次 status 重新拉起
-        unavailable = null
-        await tryInit()
-        ctx.log.info(`embedding model ready: ${modelDir(cacheDir)} (${res.source})`)
-        return { ok: true as const, source: res.source, downloaded: res.downloaded, modelDir: res.modelDir }
-      } catch (err) {
-        return { ok: false as const, message: String(err instanceof Error ? err.message : err) }
-      }
+    let downloadModelPromise: Promise<
+      | { ok: true; source: string; downloaded: string[]; modelDir: string }
+      | { ok: false; message: string }
+    > | null = null
+    ctx.ipc.handle('downloadModel', () => {
+      if (downloadModelPromise) return downloadModelPromise
+      downloadModelPromise = (async () => {
+        try {
+          // 允许用户配一个镜像(如自建反代);不配就走内置 hf-mirror → 官方 HF
+          const mirror = (ctx.settings.get<string>('modelMirror', '') ?? '').trim()
+          const res = await downloadModel({
+            cacheDir,
+            mirrors: mirror ? [mirror] : undefined,
+            onProgress: (line) => ctx.log.info(line)
+          })
+          // 之前若因缺模型失败过,清掉失败态让下次 status 重新拉起
+          unavailable = null
+          await tryInit()
+          ctx.log.info(`embedding model ready: ${modelDir(cacheDir)} (${res.source})`)
+          return { ok: true as const, source: res.source, downloaded: res.downloaded, modelDir: res.modelDir }
+        } catch (err) {
+          return { ok: false as const, message: String(err instanceof Error ? err.message : err) }
+        } finally {
+          downloadModelPromise = null
+        }
+      })()
+      return downloadModelPromise
     })
 
     ctx.ipc.handle('installRuntime', async () => {
@@ -324,6 +396,8 @@ const plugin: MemorySQLPlugin = {
   },
 
   stop() {
+    for (const fn of activeCleanups) fn()
+    activeCleanups.clear()
     if (activeIdleTimer) {
       clearInterval(activeIdleTimer)
       activeIdleTimer = null

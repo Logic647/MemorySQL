@@ -222,6 +222,7 @@ export const api = {
       cb((args[0] ?? {}) as { projectId: number })
     }),
   onSessionsChanged: (cb: () => void): (() => void) => window.memorysql.on('push:sessions:changed', cb),
+  onOpenMemories: (cb: () => void): (() => void) => window.memorysql.on('push:open-memories', cb),
   // core-launcher (开机自启动)
   launcherGet: (): Promise<{ supported: boolean; openAtLogin: boolean; launchHidden: boolean }> =>
     window.memorysql.invoke('core-launcher:get') as Promise<{
@@ -362,12 +363,12 @@ export const api = {
     window.memorysql.invoke('summarizer-llm:getConfig') as Promise<Record<string, unknown>>,
   llmSetConfig: (patch: Record<string, unknown>): Promise<{ ok: boolean }> =>
     window.memorysql.invoke('summarizer-llm:setConfig', patch) as Promise<{ ok: boolean }>,
-  llmListModels: (): Promise<{ ok: boolean; models?: string[]; message?: string }> =>
-    window.memorysql.invoke('summarizer-llm:listModels') as Promise<{
-      ok: boolean
-      models?: string[]
-      message?: string
-    }>,
+  llmListModels: (
+    cfg?: Record<string, unknown>
+  ): Promise<{ ok: true; models: string[] } | { ok: false; message: string }> =>
+    window.memorysql.invoke('summarizer-llm:listModels', cfg) as Promise<
+      { ok: true; models: string[] } | { ok: false; message: string }
+    >,
   llmTestConnection: (cfg?: Record<string, unknown>): Promise<{ ok: boolean; message: string; ms?: number }> =>
     window.memorysql.invoke('summarizer-llm:testConnection', cfg) as Promise<{
       ok: boolean

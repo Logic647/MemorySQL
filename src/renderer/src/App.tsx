@@ -345,7 +345,9 @@ export default function App() {
     })
   }, [])
 
+  const refreshSeqRef = useRef(0)
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current
     try {
       // three independent reads — run them together instead of a serial waterfall
       const [rows, ov, hp] = await Promise.all([
@@ -353,6 +355,7 @@ export default function App() {
         api.overview(),
         api.hostPlugins().catch(() => null)
       ])
+      if (seq !== refreshSeqRef.current) return
       setSessions(rows)
       setOverview(ov)
       setListError(null)
@@ -368,11 +371,12 @@ export default function App() {
         })
       }
     } catch (err) {
+      if (seq !== refreshSeqRef.current) return
       setListError(err instanceof Error ? err.message : String(err))
     } finally {
       // even on failure stop claiming "loading" — otherwise the empty state
       // stays hidden forever
-      setListLoaded(true)
+      if (seq === refreshSeqRef.current) setListLoaded(true)
     }
   }, [filter, showArchived, listLimit])
 
@@ -420,8 +424,9 @@ export default function App() {
   }, [loadCaptureStatuses, refresh])
 
   useEffect(() => {
+    if (view !== 'sessions') return
     void api.mcpStatus().then(setMcp).catch(() => setMcp(null))
-  }, [])
+  }, [view])
 
   const refreshDigest = useCallback(async (): Promise<void> => {
     try {
@@ -472,7 +477,10 @@ export default function App() {
 
   const runDigestNow = useCallback(
     (projectId: number): void => {
-      void api.digestRun(projectId).then(() => void refreshDigest())
+      void api
+        .digestRun(projectId)
+        .then(() => void refreshDigest())
+        .catch((err) => setKbMsg(`触发项目总结失败: ${String(err)}`))
     },
     [refreshDigest]
   )
@@ -497,9 +505,14 @@ export default function App() {
   const openSeq = useRef(0)
   const openSession = useCallback(async (id: number) => {
     const seq = ++openSeq.current
-    const detail = await api.getSession(id)
-    if (seq !== openSeq.current) return // 用户已点开别的会话,丢弃过期响应
-    setSelected(detail)
+    try {
+      const detail = await api.getSession(id)
+      if (seq !== openSeq.current) return // 用户已点开别的会话,丢弃过期响应
+      setSelected(detail)
+    } catch (err) {
+      if (seq !== openSeq.current) return
+      setKbMsg(`读取会话 #${id} 失败: ${String(err)}`)
+    }
   }, [])
 
   /** 「加载更早的消息」防重入(过去按钮在请求返回前一直可点,同一页会拼两遍) */
@@ -540,7 +553,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', handler)
   }, [])
 
-  // spotlight result → open the session in the main window
+  // spotlight result → open the session or memories view in the main window
   useEffect(() => {
     const off = window.memorysql.on('push:open-session', (...args: unknown[]) => {
       const id = Number(args[0])
@@ -551,12 +564,26 @@ export default function App() {
     return off
   }, [openSession])
 
+  useEffect(() => {
+    return api.onOpenMemories(() => setView('memories'))
+  }, [])
+
+  const searchSeqRef = useRef(0)
   const runSearch = useCallback(async () => {
+    const seq = ++searchSeqRef.current
     if (!query.trim()) {
       setHits(null)
       return
     }
-    setHits(await api.search(query))
+    setView('sessions')
+    try {
+      const res = await api.search(query)
+      if (seq !== searchSeqRef.current) return
+      setHits(res)
+    } catch (err) {
+      if (seq !== searchSeqRef.current) return
+      setKbMsg(`搜索失败: ${String(err)}`)
+    }
   }, [query])
 
   const scanAll = useCallback(async () => {
@@ -826,7 +853,15 @@ export default function App() {
               重命名
             </button>
             {s.similarTo != null ? (
-              <button className="link" onClick={() => void api.setRelay(s.id, null).then(refresh)}>
+              <button
+                className="link"
+                onClick={() =>
+                  void api
+                    .setRelay(s.id, null)
+                    .then(refresh)
+                    .catch((err) => setKbMsg(`取消续接失败: ${String(err)}`))
+                }
+              >
                 取消续接
               </button>
             ) : (
@@ -837,7 +872,15 @@ export default function App() {
                 设为续接
               </button>
             )}
-            <button className="link" onClick={() => void api.archiveSession(s.id, s.archived !== 1).then(refresh)}>
+            <button
+              className="link"
+              onClick={() =>
+                void api
+                  .archiveSession(s.id, s.archived !== 1)
+                  .then(refresh)
+                  .catch((err) => setKbMsg(`${s.archived === 1 ? '取消归档' : '归档'}失败: ${String(err)}`))
+              }
+            >
               {s.archived === 1 ? '取消归档' : '归档'}
             </button>
           </span>
@@ -890,6 +933,7 @@ export default function App() {
           onKeyDown={(e) => {
             if (e.key === 'Enter') void runSearch()
             if (e.key === 'Escape') {
+              searchSeqRef.current++
               setQuery('')
               setHits(null)
             }
@@ -902,6 +946,7 @@ export default function App() {
           <button
             className="btn btn-ghost"
             onClick={() => {
+              searchSeqRef.current++
               setHits(null)
               setQuery('')
             }}
@@ -947,7 +992,11 @@ export default function App() {
           className="btn btn-ghost theme-toggle"
           title={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'}
           aria-label={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'}
-          onClick={() => void api.setTheme(theme === 'light' ? 'dark' : 'light')}
+          onClick={() =>
+            void api
+              .setTheme(theme === 'light' ? 'dark' : 'light')
+              .catch((e) => console.warn('[theme] setTheme failed:', e))
+          }
         >
           {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
         </button>
@@ -976,7 +1025,12 @@ export default function App() {
             <button
               className="btn btn-accent btn-small"
               style={{ marginLeft: 10 }}
-              onClick={() => void api.updateInstallNow()}
+              onClick={() =>
+                void api.updateInstallNow().catch((e) => {
+                  setUpBanner((b) => (b ? { ...b, error: `安装失败: ${String(e)}` } : b))
+                  setKbMsg(`安装更新失败: ${String(e)}`)
+                })
+              }
             >
               立即重启安装
             </button>
@@ -1038,22 +1092,30 @@ export default function App() {
                 agent 默认开启,0 条 = 本机未装/未用到,不是故障) */}
             {(() => {
               const counts = new Map((overview?.byAgent ?? []).map((x) => [x.agent_type, x.sessions]))
+              const enabledAgents = CAPTURE_PLUGINS.filter(({ id }) => enabledCaptures[id] !== false).map(({ id }) =>
+                id.replace('capture-', '')
+              )
+              const known = new Set(enabledAgents)
+              for (const x of overview?.byAgent ?? []) {
+                if (x.sessions > 0 && !known.has(x.agent_type)) {
+                  known.add(x.agent_type)
+                  enabledAgents.push(x.agent_type)
+                }
+              }
               // 「显示取决于检测到了多少」:数量降序;未检测到(0 条)的 agent 不占位
-              const chips = orderAgentChips(
-                CAPTURE_PLUGINS.filter(({ id }) => enabledCaptures[id] !== false).map(({ id }) => id.replace('capture-', '')),
-                counts
-              ).filter((c) => c.count > 0)
+              const chips = orderAgentChips(enabledAgents, counts).filter((c) => c.count > 0)
               return ['all', ...chips.map((c) => c.agent)].map((a) => {
                 const count = a === 'all'
                   ? overview?.byAgent.reduce((n, x) => n + x.sessions, 0) ?? 0
                   : counts.get(a) ?? 0
+                const label = a === 'all' ? '全部' : a === 'imported' ? '导入' : a
                 return (
                   <button
                     key={a}
                     className={`side-item ${filter === a ? 'active' : ''}`}
                     onClick={() => setFilter(a)}
                   >
-                    {a === 'all' ? '全部' : a}
+                    {label}
                     <span className="count">{count}</span>
                   </button>
                 )
@@ -1099,14 +1161,20 @@ export default function App() {
                 className="btn btn-small"
                 onClick={() => {
                   void api.exportArchive().then(
-                    (r) => {
+                    async (r) => {
+                      let opened = false
+                      try {
+                        const pp = await api.paths()
+                        await api.openPath(pp.backupsDir)
+                        opened = true
+                      } catch {
+                        /* 自定义备份目录在 dataDir 之外或打开失败时仍展示落盘路径 */
+                      }
                       setKbMsg(
-                        `已导出 ${(r.bytes / 1024 / 1024).toFixed(1)} MB(整库备份含会话/记忆明文,API key 已打码),已打开备份文件夹`
+                        `已导出 ${(r.bytes / 1024 / 1024).toFixed(1)} MB → ${r.path}(整库备份含会话/记忆明文,API key 已打码)${
+                          opened ? ' · 已打开备份文件夹' : ''
+                        }`
                       )
-                      void api
-                        .paths()
-                        .then((pp) => api.openPath(pp.backupsDir))
-                        .catch(() => {})
                     },
                     (e) => setKbMsg(`导出失败: ${String(e)}`)
                   )
@@ -1152,7 +1220,15 @@ export default function App() {
                     key={`${h.kind}-${h.id}`}
                     className="hit"
                     data-agent={h.agentType ?? undefined}
-                    onClick={() => h.sessionId && void openSession(h.sessionId)}
+                    onClick={() => {
+                      if (h.kind === 'memory') {
+                        searchSeqRef.current++
+                        setHits(null)
+                        setView('memories')
+                      } else if (h.sessionId) {
+                        void openSession(h.sessionId)
+                      }
+                    }}
                   >
                     <div className="hit-head">
                       <AgentBadge type={h.agentType ?? '?'} />
@@ -1243,8 +1319,11 @@ export default function App() {
                         const stack = [...kids]
                         while (stack.length) {
                           const c = stack.shift()!
+                          if (seen.has(c.id)) continue
                           seen.add(c.id)
-                          for (const g of children.get(c.id) ?? []) stack.push(g)
+                          for (const g of children.get(c.id) ?? []) {
+                            if (!seen.has(g.id)) stack.push(g)
+                          }
                         }
                         return
                       }
@@ -1289,7 +1368,7 @@ export default function App() {
                           e.depth,
                           {
                             ordered: entries.filter((x) => x.kind === 'row').map((x) => x.r),
-                            projectId: rows[0]?.projectId ?? -1,
+                            projectId: rows[0]?.projectId ?? null,
                             stagger: staggerIdx++
                           },
                           draggingId,
@@ -1321,7 +1400,7 @@ export default function App() {
                                 e.depth + 1,
                                 {
                                   ordered: entries.filter((x) => x.kind === 'row').map((x) => x.r),
-                                  projectId: rows[0]?.projectId ?? -1,
+                                  projectId: rows[0]?.projectId ?? null,
                                   stagger: 0
                                 },
                                 draggingId,
@@ -1499,7 +1578,12 @@ export default function App() {
                     <button
                       className="sess-id copyable"
                       title="复制会话 id(agent 可用 memory_get_session 读取)"
-                      onClick={() => void navigator.clipboard.writeText(String(selected.session.id)).then(() => setKbMsg(`已复制会话 id: ${selected.session.id}`))}
+                      onClick={() =>
+                        void navigator.clipboard
+                          .writeText(String(selected.session.id))
+                          .then(() => setKbMsg(`已复制会话 id: ${selected.session.id}`))
+                          .catch((err) => setKbMsg(`复制失败: ${String(err)}`))
+                      }
                     >
                       #{selected.session.id} ⧉
                     </button>
@@ -1513,9 +1597,12 @@ export default function App() {
                     <button
                       className="btn btn-small"
                       onClick={() =>
-                        void api.exportSession(selected.session.id).then((r) => {
-                          if (r.saved) setKbMsg(`已导出(脱敏 ${r.redactions ?? 0} 处): ${r.filePath}`)
-                        })
+                        void api
+                          .exportSession(selected.session.id)
+                          .then((r) => {
+                            if (r.saved) setKbMsg(`已导出(脱敏 ${r.redactions ?? 0} 处): ${r.filePath}`)
+                          })
+                          .catch((err) => setKbMsg(`导出会话失败: ${String(err)}`))
                       }
                     >
                       导出 MD(脱敏)
@@ -1564,7 +1651,16 @@ export default function App() {
                 <button className="btn btn-small" onClick={() => setUpdateAskDismissed(upBanner.version ?? '')}>
                   稍后手动重启
                 </button>
-                <button className="btn btn-accent btn-small" onClick={() => void api.updateInstallNow()}>
+                <button
+                  className="btn btn-accent btn-small"
+                  onClick={() =>
+                    void api.updateInstallNow().catch((e) => {
+                      setUpdateAskDismissed(upBanner.version ?? '')
+                      setUpBanner((b) => (b ? { ...b, error: `安装失败: ${String(e)}` } : b))
+                      setKbMsg(`安装更新失败: ${String(e)}`)
+                    })
+                  }
+                >
                   立即重启安装
                 </button>
               </div>
@@ -1696,12 +1792,15 @@ export default function App() {
             <div className="modal" onClick={(e) => e.stopPropagation()}>
               <div className="modal-title">把会话 #{relayPick.id} 设为哪条会话的续接?</div>
               <div className="modal-list">
-                {sessions
-                  .filter(
+                {(() => {
+                  const candidates = sessions.filter(
                     (r) =>
                       r.id !== relayPick.id && (r.project ?? '(未分配项目)') === relayPick.project
                   )
-                  .map((r) => (
+                  if (candidates.length === 0) {
+                    return <p className="hint">该项目下暂无其他可选会话</p>
+                  }
+                  return candidates.map((r) => (
                     <button
                       key={r.id}
                       className="modal-item"
@@ -1715,8 +1814,8 @@ export default function App() {
                           .catch((err) => setKbMsg(`设置失败: ${String(err)}`))
                       }}
                     >
-                      <span className="sess-id">#{r.id}</span> {r.title ?? '(无标题)'}
                       <span className="sess-id">#{r.id}</span>
+                      <span className="session-title">{r.title ?? '(无标题)'}</span>
                       <span className="session-times">
                         <span className="session-time">
                           <span className="session-time-key">开始</span>
@@ -1731,7 +1830,8 @@ export default function App() {
                         </span>
                       </span>
                     </button>
-                  ))}
+                  ))
+                })()}
               </div>
               <button className="btn btn-small" onClick={() => setRelayPick(null)}>
                 取消

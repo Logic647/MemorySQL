@@ -32,8 +32,9 @@ function dbInDir(dir: string, hint: string): string | null {
   return db ? path.join(dir, db) : null
 }
 
-export function findDevecoDb(): string | null {
-  for (const root of devecoRoots()) {
+export function findDevecoDb(customRoot?: string): string | null {
+  const roots = customRoot ? [customRoot, ...devecoRoots()] : devecoRoots()
+  for (const root of new Set(roots)) {
     const db = dbInDir(root, 'deveco')
     if (db) return db
   }
@@ -41,7 +42,7 @@ export function findDevecoDb(): string | null {
 }
 
 export function collectDeveco(root?: string, since?: number) {
-  const db = (root ? dbInDir(root, 'deveco') : null) ?? findDevecoDb()
+  const db = findDevecoDb(root)
   if (!db) return []
   return parseAgentSqliteSessions(db, 'deveco', undefined, since && since > 0 ? { since } : undefined)
 }
@@ -60,7 +61,14 @@ export default createCapturePlugin({
     for (const s of sessions) if ((s.endedAt ?? 0) > maxEnded) maxEnded = s.endedAt ?? 0
     return { sessions, watermark: maxEnded > 0 ? maxEnded * 1000 : null }
   },
-  sourceExists: (root) => dbInDir(root, 'deveco') !== null || findDevecoDb() !== null,
+  sourceExists: (root) => findDevecoDb(root) !== null,
+  watchPaths: (sourceRoot) => {
+    const db = findDevecoDb(sourceRoot)
+    if (db) return [path.dirname(db)]
+    return [...new Set([sourceRoot, ...devecoRoots()].filter(Boolean))].filter((d) =>
+      fs.existsSync(d)
+    )
+  },
   watch: {
     match: /\.db(-wal)?$/i,
     rescan: true

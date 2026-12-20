@@ -133,11 +133,12 @@ export function parseDroidSession(file: string): RawSession | null {
     }
     if (!header && ev.type === 'session_start') {
       header = ev as DroidStart
-      copying = header.forkedAtMessageId != null
+      copying = Boolean(header.forkedAtMessageId?.trim())
       continue
     }
     if (copying) {
-      if (ev.id && ev.id === header?.forkedAtMessageId) copying = false
+      const forkId = header?.forkedAtMessageId?.trim()
+      if (forkId && ev.id === forkId) copying = false
       continue
     }
     if (ev.type !== 'message' || !ev.message) continue
