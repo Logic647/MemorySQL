@@ -12,10 +12,12 @@
   2. `scripts/nas-probe-selftest{,-stub}.mjs`:改用 `stub-session.marker` 推进数据目录 mtime(此前写纯文本到 `.jsonl` 被本次修好的 `checkJsonl` 漂移检测真实拦下);
   3. 新增 `.gitattributes` 锁定 `*.mjs` / `*.sh` 为 LF 行尾(`text eol=lf`),修复 `windows-latest` 默认 CRLF 检出导致 Vitest 加载带 `#!/usr/bin/env node` 的 3 个 `.mjs` 脚本报 `SyntaxError` 的问题。
 - **macOS 双架构清单合并与转正**:`out/tmp/finish-mac-manifest.mjs` Range 抽取合并 `arm64`/`x64` 清单并经 `electron-updater` 校验通过(`VERIFY OK`),`scripts/publish-release.mjs` 断言全部 20 项必备资产通过后一键转正。
-- **官网与更新链路验收**:
+- **官网、看板与包管理器收尾验收**:
   - `website/releases.json` 已重新生成至 `0.8.0`(6 项面向用户安装包);
   - 6 个 `0.8.0` 安装包已由 `scripts/sync-downloads.mjs` 逐字节 SHA-256 校验下载,并经 Git Bash `scp -O` 上传至 ECS `/var/www/msql-downloads/`(官网 `/health` 返回 `dlCachedFiles: 24`);
-  - GitHub 侧三清单(`latest.yml` / `latest-linux.yml` / `latest-mac.yml`)与官网 `https://memorysql.top/updates/latest{,-linux,-mac}.yml`、`https://memorysql.top/api/download` 均已公网 200 返回 `0.8.0`。
+  - ECS `/root/MemorySQL` 已通过增量 `git bundle` 无损 fast-forward 至 `c92b426`(工作区干净),无 `--update-env` 重启 `msql-website` 与 `msql-upstream-watch`(均切至 `0.8.0` 在线,环境变量保留完整);公网五项验收全绿(`/` 展示 25 家 agent / Antigravity / 9 个 MCP 工具、`/api/download` 返 `live 0.8.0`、`/updates/latest{,-linux,-mac}.yml` 返 `0.8.0`、`HEAD /dl?file=MemorySQL-Setup-0.8.0.exe` 200 且字节数精确匹配);
+  - GitHub 侧三清单(`latest.yml` / `latest-linux.yml` / `latest-mac.yml`)均已公网 200 返回 `0.8.0`;
+  - winget 升版 PR 已提交:[microsoft/winget-pkgs#512197](https://github.com/microsoft/winget-pkgs/pull/512197)(含 25 家 agent / Antigravity / 三层记忆描述与 `v0.8.0` `ReleaseNotesUrl`,SHA-256 校验通过)。
 - **发版说明(`docs/releases/v0.8.0-notes.md`)**:严格按 `docs/RELEASE.md` 规范只写面向用户的三层记忆、Antigravity 适配与稳定性/隐私修复。
 
 ---
