@@ -28,9 +28,10 @@ let refinePrompts: string[] = []
 
 const nowSec = (): number => Math.floor(Date.now() / 1000)
 
-function initPlugin(): void {
+function initPlugin(extra: { headless?: boolean } = {}): void {
   const ctx = {
     id: 'project-digest',
+    headless: extra.headless,
     log: { info: () => {}, warn: () => {}, error: () => {} },
     db: { migrate: () => {}, sqlite: db },
     settings: {
@@ -307,6 +308,42 @@ describe('安静期起算点', () => {
       events.emit('ingest:result', [9])
       await vi.advanceTimersByTimeAsync(6_000)
       expect(digestCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  /**
+   * 无头命令(--scan / --digest …)与 GUI 实例并存:同一份数据、两个进程。入库事件
+   * 在 GUI 进程里会排定时总结,在无头进程里必须跳过,否则两边各跑一遍 LLM
+   * (magpie 插件 issue #2617 的同一类问题)。显式的 runNow(--digest 走的路径)不受影响。
+   */
+  it('ctx.headless(无头命令进程):入库事件不排定时总结,显式 runNow 照常可用', async () => {
+    addProject(1, 'demo')
+    addSession(1, 1, nowSec() - 3 * 3600)
+    addProject(2, 'demo2')
+    addSession(2, 2, nowSec() - 3 * 3600)
+    refineMode = 'throw'
+    vi.useFakeTimers()
+    try {
+      // 对照:普通(GUI)进程里,已安静满期的项目 5 秒后就会排上总结
+      initPlugin()
+      events.emit('ingest:result', [1])
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(refineCalls).toBe(1)
+
+      // 无头进程:同样的数据、同样的事件,不排
+      events = new EventBus()
+      initPlugin({ headless: true })
+      events.emit('ingest:result', [2])
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(refineCalls).toBe(1)
+      expect(digestCount()).toBe(1)
+
+      // --digest 走的是显式命令,照常工作
+      await handlers.get('runNow')!({ projectId: 2 })
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(refineCalls).toBe(2)
     } finally {
       vi.useRealTimers()
     }

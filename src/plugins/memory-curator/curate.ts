@@ -312,11 +312,15 @@ export function applyCuration(
 ): ApplyResult {
   const now = args.now ?? Date.now()
   const source = args.scope === 'global' ? 'llm-curator:global' : `llm-curator:project:${args.projectId}`
+  // 只认「应用时仍然 active」的行:LLM 调用最长 120s,期间用户可能已经把某条记忆
+  // 停用 —— 那时 update 若照常生效,会把它重新激活(locked 只挡得住用户编辑过的行)。
+  // 应用前重读一遍,状态变了就跳过(对齐 magpie 插件评审 #1403 第 11 条:
+  // 「LLM 调用期间变过的行一律跳过」)。
   const owned = sqlite
     .prepare(
       `SELECT id, locked, kind, content, confidence, updated_at
          FROM memories
-        WHERE deleted = 0 AND scope = ? AND (project_id IS ?)`
+        WHERE deleted = 0 AND status = 'active' AND scope = ? AND (project_id IS ?)`
     )
     .all(args.scope, args.scope === 'global' ? null : args.projectId) as Array<{
     id: number

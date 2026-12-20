@@ -161,6 +161,29 @@ describe('applyCuration', () => {
     expect(rowOf(retireId).status).toBe('retired')
   })
 
+  /**
+   * LLM 调用期间行被用户停用:应用时必须跳过。locked 只挡得住用户编辑过的行,
+   * 手动「停用」不改 locked —— 以前 update 会把它重新激活。
+   * (对齐 magpie 插件评审 #1403 第 11 条:LLM 调用期间变过的行一律跳过)
+   */
+  it('LLM 调用期间被用户停用的行不再被 update 重新激活', () => {
+    const justRetiredId = addMemory({ content: '用户刚停用的记忆', kind: 'fact' })
+    // 模拟:LLM 还没返回,用户已经在记忆页把这条停用了
+    db.prepare(`UPDATE memories SET status = 'retired' WHERE id = ?`).run(justRetiredId)
+    const res = applyCuration(db, {
+      scope: 'project',
+      projectId,
+      ops: [
+        { op: 'update', id: justRetiredId, kind: 'fact', content: 'LLM 想改写的版本', confidence: 0.9 },
+        { op: 'retire', id: justRetiredId, reason: '对已停用的行重复操作也不生效' }
+      ],
+      cap: 80
+    })
+    expect(res).toMatchObject({ added: 0, updated: 0, retired: 0, skipped: 2 })
+    expect(rowOf(justRetiredId).status).toBe('retired')
+    expect(rowOf(justRetiredId).content).toBe('用户刚停用的记忆')
+  })
+
   it('用户锁定的条目不会被 update/retire,新增同内容也不会覆盖', () => {
     const lockedId = addMemory({ content: '用户手写', locked: 1 })
     const res = applyCuration(db, {

@@ -152,3 +152,29 @@ describe('stopAll:逐插件隔离', () => {
     expect(unwatched).toBe(1)
   })
 })
+
+/**
+ * 无头命令(--scan / --sync / --digest …)故意绕过单实例锁,会和 GUI 实例并存。
+ * 宿主把 headless 标在 ctx 上,插件里事件驱动的后台任务据此跳过
+ * (magpie 插件 issue #2617 的同一类问题:两个进程对同一份数据各跑一遍 LLM)。
+ */
+describe('headless 标记', () => {
+  it('构造参数 headless → ctx.headless === true;不带时为 false(GUI 与单测的默认)', async () => {
+    const seen: string[] = []
+    const make = (headless?: boolean): PluginHost => {
+      const host = new PluginHost({} as never, {} as never, makeSettings(), {} as never, { headless })
+      host.add(
+        plugin('probe', {
+          init: (ctx) => {
+            seen.push(`${ctx.id}:${ctx.headless === true}`)
+          }
+        })
+      )
+      return host
+    }
+    await make().initAll()
+    await make(true).initAll()
+    await make(false).initAll()
+    expect(seen).toEqual(['probe:false', 'probe:true', 'probe:false'])
+  })
+})

@@ -521,6 +521,57 @@ describe('memory_write attribution + dedup', () => {
   })
 })
 
+/**
+ * magpie 插件评审 #1403 must-fix 3 的桌面端版本:显式传了 project 却匹配不上时不得
+ * 静默兜底 —— 以前 memory_write 会把它写成**全局**记忆,get_context / brief 会回退到
+ * **最近活跃的另一个项目**(调用方以为拿到的就是自己要的项目)。
+ */
+describe('project 未匹配时不静默兜底', () => {
+  const ghost = '不存在的项目xyz'
+
+  it('memory_write:project 匹配不上 → 报错,不写成全局;显式 scope=global 才落全局', async () => {
+    const out = await call('memory_write', { kind: 'fact', content: '拼错项目的记忆', project: ghost })
+    expect(out).toContain('写入失败')
+    expect(out).toContain('未找到项目')
+    expect(
+      db.prepare(`SELECT COUNT(*) n FROM memories WHERE content = '拼错项目的记忆'`).get()
+    ).toEqual({ n: 0 })
+
+    const explicit = await call('memory_write', {
+      kind: 'fact',
+      content: '明确要写全局的记忆',
+      project: ghost,
+      scope: 'global'
+    })
+    expect(explicit).toContain('已写入记忆')
+    expect(explicit).toContain('scope=global')
+  })
+
+  it('memory_get_context:project 匹配不上 → 只有全局记忆 + 说明,不回退到最近活跃项目', async () => {
+    const ctx = await call('memory_get_context', { project: ghost })
+    expect(ctx).toContain(`未找到与「${ghost}」匹配的项目`)
+    expect(ctx).toContain('全局记忆内容示例部署流程')
+    // 种子数据里 MemorySQL 是最近活跃的项目,以前会被当成「你要的项目」整包端出来
+    expect(ctx).not.toContain('## 项目: MemorySQL')
+    expect(ctx).not.toContain('#10')
+    expect(ctx).not.toContain('实现 FTS 触发器')
+  })
+
+  it('memory_get_project_brief:project 匹配不上 → 同样不回退,不端别的项目的会话', async () => {
+    const brief = await call('memory_get_project_brief', { project: ghost })
+    expect(brief).toContain(`未找到与「${ghost}」匹配的项目`)
+    expect(brief).toContain('全局记忆内容示例部署流程')
+    expect(brief).not.toContain('# 项目交接简报: MemorySQL')
+    expect(brief).not.toContain('#10')
+    expect(brief).not.toContain('上一棒进行到哪')
+  })
+
+  it('没传 project 时仍落到最近活跃项目(原有行为不变)', async () => {
+    const ctx = await call('memory_get_context', {})
+    expect(ctx).toContain('## 项目: MemorySQL')
+  })
+})
+
 describe('memory_log_progress + brief', () => {
   it('writes a candidate progress memory linked to the project', async () => {
     const out = await call('memory_log_progress', {

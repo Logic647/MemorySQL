@@ -463,7 +463,8 @@ const plugin: MemorySQLPlugin = {
     }
 
     ctx.events.on('ingest:result', (...args: unknown[]) => {
-      if (!enabled()) return
+      // 无头命令与 GUI 并存时不排定时总结(见 PluginContext.headless)
+      if (ctx.headless || !enabled()) return
       const sessionIds = (args[0] as number[] | undefined) ?? []
       if (sessionIds.length === 0) return
       const ph = sessionIds.map(() => '?').join(',')
@@ -483,7 +484,8 @@ const plugin: MemorySQLPlugin = {
     // 只数「已安静 quietMinutes 的会话」——刚开的对话不算未覆盖,否则一启动就把
     // 用户正在聊的会话拉进总结。
     const catchup = setTimeout(() => {
-      if (!enabled()) return
+      // 无头命令跑得再久(--digest 要等 LLM)也不在第二个进程里补跑
+      if (ctx.headless || !enabled()) return
       const now = Date.now()
       const cutoffSec = digestCutoffSec({ quietMinutes: quietMinutes(), now })
       for (const { id } of stmtProjectsWithSessions.all() as Array<{ id: number }>) {

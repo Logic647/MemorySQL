@@ -147,7 +147,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
   )
   const stmtSessionFind = sqlite.prepare(
     `SELECT id, content_hash, title_locked, title, cwd, project_id, summary, last_message_at,
-            is_subagent, parent_external_id, parent_session_id, archived
+            ended_at, is_subagent, parent_external_id, parent_session_id, archived
      FROM sessions WHERE agent_type = ? AND external_id = ?`
   )
   const stmtSessionIns = sqlite.prepare(`
@@ -180,10 +180,10 @@ export function createIngestService(deps: IngestDeps): IngestService {
                 AND p.deleted = 0)
      WHERE is_subagent = 1 AND parent_session_id IS NULL AND parent_external_id IS NOT NULL
   `)
-  // hash unchanged: only project/cwd/title/last_message_at may still need a refresh
+  // hash unchanged: only project/cwd/title/last_message_at/ended_at may still need a refresh
   const stmtSessionMeta = sqlite.prepare(`
     UPDATE sessions SET project_id = @project_id, cwd = @cwd, title = @title,
-      last_message_at = @last_message_at, updated_at = @updated_at,
+      last_message_at = @last_message_at, ended_at = @ended_at, updated_at = @updated_at,
       is_subagent = @is_subagent, parent_external_id = @parent_external_id,
       archived = @archived
     WHERE id = @id
@@ -340,6 +340,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
           project_id: number | null
           summary: string | null
           last_message_at: number | null
+          ended_at: number | null
           is_subagent: number
           parent_external_id: string | null
           parent_session_id: number | null
@@ -381,11 +382,16 @@ export function createIngestService(deps: IngestDeps): IngestService {
       // refresh last_message_at here. Keep it monotonic and refresh it too.
       const lastMessageAt = latestMessageTs(s) ?? s.endedAt ?? null
       const needLast = lastMessageAt != null && lastMessageAt > (existing.last_message_at ?? 0)
+      // ended_at 同理:内容没变但会话又被打开过(适配器报了更晚的结束时间)。
+      // 这条分支过去只刷新 last_message_at,ended_at 会一直停在第一次入库时的值
+      // (同步合并的同一分支也是,见 sync-merge.ts)。
+      const endedAt = s.endedAt ?? null
+      const needEnded = endedAt != null && endedAt > (existing.ended_at ?? 0)
       const needSub =
         isSubagent !== existing.is_subagent || parentExternalId !== (existing.parent_external_id ?? null)
       // 归档只升不降(MAX),所以仅当源标记了归档且本地还是 0 时才算"需要动"
       const needArch = archived === 1 && existing.archived === 0
-      if (!needTitle && !needCwd && !needProject && !needLast && !needSub && !needArch) {
+      if (!needTitle && !needCwd && !needProject && !needLast && !needEnded && !needSub && !needArch) {
         return { outcome: 'skipped' }
       }
       stmtSessionMeta.run({
@@ -394,6 +400,7 @@ export function createIngestService(deps: IngestDeps): IngestService {
         cwd: effectiveCwd,
         title: nextTitle,
         last_message_at: needLast ? lastMessageAt : existing.last_message_at,
+        ended_at: needEnded ? endedAt : existing.ended_at,
         updated_at: now(),
         is_subagent: isSubagent,
         parent_external_id: parentExternalId,

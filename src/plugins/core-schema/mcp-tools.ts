@@ -427,7 +427,11 @@ export function createMcpTools(deps: {
     // (实测:标题是「嵌入式…省赛」,总结正文却是「冰冰快答小助手」)。
     const match = keyword ? matchProjectKeyword(keyword) : null
     const matched = (match?.rows ?? []) as ProjectRow[]
-    const active = findProject(undefined)
+    // 显式传了 project 却没匹配上 → **不回退**到最近活跃项目:那是另一个项目的记忆/总结/
+    // 会话,当成「你要的项目」给出去比不给更糟,调用方根本看不出来。只给全局记忆 + 说明;
+    // 没传 project 才落到最近活跃项目。(magpie 插件评审 #1403 must-fix 3)
+    const unmatched = Boolean(keyword) && match === null
+    const active = unmatched ? null : findProject(undefined)
     const project = matched[0] ?? active
     // 即使调用方没传 project,也落到最近活跃项目:这样「全局 + 项目记忆 + 总结」
     // 每次都有;过去 projectIds=null 会既不带项目记忆也不带 digest。
@@ -439,7 +443,8 @@ export function createMcpTools(deps: {
       ? renderMemoryBlock(`## 项目记忆: ${project?.name ?? '(未指定)'}`, projectRows, 2600)
       : null
     touchMemories([...globalBlock.ids, ...(projectBlock?.ids ?? [])])
-    const sessions = recentSessionsOf(projectIds, 5)
+    // 未匹配时不列会话:recentSessionsOf(null) 会把**所有项目**最近的会话端出来
+    const sessions = recentSessionsOf(unmatched ? [] : projectIds, 5)
 
     const parts: string[] = ['# MemorySQL 续接上下文\n']
     if (agent) parts.push(`> 记忆按 agent 过滤: ${agent}(含全局记忆)\n`)
@@ -447,6 +452,11 @@ export function createMcpTools(deps: {
     // agent 需要知道怎么改参数才能拿到另一个项目(2026-11-23 #574 教训)
     const matchNote = match ? describeProjectMatch(match, keyword ?? '') : null
     if (matchNote) parts.push(`${matchNote}\n`)
+    if (unmatched) {
+      parts.push(
+        `> 项目解析:未找到与「${keyword}」匹配的项目,以下**只有全局记忆**(没有回退到最近活跃项目)。可传完整项目名或路径重查;按内容找会话请用 memory_search。\n`
+      )
+    }
 
     parts.push(globalBlock.text)
     if (project) {
@@ -470,7 +480,7 @@ export function createMcpTools(deps: {
       parts.push('- 最近会话:')
       for (const s of sessions) parts.push(`  - ${sessionLine(s)}`)
     } else {
-      parts.push('- (该项目暂无会话记录)')
+      parts.push(unmatched ? '- (未匹配到项目,未列会话)' : '- (该项目暂无会话记录)')
     }
 
     if (includeLast && sessions.length > 0) {
@@ -487,12 +497,15 @@ export function createMcpTools(deps: {
   const buildBrief = (args: Record<string, unknown>): string => {
     const keyword = typeof args.project === 'string' ? args.project : undefined
     const agent = typeof args.agent === 'string' && args.agent.trim() ? args.agent.trim() : undefined
-    const project = findProject(keyword)
+    // 显式传了 project 却没匹配上 → 不回退到最近活跃项目(同 buildContext)
+    const briefMatch = keyword ? matchProjectKeyword(keyword) : null
+    const project = keyword && briefMatch === null ? null : findProject(keyword)
     // 与 buildContext 同口径:同名项目合并成一份集合,标题/总结/会话列表共用它
     const match = keyword ? matchProjectKeyword(keyword) : null
     const matched = (match?.rows ?? []) as ProjectRow[]
     const projectIds = matched.length > 0 ? matched.map((p) => p.id) : project ? [project.id] : null
-    const sessions = recentSessionsOf(projectIds, 8)
+    // 未匹配时不列会话:recentSessionsOf(null) 会把所有项目最近的会话端出来
+    const sessions = recentSessionsOf(projectIds ?? (keyword ? [] : null), 8)
 
     const parts: string[] = [
       `# 项目交接简报: ${project?.name ?? '(未指定项目)'}`,
@@ -500,6 +513,11 @@ export function createMcpTools(deps: {
     ]
     const matchNote = match ? describeProjectMatch(match, keyword ?? '') : null
     if (matchNote) parts.push(matchNote)
+    if (keyword && briefMatch === null) {
+      parts.push(
+        `> 项目解析:未找到与「${keyword}」匹配的项目,以下**只有全局记忆**(没有回退到最近活跃项目)。可传完整项目名或路径重查。`
+      )
+    }
     if (project?.path) parts.push(`- 路径: ${project.path}`)
     if (project?.tech_stack) parts.push(`- 技术栈: ${project.tech_stack}`)
     if (agent) parts.push(`- 面向 agent: ${agent}(记忆含全局)`)
@@ -945,7 +963,7 @@ export function createMcpTools(deps: {
       name: 'memory_write',
       description:
         '【何时调用】用户表达了偏好/习惯、你们拍板了架构决策、或确认了一个以后还会用到的事实 —— **当场记一条**,不必等用户要求。\n' +
-        '写入长期记忆:默认全局;带 project 时写成该项目记忆;也可显式 scope=global/project。一条只写一件事,内容完全相同时拒绝重复写入。',
+        '写入长期记忆:默认全局;带 project 时写成该项目记忆(project 匹配不上会报错,不会悄悄写成全局);也可显式 scope=global/project。一条只写一件事,内容完全相同时拒绝重复写入。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -973,7 +991,10 @@ export function createMcpTools(deps: {
         const keyword = typeof args.project === 'string' && args.project.trim() ? args.project.trim() : undefined
         const project = keyword ? findProjectByKeyword(keyword) : null
         const scopeArg = args.scope === 'project' || args.scope === 'global' ? args.scope : undefined
-        const scope = scopeArg ?? (project ? 'project' : 'global')
+        // 带了 project 就默认是项目记忆 —— **哪怕没匹配上**。过去按「匹配上才算项目」推断,
+        // 拼错的项目名会让记忆静默落成全局(范围错了还看不出来);现在未匹配直接报错,
+        // 确实要写全局请显式 scope=global 或不带 project。(magpie 插件评审 #1403 must-fix 3)
+        const scope = scopeArg ?? (keyword ? 'project' : 'global')
         if (scope === 'project' && !project) {
           return `写入失败:未找到项目「${keyword ?? ''}」,无法写入项目记忆(可先不带 project 写成全局记忆)`
         }

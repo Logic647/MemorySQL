@@ -6,20 +6,20 @@
  * 安装数),而更新包本身仍然从 GitHub 下载(清单里的 url 会被服务器改写成
  * 绝对地址),下载速度不受影响。
  *
- * 用户可以在设置里关掉这个匿名统计:关掉后 feed 返回 null,electron-updater
- * 走打包时写入的 GitHub provider;显式的 `updater:feed`(自建镜像)优先级最高。
+ * 这项统计默认开启,且**没有关闭开关** —— 设置页与 settings.json 都不提供
+ * (2026-12-20 的产品决定:0.7.12 的「更新与统计」开关与 `updater:anonymousStats`
+ * 手动键均已移除,后者即使留在旧 settings.json 里也不再读取;披露见 PRIVACY.md 3.2)。
+ * 显式的 `updater:feed`(自建镜像)优先级最高。
  */
 
 export const OFFICIAL_UPDATE_FEED = 'https://memorysql.top/updates'
 
 type SettingsGet = (key: string, defaultValue: unknown) => unknown
 
-export function resolveUpdaterFeed(get: SettingsGet): string | null {
+export function resolveUpdaterFeed(get: SettingsGet): string {
   const explicit = get('updater:feed', undefined)
   if (typeof explicit === 'string' && /^https?:\/\//.test(explicit)) {
     return explicit.replace(/\/+$/, '')
   }
-  // 默认开启:只发送「有人在检查更新」这件事(版本清单请求),不含任何本机数据
-  const anonymous = get('updater:anonymousStats', true)
-  return anonymous === false ? null : OFFICIAL_UPDATE_FEED
+  return OFFICIAL_UPDATE_FEED
 }

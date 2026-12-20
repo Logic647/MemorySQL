@@ -20,6 +20,17 @@ export interface LlmConfig {
   anthropicModel: string
   ollamaUrl: string
   ollamaModel: string
+  /**
+   * 结构化任务(项目总结 / 记忆整理 / 冲突检测)的输出 token 上限;'' = 用各任务自带的默认值。
+   * 推理型模型把输出预算花在「思考」上,正文容易被上限截断 —— 截断按失败处理
+   * (见 LlmTruncatedError),这时调高它。
+   */
+  jsonMaxTokens: string
+  /**
+   * OpenAI 兼容引擎的 `reasoning_effort`;'' = 不发送。只在服务商明确支持时填写
+   * (给不支持的模型发会 400)。降低推理强度 = 把 token 预算让给 JSON 正文。
+   */
+  reasoningEffort: string
 }
 
 export const LLM_DEFAULTS: LlmConfig = {
@@ -32,7 +43,66 @@ export const LLM_DEFAULTS: LlmConfig = {
   anthropicBaseUrl: 'https://api.anthropic.com',
   anthropicModel: 'claude-3-5-haiku-latest',
   ollamaUrl: 'http://127.0.0.1:11434',
-  ollamaModel: 'qwen2.5:7b'
+  ollamaModel: 'qwen2.5:7b',
+  jsonMaxTokens: '',
+  reasoningEffort: ''
+}
+
+/** `reasoning_effort` 的合法取值(各家 OpenAI 兼容实现的最大公约数);其余一律不发送。 */
+const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high'])
+
+/** 设置里的推理强度 → 请求字段值;空或不认识 → null(不发送,免得不支持的端点回 400)。 */
+export function normalizeReasoningEffort(value: string | undefined): string | null {
+  const v = (value ?? '').trim().toLowerCase()
+  return REASONING_EFFORTS.has(v) ? v : null
+}
+
+/**
+ * 模型输出被 token 上限截断(OpenAI 兼容 `finish_reason=length` / Anthropic
+ * `stop_reason=max_tokens` / Ollama `done_reason=length`)。
+ *
+ * 结构化任务(整理记忆、项目总结、冲突检测)拿到半截 JSON 时**必须**按失败处理。
+ * magpie 插件 issue #2616:推理型模型把输出预算全花在「思考」上,回包只剩
+ * `{"merge":[`,调用方解析不出操作就当成「无需修改」记了成功 —— 改动全丢,
+ * 而且下一轮不会再重试。这里把它变成一个明确的错误。
+ */
+export class LlmTruncatedError extends Error {
+  constructor(readonly maxTokens: number) {
+    super(
+      `LLM 输出被 token 上限(${maxTokens})截断,已按失败处理(结果不完整)。` +
+        '推理型模型会把输出预算花在思考上:在 设置 → 智能引擎 调高「结构化任务输出上限」、' +
+        '降低推理强度,或换非推理模型'
+    )
+    this.name = 'LlmTruncatedError'
+  }
+}
+
+/** 从三家响应里取正文与「是否被上限截断」(纯函数,各家字段由单测锁定)。 */
+export function readLlmReply(
+  provider: LlmProviderId,
+  data: Record<string, unknown>
+): { text: string; truncated: boolean } {
+  if (provider === 'anthropic') {
+    const content = data.content as Array<{ type: string; text?: string }> | undefined
+    return {
+      text: content?.map((c) => c.text ?? '').join('') ?? '',
+      truncated: data.stop_reason === 'max_tokens'
+    }
+  }
+  if (provider === 'ollama') {
+    const message = data.message as { content?: string } | undefined
+    return {
+      text: message?.content ?? '',
+      truncated: String(data.done_reason ?? '').toLowerCase() === 'length'
+    }
+  }
+  const choices = data.choices as
+    | Array<{ message?: { content?: string }; finish_reason?: string }>
+    | undefined
+  return {
+    text: choices?.[0]?.message?.content ?? '',
+    truncated: String(choices?.[0]?.finish_reason ?? '').toLowerCase() === 'length'
+  }
 }
 
 const SYSTEM_PROMPT =
@@ -85,7 +155,8 @@ export function parseLlmResponse(text: string): { title: string; summary: string
  * 需要 `max_completion_tokens` 的家(MiMo)由预设声明 tokens:'both'。
  */
 export function openaiCompatRequest(
-  cfg: Pick<LlmConfig, 'preset' | 'openaiBaseUrl' | 'openaiKey' | 'openaiModel'>,
+  cfg: Pick<LlmConfig, 'preset' | 'openaiBaseUrl' | 'openaiKey' | 'openaiModel'> &
+    Partial<Pick<LlmConfig, 'reasoningEffort'>>,
   transcript: string,
   maxTokens: number,
   system: string = SYSTEM_PROMPT
@@ -108,6 +179,9 @@ export function openaiCompatRequest(
   if ((presetById(cfg.preset)?.tokens ?? 'max_tokens') === 'both') {
     body.max_completion_tokens = maxTokens
   }
+  // 推理强度:只在用户显式填了合法值时发送(不填就不带这个字段)
+  const effort = normalizeReasoningEffort(cfg.reasoningEffort)
+  if (effort) body.reasoning_effort = effort
   return {
     url: `${cfg.openaiBaseUrl.replace(/\/$/, '')}/chat/completions`,
     headers,
@@ -141,7 +215,13 @@ async function callLlm(
   // reasoner 类)会被思考 token 吃光而截断 → 解析失败 → 摘要静默退化成空串。
   maxTokens = 800,
   system?: string,
-  timeoutMs = 45_000
+  timeoutMs = 45_000,
+  /**
+   * requireComplete:结构化任务用 —— 回包被 token 上限截断时抛 LlmTruncatedError,
+   * 而不是把半截正文交给调用方(调用方解析不出操作会误判成「无需修改」)。
+   * 会话摘要不要求:半截标题/摘要照旧交给容错解析。
+   */
+  opts: { requireComplete?: boolean } = {}
 ): Promise<string> {
   transcript = redactWithCount(transcript).text
   const controller = new AbortController()
@@ -189,16 +269,9 @@ async function callLlm(
     })
     if (!res.ok) throw new Error(`LLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
     const data = (await res.json()) as Record<string, unknown>
-    if (cfg.provider === 'anthropic') {
-      const content = data.content as Array<{ type: string; text?: string }> | undefined
-      return content?.map((c) => c.text ?? '').join('') ?? ''
-    }
-    if (cfg.provider === 'ollama') {
-      const message = data.message as { content?: string } | undefined
-      return message?.content ?? ''
-    }
-    const choices = data.choices as Array<{ message?: { content?: string } }> | undefined
-    return choices?.[0]?.message?.content ?? ''
+    const reply = readLlmReply(cfg.provider, data)
+    if (opts.requireComplete && reply.truncated) throw new LlmTruncatedError(maxTokens)
+    return reply.text
   } finally {
     clearTimeout(timer)
   }
@@ -239,13 +312,32 @@ const plugin: MemorySQLPlugin = {
     // raw completion access for other plugins (memory refinement, project
     // digest etc.). system/maxTokens 可覆盖 —— 会话摘要走默认 SYSTEM_PROMPT,
     // 其他用途传自己的系统提示词;describe() 给调用方标注产物来源模型。
+    /**
+     * 结构化任务的输出上限覆盖:'' = 各任务自带默认(整理 5000/3500、总结 3200~8000…)。
+     * 一旦设置就对所有 JSON 任务生效 —— 用推理型模型的用户不必知道每个任务的内部预算。
+     */
+    const jsonMaxTokens = (): number => {
+      const raw = Number(ctx.settings.get<string>('jsonMaxTokens', ''))
+      if (!Number.isFinite(raw) || raw <= 0) return 0
+      return Math.min(32768, Math.max(512, Math.floor(raw)))
+    }
     ctx.services.provide('llm-refine', {
       available: () => provider.available(),
       refine: async (
         prompt: string,
         opts?: { system?: string; maxTokens?: number; timeoutMs?: number }
-      ): Promise<string> =>
-        callLlm(getConfig(), prompt, opts?.maxTokens ?? 2000, opts?.system, opts?.timeoutMs),
+      ): Promise<string> => {
+        const cap = jsonMaxTokens()
+        return callLlm(
+          getConfig(),
+          prompt,
+          cap > 0 ? cap : (opts?.maxTokens ?? 2000),
+          opts?.system,
+          opts?.timeoutMs,
+          // 结构化结果必须完整:半截 JSON 对调用方来说比报错更糟(会被当成「无需修改」)
+          { requireComplete: true }
+        )
+      },
       describe: (): string => {
         const cfg = getConfig()
         if (cfg.provider === 'openai') return cfg.openaiModel || 'openai-compat'
@@ -274,13 +366,29 @@ const plugin: MemorySQLPlugin = {
       const t0 = Date.now()
       try {
         // 512 上限给推理型模型留出思考 token(MiMo 实测一次推理就烧 ~136)
-        const text = await callLlm(cfg, '连通性测试,请直接回复两个字符:ok', 512)
+        const text = await callLlm(
+          cfg,
+          '连通性测试,请直接回复两个字符:ok',
+          512,
+          undefined,
+          undefined,
+          { requireComplete: true }
+        )
         const ms = Date.now() - t0
         if (!text.trim()) {
           return { ok: false as const, message: `服务有响应但内容为空(${ms}ms),可能是推理型模型被 token 上限截断`, ms }
         }
         return { ok: true as const, message: `连接成功(${ms}ms):${text.trim().slice(0, 40)}`, ms }
       } catch (e) {
+        // 推理型模型把 512 token 的测试预算全花在思考上:HTTP 是通的,不算「连接失败」
+        if (e instanceof LlmTruncatedError) {
+          const ms = Date.now() - t0
+          return {
+            ok: true as const,
+            message: `连接成功(${ms}ms);这是推理型模型,512 token 的测试预算被思考占满 —— 正式任务请留意「结构化任务输出上限」`,
+            ms
+          }
+        }
         return { ok: false as const, message: `连接失败:${String(e instanceof Error ? e.message : e)}` }
       }
     })
@@ -351,6 +459,12 @@ const plugin: MemorySQLPlugin = {
         if (typeof value !== 'string') continue
         if (key === 'provider' && !VALID_PROVIDERS.has(value)) continue
         if (key === 'preset' && !VALID_PRESETS.has(value)) continue
+        // 结构化任务输出上限:'' 或 512~32768 的整数;其余(负数/小数/乱填)不落盘
+        if (key === 'jsonMaxTokens' && value.trim() !== '') {
+          const n = Number(value.trim())
+          if (!Number.isInteger(n) || n < 512 || n > 32768) continue
+        }
+        if (key === 'reasoningEffort' && value.trim() !== '' && !normalizeReasoningEffort(value)) continue
         // masked values from the UI never overwrite a stored key
         if ((key === 'openaiKey' || key === 'anthropicKey') && value.startsWith('•')) continue
         ctx.settings.set(key, value)

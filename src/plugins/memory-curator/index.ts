@@ -25,6 +25,8 @@ const CURATOR_TIMEOUT_MS = 120_000
 // 用户第二天在设置页看到「上次失败: This operation was aborted」。
 const isTransientLlmError = (err: unknown): boolean => {
   const msg = String(err instanceof Error ? err.message : err)
+  // 截断不是网络抖动:上限没变,重试只会再烧一次 token、拿到同样的半截结果
+  if (/截断/.test(msg)) return false
   return /aborted|abort|timeout|timed out|ECONN|fetch failed|network|socket|429|5\d\d/i.test(msg)
 }
 
@@ -129,7 +131,6 @@ const plugin: MemorySQLPlugin = {
           return await run()
         }
       }
-      const hasKey = (text: string): boolean => new RegExp(`"${key}"\\s*:`).test(text)
       const strict =
         system +
         '\n\n上一次输出无法解析。请只输出一个 JSON 对象,第一个字符必须是 {,最后一个必须是 },不要任何解释或代码块。'
@@ -139,13 +140,18 @@ const plugin: MemorySQLPlugin = {
        *  - 数组非空但条目全被校验丢弃(kind 写成 profile/note、id 不在允许集)
        *    → 解析失败,要重问;过去当成「无变更」还记成成功,顺手 retire 掉旧候选,
        *    项目记忆净减少
-       *  - 不是 JSON / 是「没有需要变更」话术 → 后者按成功
+       *  - 不是 JSON / 是「没有需要变更」话术 → 后者按成功;解析不了的半截 JSON 不算(见 evaluate)
        */
       const evaluate = (t: string): { ok: boolean; ops: CuratorOp[] } => {
         const r = parse(t)
         if (r.ops.length > 0) return { ok: true, ops: r.ops }
         if (r.rawCount > 0) return { ok: false, ops: [] }
-        if (hasKey(t) || looksLikeNoChange(t)) return { ok: true, ops: [] }
+        // 只有「没有需要变更」的话术算无变更。**含 `"project":` 却解析不了的半截 JSON
+        // 不算** —— 以前这里按无变更记成功:推理型模型的输出被 token 上限截断在
+        // `{"project": [` 之后,整理「成功」、水位推进、旧候选被 retire,而模型本来要做的
+        // 变更全丢了(magpie 插件 issue #2616 的同一类问题)。截断现在由 llm-refine
+        // 直接抛错;这里兜住 finish_reason 正常但 JSON 仍然残缺的情况:重问,再不行报错。
+        if (looksLikeNoChange(t)) return { ok: true, ops: [] }
         return { ok: false, ops: [] }
       }
       let text = await call(system)
@@ -464,13 +470,14 @@ const plugin: MemorySQLPlugin = {
     // ---- 触发 -------------------------------------------------------------
     ctx.events.on('digest:completed', (...args: unknown[]) => {
       const payload = (args[0] ?? {}) as { projectId?: number; digestId?: number; manual?: boolean }
-      if (!payload.projectId || !enabled()) return
+      // 无头命令(--digest)与 GUI 并存时不在这个进程里接着整理(见 PluginContext.headless)
+      if (!payload.projectId || ctx.headless || !enabled()) return
       enqueue(payload.projectId, { digestManual: payload.manual === true })
     })
 
     // 启动补跑:上次整理之后又产生了新总结的项目(最多等 5 分钟,不抢首屏)
     const startupTimer = setTimeout(async () => {
-      if (!enabled() || !hasDigestTable() || !(await isDigestEnabled())) return
+      if (ctx.headless || !enabled() || !hasDigestTable() || !(await isDigestEnabled())) return
       for (const row of stmtProjectsWithDigest.all() as Array<{ id: number; digestId: number | null }>) {
         if (!row.digestId) continue
         // 正在写代码/聊天的项目先不动:让下一次 digest:completed 来触发整理

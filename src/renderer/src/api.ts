@@ -424,12 +424,6 @@ export const api = {
       note?: string
       error?: string
     }>,
-  updatePrefs: (): Promise<{ anonymousStats: boolean }> =>
-    window.memorysql.invoke('memorysql:host:updatePrefs') as Promise<{ anonymousStats: boolean }>,
-  setUpdatePrefs: (anonymousStats: boolean): Promise<{ anonymousStats: boolean }> =>
-    window.memorysql.invoke('memorysql:host:setUpdatePrefs', { anonymousStats }) as Promise<{
-      anonymousStats: boolean
-    }>,
   rulesRemove: (
     agent: string,
     projectDir?: string

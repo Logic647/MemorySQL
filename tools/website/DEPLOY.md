@@ -36,7 +36,8 @@
 - `STATS_SALT` 必须设一个固定随机串(不设会用内置默认值,去重仍可用但不同机器不隔离)。
 - 聚合:`node tools/website/usage.mjs --dir=/var/www/msql-stats --days=30`
   → 每日去重安装 / 近 7 天 / 近 30 天 / 平台分布。
-- 客户端可在「设置 → 通用 → 更新与统计」关闭;关掉后走 GitHub,官网不再收到请求。
+- 客户端默认走官网,且**没有关闭开关**(设置页与 settings.json 都不提供,2026-12-20 起;0.7.12 的开关与
+  `updater:anonymousStats` 键已移除);只有显式配置自建镜像 `updater:feed` 的请求不经官网。
 - 上游取清单失败返回 502,客户端会自动回退 GitHub provider(`checkWithFeed`),更新不失联。
 
 ## 部署(阿里云 ECS,与 upstream-watch 同一台)

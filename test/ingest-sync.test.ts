@@ -73,6 +73,24 @@ describe('ingest rename/cwd sync (content_hash gate)', () => {
     expect(hit?.rowid).toBe(get('s1').id)
   })
 
+  /**
+   * 内容没变但会话又被打开过:哈希相同的分支以前只刷新 last_message_at,
+   * ended_at 会一直停在第一次入库时的值。
+   */
+  it('内容未变但适配器报了更晚的结束时间 → 刷新 ended_at(单调,不回退)', async () => {
+    await ingest.ingestSessions([session({ externalId: 's1', startedAt: 100, endedAt: 200 })])
+    expect(get('s1').ended_at).toBe(200)
+
+    const res = await ingest.ingestSessions([session({ externalId: 's1', startedAt: 100, endedAt: 900 })])
+    expect(res).toMatchObject({ updated: 1, skipped: 0 })
+    expect(get('s1').ended_at).toBe(900)
+
+    // 更早的结束时间不会把本地拉回去;没有别的变化 → 跳过
+    const again = await ingest.ingestSessions([session({ externalId: 's1', startedAt: 100, endedAt: 300 })])
+    expect(again).toMatchObject({ updated: 0, skipped: 1 })
+    expect(get('s1').ended_at).toBe(900)
+  })
+
   it('does not clobber a user-locked local title', async () => {
     const r = await ingest.ingestSessions([session({ externalId: 's1', title: 'external' })])
     const id = r.sessionIds[0]

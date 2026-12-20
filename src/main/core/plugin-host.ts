@@ -71,6 +71,13 @@ export interface PluginContext {
     set(key: string, value: unknown): void
   }
   readonly events: EventBus
+  /**
+   * 本进程是不是无头一次性命令(--scan / --sync / --digest …)。这类命令只 init、不 start
+   * (没有 watcher / MCP 监听),却会与正在运行的 GUI 实例并存 —— 它们**故意绕过**
+   * 单实例锁。事件驱动的后台任务(定时项目总结、记忆整理)必须据此跳过,否则两个
+   * 进程会对同一份数据各跑一遍 LLM。GUI 与单测的假 ctx 没有这个字段(= 不跳过)。
+   */
+  readonly headless?: boolean
   /** register a renderer-callable handler; full channel becomes `<id>:<name>` */
   readonly ipc: {
     handle(name: string, handler: IpcHandler): void
@@ -155,7 +162,8 @@ export class PluginHost {
     private readonly env: AppEnv,
     private readonly db: { migrate(pluginId: string, migrations: Migration[]): void; sqlite: Database.Database },
     private readonly settings: SettingsStore,
-    private readonly events: EventBus
+    private readonly events: EventBus,
+    private readonly options: { headless?: boolean } = {}
   ) {}
 
   /** Register built-in plugins; external directory loading arrives in M4. */
@@ -356,6 +364,7 @@ export class PluginHost {
         set: (key, value) => this.settings.set(`${id}:${key}`, value)
       },
       events: this.events,
+      headless: this.options.headless === true,
       ipc: {
         handle: (name, handler) => {
           const channel = `${id}:${name}`

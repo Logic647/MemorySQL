@@ -146,7 +146,9 @@ const BUILTIN_PLUGINS = [
 // kept for graceful shutdown on window close
 let running: { host: PluginHost; db: Db } | null = null
 
-async function bootstrap(opts: { deferStart?: boolean } = {}): Promise<{
+async function bootstrap(
+  opts: { deferStart?: boolean; headless?: boolean } = {}
+): Promise<{
   host: PluginHost
   db: Db
   events: EventBus
@@ -164,18 +166,25 @@ async function bootstrap(opts: { deferStart?: boolean } = {}): Promise<{
   nativeTheme.themeSource = normalizeThemeSetting(settings.get(THEME_KEY, 'system'))
   const db = new Db(env.dbPath)
   const events = new EventBus()
-  const host = new PluginHost(env, db, settings, events)
+  const host = new PluginHost(env, db, settings, events, { headless: opts.headless })
   for (const p of BUILTIN_PLUGINS) host.add(p)
   await loadExternalPlugins(env.dataDir, host)
   // init 只注册 IPC/服务(渲染层首帧要用);start 才建 watcher/HTTP 监听,
-  // GUI 路径把它推到窗口创建之后再跑(headless 仍在这里跑完)
+  // GUI 路径把它推到窗口创建之后再跑;无头命令(headless)从不 start
   await host.initAll()
   if (!opts.deferStart) await host.startAll()
   return { host, db, events, settings, env }
 }
 
 async function runHeadlessScan(): Promise<void> {
-  const { host, db } = await bootstrap()
+  // 无头命令只 init、**不 start**:这类命令故意绕过单实例锁(见下方 whenReady),会和
+  // 托盘里的 GUI 实例并存。过去这里跑完整的 startAll() —— 第二个进程照样起 watcher、
+  // 抢 MCP 端口(顺延到 8643),project-digest / memory-curator 挂在 init 里的启动补跑
+  // 定时器也照常挂着;命令跑得久一点(--digest 等 LLM 常超过 3 分钟)就会和 GUI 对
+  // 同一批项目各跑一遍 LLM 总结/整理(magpie 插件 issue #2617 的同一类问题)。
+  // 各命令用到的 IPC(scanNow / syncNow / runAll / reindex…)都注册在 init 阶段,不受影响;
+  // headless 标记让插件里事件驱动的后台任务自行跳过。
+  const { host, db } = await bootstrap({ deferStart: true, headless: true })
   const results: Record<string, unknown> = {}
   if (HEADLESS_SCAN) {
     const channels = new Set(host.listChannels())
@@ -353,7 +362,7 @@ let periodicUpdateTimer: ReturnType<typeof setInterval> | null = null
  * **下载仍走 GitHub**,不会重演 2026-11-10 那次「镜像下载更慢」。
  *
  * 服务器的请求日志按天去重(IP 只存加盐 hash)就是活跃安装数的近似来源。
- * 用户可在设置里关闭匿名统计(`updater:anonymousStats=false`,回到 GitHub),
+ * 匿名统计默认开启且没有关闭开关(设置页与 settings.json 都不提供,2026-12-20 起;披露见 PRIVACY.md 3.2);
  * 显式的 `updater:feed`(自建镜像)优先级最高;自定义源失败仍回退 GitHub。
  */
 function updaterFeedUrl(): string | null {
@@ -623,15 +632,6 @@ function registerHostChannels(
     electron: process.versions.electron ?? '',
     packaged: app.isPackaged
   }))
-  // 匿名更新统计开关:默认开(只让官网记录「有人在检查更新」),关掉即回 GitHub
-  hostChannels.set('memorysql:host:updatePrefs', () => ({
-    anonymousStats: settings.get<boolean>('updater:anonymousStats', true) !== false
-  }))
-  hostChannels.set('memorysql:host:setUpdatePrefs', (payload) => {
-    const { anonymousStats } = (payload ?? {}) as { anonymousStats?: boolean }
-    settings.set('updater:anonymousStats', anonymousStats !== false)
-    return { anonymousStats: anonymousStats !== false }
-  })
   hostChannels.set('memorysql:host:checkUpdate', async () => {
     if (!app.isPackaged) return { available: false, reason: '开发模式不检查更新' }
     // availability goes through the api.github.com releases endpoint (same
@@ -863,7 +863,9 @@ app.whenReady().then(async () => {
     // GUI mode is single-instance: a second launch would double the memory and
     // fight over the MCP port — focus the existing window instead. Headless
     // runs (--scan/--sync/…) intentionally bypass the lock so they can run
-    // alongside a live app.
+    // alongside a live app — safe only because headless runs never start plugins
+    // (see runHeadlessScan): no second watcher set, no MCP port race, no duplicate
+    // background digest/curator runs.
     if (!app.requestSingleInstanceLock()) {
       app.exit(0)
       return

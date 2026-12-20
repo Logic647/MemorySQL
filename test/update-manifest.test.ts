@@ -14,21 +14,15 @@ describe('resolveUpdaterFeed', () => {
   const getter = (values: Record<string, unknown>) => (k: string, d: unknown) =>
     Object.prototype.hasOwnProperty.call(values, k) ? values[k] : d
 
-  it('默认走官网(匿名统计开)', () => {
+  it('默认走官网,且没有关闭开关(0.7.12 遗留的 updater:anonymousStats 不再读取)', () => {
     expect(resolveUpdaterFeed(getter({}))).toBe(OFFICIAL_UPDATE_FEED)
-    expect(resolveUpdaterFeed(getter({ 'updater:anonymousStats': true }))).toBe(OFFICIAL_UPDATE_FEED)
-  })
-
-  it('关掉匿名统计 → null(回到打包时的 GitHub provider)', () => {
-    expect(resolveUpdaterFeed(getter({ 'updater:anonymousStats': false }))).toBeNull()
+    expect(resolveUpdaterFeed(getter({ 'updater:anonymousStats': false }))).toBe(OFFICIAL_UPDATE_FEED)
   })
 
   it('显式 updater:feed 优先级最高(自建镜像)', () => {
-    expect(
-      resolveUpdaterFeed(
-        getter({ 'updater:feed': 'https://mirror.example.com/updates/', 'updater:anonymousStats': false })
-      )
-    ).toBe('https://mirror.example.com/updates')
+    expect(resolveUpdaterFeed(getter({ 'updater:feed': 'https://mirror.example.com/updates/' }))).toBe(
+      'https://mirror.example.com/updates'
+    )
     // 非法值忽略
     expect(resolveUpdaterFeed(getter({ 'updater:feed': 'not-a-url' }))).toBe(OFFICIAL_UPDATE_FEED)
   })

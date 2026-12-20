@@ -235,16 +235,56 @@ export function mergeBundle(db: Database.Database, bundle: SyncBundle): MergeRep
          * (用户在本机改过的名字不被远端覆盖)。
          */
         const lock = db
-          .prepare(`SELECT title_locked, title, summary FROM sessions WHERE id = ?`)
+          .prepare(
+            `SELECT title_locked, title, summary, started_at, ended_at, last_message_at FROM sessions WHERE id = ?`
+          )
           .get(local.id) as
-          | { title_locked: number; title: string | null; summary: string | null }
+          | {
+              title_locked: number
+              title: string | null
+              summary: string | null
+              started_at: number | null
+              ended_at: number | null
+              last_message_at: number | null
+            }
           | undefined
         const nextTitle = lock?.title_locked ? lock.title ?? s.title : s.title
         const nextSummary = s.summary ?? lock?.summary ?? ''
-        if (nextTitle !== lock?.title || nextSummary !== (lock?.summary ?? '')) {
+        /**
+         * 活动时间也要跟上:内容哈希相同不代表时间没变 —— 另一台机器上又打开了这场
+         * 会话(ended_at 前进)是常态。这条分支过去只合并标题/摘要,本地的活动时间会
+         * 一直停在旧值,直到内容真的变了为止。时间按「取较大值」合并(单调,不回退;
+         * 0/null 都算无效);started_at 只在本机缺失时补上。
+         */
+        const valid = (v: number | null | undefined): number | null => (v != null && v > 0 ? v : null)
+        const later = (a: number | null | undefined, b: number | null | undefined): number | null =>
+          [valid(a), valid(b)].reduce<number | null>(
+            (m, v) => (v != null && (m == null || v > m) ? v : m),
+            null
+          )
+        const nextLast = later(lock?.last_message_at, lastMsgAt)
+        const nextEnded = later(lock?.ended_at, s.ended_at)
+        const nextStarted = valid(lock?.started_at) ?? valid(s.started_at)
+        const metaChanged =
+          nextTitle !== lock?.title ||
+          nextSummary !== (lock?.summary ?? '') ||
+          nextLast !== valid(lock?.last_message_at) ||
+          nextEnded !== valid(lock?.ended_at) ||
+          nextStarted !== valid(lock?.started_at)
+        if (metaChanged) {
           db.prepare(
-            `UPDATE sessions SET title = ?, summary = ?, updated_at = ?, device_id = ? WHERE id = ?`
-          ).run(nextTitle, nextSummary, s.updated_at, bundle.device, local.id)
+            `UPDATE sessions SET title = ?, summary = ?, last_message_at = ?, ended_at = ?, started_at = ?,
+                    updated_at = ?, device_id = ? WHERE id = ?`
+          ).run(
+            nextTitle,
+            nextSummary,
+            nextLast,
+            nextEnded,
+            nextStarted,
+            s.updated_at,
+            bundle.device,
+            local.id
+          )
           ftsSessionDel.run(local.id)
           ftsSessionIns.run(local.id, nextTitle ?? '', nextSummary)
           report.sessionsUpdated++

@@ -43,6 +43,13 @@
   - `watcher`:chokidar 封装(路径白名单:被监测的 agent 数据目录)
   - `summarizer`:注册摘要 provider;`events`:全局事件总线;`settings`:读写设置;`log`
 - 生命周期:`load → init → start → stop → unload`,宿主按依赖顺序启停
+  - `init` 只注册 IPC/服务/事件;watcher、HTTP 监听等常驻资源放 `start`。GUI 在窗口创建后才 `startAll`;
+    **无头一次性命令**(`--scan/--sync/--digest/--reindex…`)只 `initAll`、从不 `start` —— 它们故意绕过单实例锁,
+    会与托盘里的 GUI 实例并存。所以 `PluginContext.headless` 为 true 时,**事件驱动的后台任务**(定时项目总结、
+    记忆整理这类会调 LLM/写库的)必须跳过,否则两个进程各跑一遍;显式命令路径(`runAll`/`syncNow`/`scanNow`)不受影响。
+  - 结构化 LLM 任务(项目总结/记忆整理/冲突检测)统一走 `llm-refine`:回包被 token 上限截断
+    (`finish_reason=length` / `stop_reason=max_tokens`)时抛 `LlmTruncatedError`,调用方按失败处理、不推进成功时间;
+    只有合法的空结果才算「没有需要变更」。输出上限可用 `summarizer-llm:jsonMaxTokens` 统一覆盖。
 - 内置插件与未来社区插件走同一加载协议;API 未稳定前不承诺外部兼容
 
 ## 4. 数据模型(SQLite,FTS5 全文检索)

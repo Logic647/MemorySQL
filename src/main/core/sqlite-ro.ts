@@ -46,11 +46,21 @@ function openReadonly(file: string): Database.Database {
 export function openForeignDb(dbPath: string): { db: Database.Database; cleanup: () => void } {
   if (!fs.existsSync(dbPath)) throw new ForeignDbOpenError('missing', dbPath)
   let directErr: unknown
-  try {
-    const db = openReadonly(dbPath)
-    return { db, cleanup: () => db.close() }
-  } catch (err) {
-    directErr = err
+  /**
+   * 只读直连有一个不声张的副作用:源库处于「有 -wal、没 -shm」时(agent 崩溃后的
+   * 典型残留,或开了持久 WAL),SQLite 仍会在**源目录**里建出 -shm(实测,见
+   * test/sqlite-ro-sidecar.test.ts)。「只读 agent 的数据」不该往人家目录里写文件,
+   * 这种状态直接走快照路径。wal+shm 都在(源应用正开着)或已 checkpoint 干净时,
+   * 直连不落任何文件,照旧优先。
+   */
+  const directIsSideEffectFree = !fs.existsSync(`${dbPath}-wal`) || fs.existsSync(`${dbPath}-shm`)
+  if (directIsSideEffectFree) {
+    try {
+      const db = openReadonly(dbPath)
+      return { db, cleanup: () => db.close() }
+    } catch (err) {
+      directErr = err
+    }
   }
 
   // 快照重试:三次 copyFileSync 不是原子快照,源库正被写入时可能拷出半写状态

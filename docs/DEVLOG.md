@@ -4,6 +4,75 @@
 
 ---
 
+## 2026-12-20 · 对照 magpie 插件适配反馈修桌面端 + 更新统计不再有任何关闭口
+
+同一天的两件事。
+
+### 一、更新统计:设置页区块与手动关闭口全部移除
+
+用户先要求「更新与统计这块不要在设置中显示,默认就是开启状态」,随后明确「手动关闭口也不要」。
+(该区块本身还带一个渲染 bug:`<label className="switch">` 是固定 34×19px 的拨动开关样式,里面却放了文字
+span,「允许匿名更新统计」被挤成一列竖排字并压到「存储位置」上 —— 用户截图即此。)
+
+- `SettingsView.tsx`:整块「更新与统计」删除(含 `anonStats` state 与 `load()` 里的读取);
+- `api.ts` / `main/index.ts`:只为该开关服务的 IPC `memorysql:host:updatePrefs|setUpdatePrefs` 一并删除;
+- `updater-feed.ts`:`resolveUpdaterFeed` 只认显式 `updater:feed`,**`updater:anonymousStats` 键整个移除**
+  (旧 settings.json 里残留的 `false` 不再生效 —— 0.7.12 里关过的人升级后会恢复默认);
+- `PRIVACY.md` §3.2 如实写「这项统计没有关闭开关」(注明 0.7.12 曾有开关、升级后恢复默认),总述与对外通信表
+  同步(顺带改准了「检查更新」那行:每次都会发 `api.github.com` 版本查询 + 清单请求);`AGENTS.md`、
+  `tools/website/DEPLOY.md`、`usage.mjs` 注释同步。官网页面不提统计,无需改。
+
+### 二、对照会话 #572(Magpie 社区插件)的适配反馈,修桌面端命中的 5 类
+
+来源:magpie-community/plugins 的 issue #2445 / #2587 / #2616 / #2617 与 PR #1403 / #2378 的评审意见,
+外加项目总结里挂着的内部待办。逐条对照:
+
+**命中并已修**
+
+1. **#2616 截断的 JSON 记为成功**。`callLlm` 从不看 `finish_reason`;curator 的 `hasKey` 兜底把以
+   `{"project":` 开头的半截回包判成「没有需要变更」→ 记成功、推进 `last_digest_id`、`retireAutoCandidates`
+   把该项目的候选记忆一并停用,而模型本来要做的变更全丢。修复:
+   - `summarizer-llm`:`readLlmReply` 统一取正文与截断位(OpenAI 兼容 `finish_reason=length` / Anthropic
+     `stop_reason=max_tokens` / Ollama `done_reason=length`);`llm-refine` 对结构化任务 `requireComplete`,
+     截断抛 `LlmTruncatedError`(错误里直说去哪调)。会话摘要不要求完整(半截标题照旧容错解析);
+     「测试连接」被推理型模型吃光 512 token 时仍报连接成功并说明原因。
+   - 新设置:`jsonMaxTokens`(结构化任务输出上限,512~32768,留空用各任务默认)与 `reasoningEffort`
+     (`reasoning_effort`,仅 OpenAI 兼容引擎、仅白名单值才发送)—— 光报错不给出路等于没修。
+   - curator:去掉 `hasKey` 兜底(解析不了就重问,再不行报错);截断不算网络抖动,不重试。
+2. **#2617 多进程共享数据目录**。无头命令(`--scan/--sync/--digest/--reindex…`)故意绕过单实例锁,却跑
+   完整 `startAll()`:第二个进程照样起 watcher、抢 MCP 端口,digest/curator 挂在 init 里的启动补跑也照常 ——
+   命令跑久一点(`--digest` 等 LLM 常 >3 分钟)就和 GUI 对同一批项目各跑一遍。修复:无头只 `initAll()`
+   (`bootstrap({ deferStart: true, headless: true })`),新增 `PluginContext.headless`,project-digest /
+   memory-curator 的**自动**触发(入库事件、启动补跑、`digest:completed`)据此跳过;显式命令不受影响。
+3. **#1403 评审 must-fix 3:未匹配项目静默兜底**。`memory_write` 带了匹配不上的 `project` 会静默写成**全局**;
+   `memory_get_context`/`brief` 带了匹配不上的 `project` 会静默回退到**最近活跃的另一个项目**。修复:write 未匹配
+   即报错(显式 `scope=global` 才落全局);context/brief 只给全局记忆 +「项目解析」说明,不回退、不列别的项目的
+   会话。没传 `project` 时仍落到最近活跃项目(原有行为)。
+4. **#2378 评审:只读打开外部库的副作用**。实测源库处于「有 `-wal`、没 `-shm`」(agent 崩溃后的典型残留)时,
+   只读直连会在**agent 的目录**里建出 `-shm`。修复:`openForeignDb` 这种状态直接走快照路径
+   (`test/sqlite-ro-sidecar.test.ts` 里留了一条对照用例,证明保护不是多余的)。
+5. **#1403 评审第 11 条:整理期间行被改**。`applyCuration` 在 LLM 调用后只校验 `locked`,用户在整理进行中
+   手动**停用**的记忆会被 `update` 重新激活。修复:应用时只认仍然 `active` 的行。
+
+另补内部待办的余项:同步合并「内容哈希相同」分支只合并标题/摘要,不刷新 `last_message_at`/`ended_at`
+(另一台机器又打开了这场会话时,本地活动时间一直停在旧值);ingest 同一分支不刷新 `ended_at`。两处都改为
+单调刷新(取较大值,0/null 视为无效)。
+
+**对照后确认未命中(未改)**:#2445 测试端口(桌面测试用 `listen(0)`);#2587 cwd 缺失 / `plugin-complete:`
+假会话(没有 PI-Desktop 适配器,各适配器的 cwd 来自 agent 自己的存储,内部会话已按子代理折叠);「客户端压缩
+不删历史」(桌面端读的是 agent 自己的追加式存储,不是网关看到的压缩历史);整理撤销记录(桌面端没有这个功能);
+POSIX 文件权限(父目录已保护)。内部待办里 `MAX(ts)=0`、`since` 语义、日志目录按钮、dsh 多帧 zstd / 标题取最后
+一次在桌面端本来就是修好的状态。
+
+**残余风险**:显式 `--digest` 与 GUI 自己的定时总结**同时**跑仍可能重复(两个进程都按水位读未覆盖会话),
+彻底解决要跨进程租约 —— 现在只拦掉了自动触发这一主要来源;手动同时跑属于罕见操作,先记在这里。
+
+验证:typecheck 0、vitest **879 passed / 7 skipped**(85 文件,新增 25 条)、`npm run build` 通过;无头冒烟:
+隔离数据目录 `npx electron . --scan` exit 0,8 个适配器 494 会话入库,日志无 `watching`/`listening`。
+未提交、未发版。
+
+---
+
 ## 2026-12-13 · 官网新增「Magpie 插件」区块(同步会话 572 的插件成果)
 
 会话 #572 把 MemorySQL 做成 magpie 社区插件(`@magpie-community/tools-memorysql`,PR [#2419](https://github.com/magpie-community/plugins/pull/2419) 已合并,仓库内版本 **0.8.3**)。官网原来只讲桌面应用,用户要求补上插件这块。

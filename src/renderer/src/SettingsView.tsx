@@ -102,8 +102,6 @@ export default function SettingsView() {
    * 插件仍在、开关可逆。`startServer()` 本来就尊重这个键(见 mcp-server/index.ts)。
    */
   const [mcpOn, setMcpOn] = useState(true)
-  /** 匿名更新统计(默认开):只让官网记录版本清单请求,用于估算活跃安装数 */
-  const [anonStats, setAnonStats] = useState(true)
   /** 有 agent 比 MemorySQL 先启动 → 那之前打开的会话里没有 memorysql 工具(见 shared/agent-processes.ts) */
   const [mcpHint, setMcpHint] = useState<string | null>(null)
   /** 端口被占用自动顺延的说明(agent 配置里的旧端口会连不上) */
@@ -168,11 +166,6 @@ export default function SettingsView() {
       // 注意:这里捕的是 **host 通道不可用**(如开发环境下部分通道未注册),
       // 不是"MCP 被禁用"。旧注释写成后者会误导排查方向。
     }
-    try {
-      setAnonStats((await api.updatePrefs()).anonymousStats)
-    } catch {
-      /* host 通道不可用时保持默认(开) */
-    }
   }, [])
 
   useEffect(() => {
@@ -213,6 +206,16 @@ export default function SettingsView() {
 
   const saveLlm = useCallback(async () => {
     if (!cfg) return
+    // 结构化任务输出上限:留空合法;填了必须是 512~32768 的整数。主进程对非法值是
+    // 静默跳过,不在这里拦就会出现「填了、没报错、也没生效」
+    const capRaw = String(cfg.jsonMaxTokens ?? '').trim()
+    if (capRaw !== '') {
+      const n = Number(capRaw)
+      if (!Number.isInteger(n) || n < 512 || n > 32768) {
+        push('llm', '结构化任务输出上限必须是 512~32768 的整数(或留空)')
+        return
+      }
+    }
     try {
       await api.llmSetConfig(cfg)
       setCfg(await api.llmGetConfig())
@@ -305,44 +308,6 @@ export default function SettingsView() {
                 开机自动运行 MemorySQL(写入系统登录项,即时生效)。启动后隐藏到托盘时窗口不弹出,MCP 服务照常可用,点托盘图标或全局秒搜热键唤起。
               </p>
               <LaunchSection />
-            </section>
-
-            <section>
-              <h3>更新与统计</h3>
-              <p className="hint">
-                默认从官网（memorysql.top）读取版本清单，服务器只记录**匿名访问日志**（按天加盐哈希的
-                IP + 平台），用来估算有多少安装仍在使用；更新包本身仍从 GitHub 下载，不含任何会话、
-                记忆或路径。关掉后更新检查直连 GitHub，官网不再收到你的请求。
-              </p>
-              <div className="field-row">
-                <label className="switch">
-                  <input
-                    type="checkbox"
-                    checked={anonStats}
-                    onChange={(e) => {
-                      const next = e.target.checked
-                      const prev = anonStats
-                      setAnonStats(next)
-                      void api
-                        .setUpdatePrefs(next)
-                        .then(() =>
-                          push(
-                            'updates',
-                            next
-                              ? '已开启匿名更新统计（仅版本清单请求）'
-                              : '已关闭：更新检查直连 GitHub，官网不再记录'
-                          )
-                        )
-                        .catch((err) => {
-                          setAnonStats(prev)
-                          push('updates', `保存失败: ${String(err)}`)
-                        })
-                    }}
-                  />
-                  <span>允许匿名更新统计</span>
-                </label>
-              </div>
-              <NoticeLine slot="updates" />
             </section>
 
             <section>
@@ -644,6 +609,35 @@ export default function SettingsView() {
                   />
                 </>
               )}
+
+              <label className="field">
+                <span>结构化任务输出上限(token,留空 = 各任务默认)</span>
+                <input
+                  value={String(cfg.jsonMaxTokens ?? '')}
+                  onChange={(e) => set('jsonMaxTokens', e.target.value)}
+                  placeholder="如 8192"
+                  inputMode="numeric"
+                />
+              </label>
+              {provider === 'openai' && (
+                <label className="field">
+                  <span>推理强度 reasoning_effort(仅服务商支持时选)</span>
+                  <select
+                    value={String(cfg.reasoningEffort ?? '')}
+                    onChange={(e) => set('reasoningEffort', e.target.value)}
+                  >
+                    <option value="">不发送</option>
+                    {['none', 'minimal', 'low', 'medium', 'high'].map((v) => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <p className="hint">
+                项目总结、记忆整理、冲突检测要求完整的 JSON:输出被上限截断时会明确报错并留到下一轮重试,不会把半截结果当成「没有需要变更」。推理型模型(把输出预算花在思考上的那类)容易触发 —— 可调高上限,或(服务商支持时)降低推理强度。
+              </p>
 
               <div className="field-row">
                 <button className="btn btn-accent btn-small" onClick={() => void saveLlm()}>
