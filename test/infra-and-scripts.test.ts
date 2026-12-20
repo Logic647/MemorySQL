@@ -12,7 +12,7 @@ import { httpJson } from '../tools/upstream-watch/fetch.mjs'
 const REPO = process.cwd()
 
 async function loadMjs<T>(relPath: string): Promise<T> {
-  return (await import(pathToFileURL(path.join(REPO, relPath)).href)) as T
+  return (await import(/* @vite-ignore */ pathToFileURL(path.join(REPO, relPath)).href)) as T
 }
 
 interface AttachMod {
