@@ -4,9 +4,9 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>MemorySQL:面向个人开发者的本地优先 AI agent 知识库</title>
-<meta name="description" content="MemorySQL 自动捕获 25 家 AI agent 的会话,维护记忆画像与项目状态,并在本机提供 MCP 服务端;任何 agent 一次调用即接回全部上下文。数据 100% 存本机,Windows、macOS、Linux。" />
+<meta name="description" content="MemorySQL 自动捕获 25 家 AI agent 的会话,维护三层认知记忆与项目状态,并在本机提供 MCP 服务端;任何 agent 一次调用即接回全部上下文。数据 100% 存本机,Windows、macOS、Linux。" />
 <meta property="og:title" content="MemorySQL:agent 通过 MCP「连接即续接」" />
-<meta property="og:description" content="本地优先的个人 AI agent 知识库:会话自动捕获、记忆画像、项目滚动总结、MCP 续接包。数据 100% 本地。" />
+<meta property="og:description" content="本地优先的个人 AI agent 知识库:25 家会话自动捕获、三层认知记忆、项目滚动总结、MCP 续接包与 Magpie 社区插件。数据 100% 本地。" />
 <meta property="og:image" content="https://memorysql.top/assets/02-sessions.png" />
 <meta property="og:url" content="https://memorysql.top/" />
 <meta property="og:type" content="website" />
@@ -159,7 +159,7 @@ section{padding:72px 0 6px}
 .qline::-webkit-scrollbar{display:none}
 .qline .fn{color:var(--accent)}
 .qline .str{color:#0e9f6e}
-.tags{display:flex;gap:8px;flex-wrap:wrap}
+.tags{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .tag{font-size:12px;font-weight:550;color:var(--fg-2);background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:5px 11px}
 
 /* ── Magpie 插件 ── */
@@ -306,7 +306,7 @@ footer .beian img{width:20px;height:auto;flex:none}
 <header class="hero wrap">
   <h1 class="reveal">换个 agent,上下文不断线</h1>
   <p class="lede reveal" style="--d:.06s">
-    MemorySQL 自动捕获 25 家 agent 的会话,维护你的记忆画像与项目状态;
+    MemorySQL 自动捕获 25 家 agent 的会话,维护你的三层认知记忆与项目状态;
     任何 agent 连上本机 MCP 服务,一次调用接回全部上下文。
   </p>
   <div class="cta reveal" style="--d:.12s">
@@ -383,8 +383,8 @@ footer .beian img{width:20px;height:auto;flex:none}
       <p class="sub reveal" style="--d:.06s">一切功能皆插件:捕获、检索、记忆、MCP 跑在同一套协议上,外部插件与内置插件走完全相同的加载协议。</p>
       <div class="bento">
         <div class="cell cell-a reveal">
-          <h3>MCP 续接包</h3>
-          <p>画像、长期记忆、项目状态、最近会话、上一棒交接摘要,一次 <code>memory_get_context</code> 全部拉回。协议层自带调用时机说明,agent 会主动查记忆、记决策、做收工汇报。</p>
+          <h3>MCP 三层续接包</h3>
+          <p>L0 工作台交接卡(7 天有效,缺失自动回退最近会话改动快照)+ L1 常驻核心记忆 + L2 按当前 <code>task</code> 混合召回的相关经验与文件,一次 <code>memory_get_context</code> 精准就位。协议层自带调用时机说明,agent 会主动查记忆、记踩坑/决策、维护演进并写收工交接。</p>
           <div class="flow" aria-label="agent 连接 MemorySQL 续接上下文的示意">
             <span class="chip">Codex</span>
             <span class="chip">ZCode</span>
@@ -398,30 +398,31 @@ footer .beian img{width:20px;height:auto;flex:none}
           <p>连接向导对 22 家支持 MCP 的 agent 一键写入配置,写完自动回读校验;还可为全部 25 家把使用规则写进各自认的规则文件。</p>
         </div>
         <div class="cell cell-b reveal" style="--d:.08s">
-          <h3>全文 + 语义检索</h3>
+          <h3>混合检索 + 文件索引</h3>
           <div class="qline"><span class="fn">memory_search</span>({ query: <span class="str">"并发怎么定的"</span> })</div>
-          <p>FTS5 trigram 中文全文检索;概念性提问字面搜不到,本地语义模型补足召回。</p>
+          <p>FTS5 trigram + 本地向量双路 RRF 融合排序,补齐多词与短中文召回;零 LLM 自动索引会话读/改/写文件,搜文件名也能直达历史会话。</p>
           <div class="tags">
-            <span class="tag">trigram 全文</span>
+            <span class="tag">RRF 混合检索</span>
             <span class="tag">bge-small-zh</span>
+            <span class="tag">触达文件索引</span>
             <span class="tag">全程离线</span>
           </div>
         </div>
         <div class="cell cell-s reveal">
           <h3>项目滚动总结</h3>
-          <p>定期把新会话总结成摘要、待办、决策,agent 读一份就接手,不必翻大量历史会话。默认关闭,素材先脱敏再发送。</p>
+          <p>定期把新会话总结成总览、最近进展、待办与决策,agent 读一份就接手。默认关闭,素材先脱敏再发送;兼容推理模型,不可用时自动降级本地规则。</p>
         </div>
         <div class="cell cell-s reveal" style="--d:.08s">
-          <h3>记忆治理</h3>
-          <p>画像、偏好、事实、决策分类管理;收工汇报先落候选,带冲突检测与续接链。</p>
+          <h3>记忆治理与可撤销整理</h3>
+          <p>画像、偏好、事实、决策、踩坑五类分层管理(常驻核心 / 按需经验),带 <code>topic_key</code> 取代链与作用域冲突检测;每次自动整理均可一键撤销,手动锁定条目永不被覆盖。</p>
         </div>
         <div class="cell cell-s reveal">
           <h3>托盘常驻 + 全局秒搜</h3>
-          <p>关窗即驻留托盘,MCP 保持在线;任意界面按 <code>Alt+Shift+M</code> 唤起秒搜,秒级回到任何一段对话。</p>
+          <p>关窗即驻留托盘,MCP 保持在线;任意界面按 <code>Alt+Shift+M</code> 唤起秒搜,秒级直达任何一段对话或记忆条目。</p>
         </div>
         <div class="cell cell-s reveal" style="--d:.08s">
-          <h3>自动项目日志</h3>
-          <p>按项目在 <code>vault/devlog/</code> 生成开发日志:时间线、决策、待办。</p>
+          <h3>项目日志与按项目分发</h3>
+          <p>按项目在 <code>vault/devlog/</code> 生成开发日志(时间线、决策、待办),并在 <code>vault/dispatch/</code> 输出全局与按项目拆分的脱敏记忆 Markdown。</p>
         </div>
       </div>
     </div>
@@ -436,7 +437,7 @@ footer .beian img{width:20px;height:auto;flex:none}
         <div class="tool"><span class="n">memory_get_project_brief</span><span class="d">项目交接简报,置顶 L0 交接卡与滚动总结</span></div>
         <div class="tool"><span class="n">memory_get_project_digest</span><span class="d">项目滚动总结:摘要 + 待办 + 决策 + 覆盖范围</span></div>
         <div class="tool"><span class="n">memory_list_sessions</span><span class="d">会话枚举,按项目 / agent / 时间过滤</span></div>
-        <div class="tool"><span class="n">memory_get_session</span><span class="d">完整消息时间线回读,full 模式去截断</span></div>
+        <div class="tool"><span class="n">memory_get_session</span><span class="d">完整消息时间线回读,支持 before_seq 翻页、full 去截断与触达文件列表</span></div>
         <div class="tool"><span class="n">memory_search</span><span class="d">FTS5 + 本地向量 RRF 混合检索 + 会话触达文件索引</span></div>
         <div class="tool"><span class="n">memory_write</span><span class="d">写入分层长期记忆,支持踩坑规程与 topic_key 取代链</span></div>
         <div class="tool"><span class="n">memory_manage</span><span class="d">演进更新、归档恢复、置顶核心或移回经验库</span></div>
@@ -515,33 +516,33 @@ footer .beian img{width:20px;height:auto;flex:none}
     <div class="wrap">
       <h2 class="reveal">也能装进 magpie</h2>
       <p class="sub reveal" style="--d:.06s">
-        不想装桌面应用?MemorySQL 同时是 magpie 的社区插件:插件自带本地 SQLite 知识库,
-        在 magpie 窗口里就能管会话、记忆和项目总结。
+        不想装桌面应用?MemorySQL 同时是 magpie 的社区插件,已同步三层认知记忆架构:插件自带本地 SQLite 知识库,
+        在 magpie 窗口里就能管会话、三层记忆、活动统计与项目总结。
       </p>
       <div class="mag-grid">
         <div class="cell reveal">
-          <h3>自带本地知识库</h3>
-          <p>不需要另装桌面版。经 magpie 网关的 agent 对话默认写进插件自己的 SQLite,<code>capture: false</code> 可关。</p>
+          <h3>自带本地库与三层记忆</h3>
+          <p>不需要另装桌面版。经 magpie 网关的对话默认写进插件本地 SQLite(<code>capture: false</code> 可关),内置 L0 工作台交接卡、L1 常驻核心 / L2 按需经验(含踩坑规程与取代链)及触达文件索引。</p>
         </div>
         <div class="cell reveal" style="--d:.06s">
-          <h3>10 个工具</h3>
-          <p>比桌面版多出 <code>list_projects</code> 与 <code>stats</code>;在 magpie 里工具名带 <code>memorysql_</code> 前缀。</p>
+          <h3>11 个工具</h3>
+          <p>对齐桌面端全部 9 个工具(含 <code>manage</code>、按 <code>task</code> 召回与 <code>before_seq</code> 翻页),并额外提供 <code>list_projects</code> 与 <code>stats</code>;在 magpie 里工具名带 <code>memorysql_</code> 前缀。</p>
         </div>
         <div class="cell reveal" style="--d:.12s">
-          <h3>网关自动续接</h3>
-          <p>默认关闭。打开后会话第一次经过网关时注入续接包,后续请求复用同一份,prompt cache 不受影响。</p>
+          <h3>网关自动续接 + 可撤销整理</h3>
+          <p>记忆注入默认关闭,开启后可按 agent 勾选并在首轮注入续接包(复用缓存不伤 prompt cache);内置安静期 LLM 总结、可撤销定时整理(兼容推理模型)与 7/30 天召回率统计。</p>
         </div>
         <div class="cell reveal" style="--d:.18s">
           <h3>可与桌面版并存</h3>
-          <p>后端可切到桌面版复用它的全量捕获;也能在记忆页把应用库里的会话勾选导入插件库,按会话 id 合并不重复。</p>
+          <p>后端可切到 <code>app</code> 复用桌面端 25 家全量捕获(含 Antigravity)与本地语义检索;也能在记忆页把应用库里的会话只读勾选导入插件库,按来源幂等合并不重复。</p>
         </div>
       </div>
       <div class="pkg reveal">
         <h4>安装</h4>
         <div class="cmdline"><code>magpie plugin add @magpie-community/tools-memorysql</code><button data-copy="magpie plugin add @magpie-community/tools-memorysql"><svg><use href="#i-copy"/></svg>复制</button></div>
         <p class="note">
-          需要 magpie 0.1.1531+;首次装插件时 magpie 会自动准备 Bun。
-          插件已合入 <a href="https://github.com/magpie-community/plugins" target="_blank" rel="noopener">magpie 社区仓库</a>。
+          需要 magpie 0.1.1531+;首次装插件时 magpie 会自动准备 Bun,也可在 magpie 插件页直接搜索安装。
+          插件已合入 <a href="https://github.com/magpie-community/plugins/tree/main/packages/memorysql" target="_blank" rel="noopener">magpie 社区仓库</a>。
         </p>
       </div>
     </div>
@@ -559,7 +560,7 @@ footer .beian img{width:20px;height:auto;flex:none}
         </div>
       </div>
       <div class="details reveal">
-        <div class="it"><div class="k">LLM 永远可切换</div><div class="v">免费档一键预置,任意 OpenAI 兼容端点可自定义;不可用时自动降级本地规则。</div></div>
+        <div class="it"><div class="k">LLM 永远可切换</div><div class="v">免费档一键预置,任意 OpenAI 兼容端点可自定义;兼容推理模型,不可用时自动降级本地规则。</div></div>
         <div class="it"><div class="k">深色 / 浅色主题</div><div class="v">跟随系统或手动切换,顶栏一键完成,全部窗口同步换肤。</div></div>
         <div class="it"><div class="k">端点开关随时关</div><div class="v">对外提供 MCP 端点可在设置中当场关闭,开关即时生效。</div></div>
         <div class="it"><div class="k">自动更新</div><div class="v">版本清单经官网检查,安装包由 GitHub Releases 直达;下载进度与安装时机都由你决定。</div></div>
