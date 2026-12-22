@@ -418,11 +418,19 @@ function createServer(bound, options, backendPromise) {
   })
 }
 
+// 端口被上一个宿主占用时：先每 500ms 快重试 20 次（覆盖宿主重启的常见耗时），
+// 之后每 5s 低频后台重试，直到端口释放或 stopService。
+const FAST_RETRY_MS = 500
+const FAST_RETRY_LIMIT = 20
+const SLOW_RETRY_MS = 5000
+
 /**
  * 启动页面服务。端口被上一个宿主占用时后台重试，不阻塞插件加载。
- * 返回 {port, ready}：ready 在真正 listen 成功后 resolve 实际端口。
+ * 返回 {port, ready}：ready 在真正 listen 成功后 resolve 实际端口；
+ * 重试中途被 stopService 取消时 resolve(0)。
+ * retry 仅供测试缩短重试间隔（{fastMs, fastLimit, slowMs}），插件配置不传。
  */
-export function startService(options = {}, backendPromise = null) {
+export function startService(options = {}, backendPromise = null, retry = {}) {
   if (instance) return instance
   if (starting) return starting
   // 0 = 让系统分配一个空闲端口（测试用；ready resolve 实际端口）
@@ -430,7 +438,12 @@ export function startService(options = {}, backendPromise = null) {
   const bound = { port }
   const backend = backendPromise ?? getBackend(options)
   const server = createServer(bound, options, backend)
+  const fastMs = retry.fastMs ?? FAST_RETRY_MS
+  const fastLimit = retry.fastLimit ?? FAST_RETRY_LIMIT
+  const slowMs = retry.slowMs ?? SLOW_RETRY_MS
   let attempts = 0
+  let retryTimer = null
+  let slowRetryLogged = false
   let settle
   const ready = new Promise((resolve, reject) => {
     settle = { resolve, reject }
@@ -438,12 +451,40 @@ export function startService(options = {}, backendPromise = null) {
   // 调用方不一定消费 ready（index.mjs 就是 fire-and-forget）；失败在内部消化，
   // 否则会变成 unhandled rejection。
   ready.catch(() => {})
-  const current = { port, ready, server, stopped: false }
+  const current = { port, ready, server, stopped: false, cancel: null }
   starting = current
 
+  const clearRetry = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+  // stopService 用：取消待触发的重试并结算 ready（resolve(0)，与 stopped 时
+  // onListening 的口径一致），否则 await ready 的调用方会永远悬着。
+  current.cancel = () => {
+    clearRetry()
+    settle.resolve(0)
+  }
+  const scheduleRetry = (delayMs) => {
+    // 同一时间只留一个待触发的重试，避免叠出多个计时器
+    if (current.stopped || retryTimer) return
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      if (current.stopped) return
+      try {
+        server.listen(port, '127.0.0.1')
+      } catch (retryErr) {
+        onError(retryErr)
+      }
+    }, delayMs)
+    // 后台重试只是兜底，不能拖住宿主/测试进程退出
+    retryTimer.unref?.()
+  }
   const onListening = () => {
     server.off('error', onError)
     server.off('listening', onListening)
+    clearRetry()
     if (current.stopped) {
       try {
         server.close()
@@ -462,18 +503,22 @@ export function startService(options = {}, backendPromise = null) {
   const onError = (err) => {
     // 端口被上一个宿主占用：后台重试。监听器只挂一份（过去每次重试都加
     // 一个 listening 监听，重试 20 次会触发 MaxListenersExceededWarning）。
-    if (!current.stopped && err?.code === 'EADDRINUSE' && attempts < 20) {
-      attempts += 1
-      setTimeout(() => {
-        if (current.stopped) return
-        try {
-          server.listen(port, '127.0.0.1')
-        } catch (retryErr) {
-          onError(retryErr)
-        }
-      }, 500)
+    if (!current.stopped && err?.code === 'EADDRINUSE') {
+      if (attempts < fastLimit) {
+        attempts += 1
+        scheduleRetry(fastMs)
+        return
+      }
+      // 快重试耗尽（宿主重载/重启比 10s 慢）：转低频后台重试，不放弃监听。
+      // 只提示一次，避免每 5s 刷日志。
+      if (!slowRetryLogged) {
+        slowRetryLogged = true
+        console.warn(`[memorysql] page service: port ${port} is busy, retrying in background`)
+      }
+      scheduleRetry(slowMs)
       return
     }
+    clearRetry()
     server.off('error', onError)
     server.off('listening', onListening)
     if (!current.stopped) console.error('[memorysql] page service failed:', err?.message ?? err)
@@ -487,7 +532,10 @@ export function startService(options = {}, backendPromise = null) {
 }
 
 export function stopService() {
-  if (starting) starting.stopped = true
+  if (starting) {
+    starting.stopped = true
+    starting.cancel?.()
+  }
   for (const target of [instance, starting]) {
     if (target?.server) {
       try {

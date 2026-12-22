@@ -254,11 +254,11 @@ CORS，别的站点就算嵌一个 sandbox 也读不到 token，不能直连 loo
 ## 开发
 
 ```sh
-node --test        # 85 项单测（Windows 跳过 1 项 POSIX 文件权限）：三层记忆与 memorysql_manage、
+node --test        # 88 项单测（Windows 跳过 1 项 POSIX 文件权限）：三层记忆与 memorysql_manage、
                    # L0 工作台交接卡、确定性 session_artifacts、多词/短词与 topic_key 检索、
                    # before_seq 分页、schema v4→v5 无损迁移与自愈、<think> 剥除与 reasoning_effort 降级、
                    # 多宿主调度/任务租约、应用库 v10+ 只读导入、11 工具契约、记忆活动统计、
-                   # 整理撤销、项目总结、协议注入、钩子召回/捕获、页面服务与 token/CORS
+                   # 整理撤销、项目总结、协议注入、钩子召回/捕获、页面服务与 token/CORS、页面服务端口占用后台重试与 stop 取消
 bun test           # 同一套测试也能跑在 magpie 的 Bun 宿主里（CI 用）
 magpie plugin add .   # 加载到本机 magpie
 magpie plugin         # 看工具/钩子/页面是否都在
