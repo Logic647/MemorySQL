@@ -27,6 +27,17 @@ let listeningSince: number | null = null
  * (口径与文案见 shared/agent-processes.ts),status 通道带给界面去提示。
  */
 let earlyAgents: Promise<EarlyAgent[]> | null = null
+/** 后台重试定时器(端口连续被占时用;最多一个) */
+let retryTimer: ReturnType<typeof setTimeout> | null = null
+/** 每次 startServer/stopServer 自增:让旧的监听回调、失败回调与后台重试全部失效 */
+let startToken = 0
+
+function clearRetryTimer(): void {
+  if (retryTimer) {
+    clearTimeout(retryTimer)
+    retryTimer = null
+  }
+}
 
 function currentPort(): number {
   return Number(runtimeCtx?.settings.get('port', 8642) ?? 8642)
@@ -40,9 +51,16 @@ function startServer(): Promise<void> {
     ctx.log.info('disabled in settings, not starting')
     return Promise.resolve()
   }
+  // 新的启动尝试让旧的监听/错误回调和后台重试全部失效
+  const token = ++startToken
+  clearRetryTimer()
   const requested = currentPort()
+  // 端口连续被占时的后台重试间隔(内部参数,界面不暴露;单测用它缩短等待)
+  const retryMs = Math.max(10, Number(ctx.settings.get('retryMs', 5000)) || 5000)
   let attempts = 0
   let port = requested
+  /** 是否已经进入后台重试阶段(只告警一次,之后静默重试) */
+  let background = false
   portNote = null
 
   return new Promise<void>((resolve) => {
@@ -54,7 +72,21 @@ function startServer(): Promise<void> {
       }
     }
 
+    const scheduleBackgroundRetry = (): void => {
+      if (retryTimer || token !== startToken) return
+      retryTimer = setTimeout(() => {
+        retryTimer = null
+        if (token !== startToken) return
+        attempts = 0
+        port = requested
+        portNote = null
+        listen()
+      }, retryMs)
+      retryTimer.unref?.()
+    }
+
     const listen = (): void => {
+      if (token !== startToken) return
       const srv = http.createServer((req, res) => {
         // DNS-rebinding / cross-origin hardening: browsers always send Origin on
         // cross-site POSTs; MCP clients send neither. Anything unexpected → 403.
@@ -144,21 +176,40 @@ function startServer(): Promise<void> {
       })
       server = srv
       srv.on('error', (e: NodeJS.ErrnoException) => {
-        if (!settled && e.code === 'EADDRINUSE' && attempts < 10) {
-          attempts++
-          // 端口一变,agent 配置里写的旧 URL 就连不上了:提示必须给出恢复动作
-          portNote = `端口 ${port} 被占用,已自动顺延到 ${port + 1};agent 配置里的旧端口需在「连接向导」重跑「一键连接」才会更新(也可在设置中固定端口后重启)`
-          ctx.log.warn(portNote)
-          port += 1
+        if (token !== startToken) return
+        if (e.code === 'EADDRINUSE') {
           try {
             srv.close()
           } catch {
             /* ignore */
           }
-          listen()
+          if (server === srv) server = null
+          if (attempts < 10) {
+            attempts++
+            // 端口一变,agent 配置里写的旧 URL 就连不上了:提示必须给出恢复动作
+            portNote = `端口 ${port} 被占用,已自动顺延到 ${port + 1};agent 配置里的旧端口需在「连接向导」重跑「一键连接」才会更新(也可在设置中固定端口后重启)`
+            if (!background) ctx.log.warn(portNote)
+            port += 1
+            listen()
+            return
+          }
+          // 连续 11 个端口均被占用:不能就此永久放弃(与 magpie 插件 #2833 同类的
+          // 「重试耗尽后端口释放了也不再监听」)。先让本次 start 结束(宿主 startAll
+          // 不能被吊住),再在后台定时重试,直到某个端口空出来或 stop/restart。
+          running = false
+          effectivePort = 0
+          if (!background) {
+            background = true
+            ctx.log.warn(
+              `MCP 端口 ${requested}-${port} 均被占用;转后台每 ${Math.round(retryMs / 1000)}s 重试`
+            )
+          }
+          finish()
+          scheduleBackgroundRetry()
           return
         }
         ctx.log.error(`MCP server error on port ${port}:`, e)
+        if (server === srv) server = null
         if (!settled) {
           running = false
           effectivePort = 0
@@ -167,8 +218,18 @@ function startServer(): Promise<void> {
       })
       // localhost only — the knowledge base is private, never expose it
       srv.listen(port, '127.0.0.1', () => {
+        if (token !== startToken) {
+          try {
+            srv.close()
+          } catch {
+            /* ignore */
+          }
+          return
+        }
         running = true
         effectivePort = port
+        // 后台重试成功回到配置端口时,旧的顺延提示要清掉
+        if (port === requested) portNote = null
         listeningSince = Date.now()
         earlyAgents = findAgentsStartedBefore(listeningSince)
         void earlyAgents.then((list) => {
@@ -189,6 +250,9 @@ function startServer(): Promise<void> {
 }
 
 async function stopServer(): Promise<void> {
+  // 让在途的 listen 回调 / 错误回调 / 后台重试全部失效,并清掉待触发的重试
+  startToken++
+  clearRetryTimer()
   const srv = server
   server = null
   running = false

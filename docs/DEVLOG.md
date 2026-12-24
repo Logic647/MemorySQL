@@ -34,7 +34,14 @@ v11 当初回滚了的话重跑修好的迁移 SQL 即可。若日志里是别�
 `[plugin-host] init failed for core-schema: ...` 原文。
 
 验证:新增 2 条回归(`test/project-merge.test.ts` 重复项目带 handoffs 合并;`test/memory-v3-refactor.test.ts`
-v11 孤儿引用迁移),`typecheck` 0、vitest **979 passed / 7 skipped**(90 文件)、`npm run build` 通过。未提交、未发版。
+v11 孤儿引用迁移),`typecheck` 0、vitest **979 passed / 7 skipped**(90 文件)、`npm run build` 通过。
+
+**顺带:对照 magpie 社区插件 0.9.1/0.9.2 两个新修复(#2834/#2891)**:0.9.1「页面服务端口被占 ~10s 后永久放弃」
+对应桌面端没有页面服务;唯一的 HTTP 监听 MCP 服务遇到 EADDRINUSE 会立即顺延端口(最多 10 次),但**连续 11 个端口
+全被占时会 running=false 永久放弃**(与 #2833 同类的「耗尽后不再监听」)→ 已补后台重试(`mcp-server/index.ts`:
+start 立即结束不吊住宿主,之后每 5s 静默重试直到绑定或 stop/restart;stop/restart 用 startToken 使旧回调与定时器失效;
+新增 `test/mcp-server-retry.test.ts` 2 条)。0.9.2「format=json 无匹配返回 []」是插件页面服务协议问题,桌面端没有对应路径。
+验证补测后:vitest **981 passed / 7 skipped**(91 文件)。未发版状态:已提交 release v0.8.1 与 fix,待 tag。
 
 ---
 
