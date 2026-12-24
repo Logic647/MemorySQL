@@ -4,6 +4,40 @@
 
 ---
 
+## 2026-12-24 · 别机 0.8.0 报障「25 个插件失败 / Service not available: ingest / Unknown channel: core-schema:sessions:list」
+
+**现象**(他人机器截图):会话列表 0 条并报 `Unknown channel: core-schema:sessions:list`;全部 25 个捕获插件红点,
+一类报 `Error: Service not available (check manifest.requires): ingest`,另一类(自己 status 里调
+`services.use('ingest')` 的)显示「不可用」;顶栏「立即扫描」回执 `没有新会话 · 共读 0 条 · 25 个插件失败`。
+
+**原因链**:`core-schema` 的 `init` 在 `ctx.services.provide('ingest')` **之前**抛了异常 → 插件宿主只把 core-schema 记进
+`failedInit` 后继续启动其它插件 → 捕获插件能注册 IPC,但一用 `ingest` 服务就抛 `Service not available`;core-schema 的
+`ipc.handle` 都没注册上,所以会话列表是 `Unknown channel`。另:App 的 `refresh` 用 `Promise.all([listSessions, overview,
+hostPlugins])`,`listSessions` 一 reject 就丢掉 `hostPlugins` 结果 → `enabledCaptures` 保持空 `{}` → 25 个捕获插件全被当成启用并显示报错。
+
+**复现出来的确定性缺陷**(0.8.0 引入):`core-schema` init 的顺序是 `migrate(v11)` → `normalizeProjects`。
+v11 把旧 `log_progress` 候选迁到 `project_handoffs`(`project_id REFERENCES projects(id)`),而 `normalizeProjects`
+合并重复项目时只改指了 sessions/memories/project_digests/state —— **没改 project_handoffs**。只要用户的库里有
+「同一目录两种写法」的重复项目(如 `H:/work/demo` 与 `h:/Work/Demo`,0.7.9 之前的老数据/同步导入会产生)且其中
+**待删除的那个项目挂着一条交接卡**,`DELETE FROM projects WHERE id = ?` 就抛 `SqliteError: FOREIGN KEY constraint failed`
+→ init 抛错 → 每次启动都复现、应用持续不可用。**已复现**(构造 v10 库 → v11 → normalize 当场抛错)、已修:
+
+- `project-merge.ts`:合并重复项目时把 `project_handoffs.project_id` 一并改指到保留项目(加入 repointedRows);
+- `core-schema/index.ts`:`normalizeProjects` 改为**非致命** —— 抛错记 `ctx.log.error` 后继续 init,数据整理失败
+  不该让整个 core-schema 不可用(以后即使再碰到没预料的数据异常,捕获/会话列表仍可用);
+- `migrations.ts` v11:插入 `project_handoffs` 时对孤儿 `project_id`/`source_session_id` 置 NULL(老库若有
+  指向已不存在项目/会话的 `log_progress` 候选,同样会让 v11 迁移 `FOREIGN KEY constraint failed` 回滚);
+  `created_at/updated_at` 用 `COALESCE(..., 0)`。
+
+**对已中招用户**:升级到修复版后启动即自愈 —— v11 已应用的话 `normalizeProjects` 这次会把 handoffs 改指后成功;
+v11 当初回滚了的话重跑修好的迁移 SQL 即可。若日志里是别的错误(磁盘满/库损坏/占用),以上不覆盖,需要看
+`[plugin-host] init failed for core-schema: ...` 原文。
+
+验证:新增 2 条回归(`test/project-merge.test.ts` 重复项目带 handoffs 合并;`test/memory-v3-refactor.test.ts`
+v11 孤儿引用迁移),`typecheck` 0、vitest **979 passed / 7 skipped**(90 文件)、`npm run build` 通过。未提交、未发版。
+
+---
+
 ## 2026-12-20 · v0.8.0 正式发布(三层认知记忆 + Google Antigravity + 全仓审查修复)
 
 - **GitHub Release**:https://github.com/Logic647/MemorySQL/releases/tag/v0.8.0 (tag `dd68ddb`,**20 资产齐备**,CI tag run `50617957954` **6/6 一次全绿** —— 含四平台 `attach-runtime-assets.mjs` 自动补挂 `native-runtime-{win32-x64,linux-x64,darwin-arm64,darwin-x64}.zip`,未再出现 v0.7.12 草稿 404 问题)。

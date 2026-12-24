@@ -130,6 +130,38 @@ describe('Memory Layer v3 Refactor (Scheme A)', () => {
     db.close()
   })
 
+  /**
+   * 回归(2026-12-24,别机 0.8.0 报障):老库可能有孤儿引用(project_id 指向已不存在的
+   * 项目 / source_session_id 指向不存在的会话)。v11 把这些 log_progress 候选插进
+   * project_handoffs(带 REFERENCES),旧 SQL 直接带着孤儿引用 INSERT 会
+   * FOREIGN KEY constraint failed → v11 回滚 → core-schema init 失败 → 所有捕获插件
+   * 报 Service not available: ingest。现在孤儿引用置 NULL,交接内容保留。
+   */
+  it('Migration v11: log_progress 候选带孤儿 project_id/source_session_id 时置 NULL 而不是迁移失败', () => {
+    const db = new Database(':memory:')
+    for (const m of CORE_MIGRATIONS.filter((x) => x.version <= 10)) db.exec(m.up)
+    db.pragma('foreign_keys = OFF')
+    db.prepare(
+      `INSERT INTO memories (kind, content, source, status, scope, project_id, source_session_id, updated_at, device_id)
+       VALUES ('fact', '[进度] 孤儿交接', 'agent:mcp:log_progress', 'candidate', 'project', 9999, 8888, ?, 'local')`
+    ).run(Date.now())
+    db.pragma('foreign_keys = ON')
+    const v11 = CORE_MIGRATIONS.find((x) => x.version === 11)!
+    expect(() => db.exec(v11.up)).not.toThrow()
+    const h = db.prepare(`SELECT project_id, source_session_id, done FROM project_handoffs`).get() as {
+      project_id: number | null
+      source_session_id: number | null
+      done: string
+    }
+    expect(h.project_id).toBeNull()
+    expect(h.source_session_id).toBeNull()
+    expect(h.done).toContain('孤儿交接')
+    // 老库的 memories 行本身仍带孤儿引用(那是历史数据,不在本次迁移清理范围);
+    // 这里只要求新写入的 project_handoffs 没有外键违规
+    expect(db.pragma('foreign_key_check(project_handoffs)')).toEqual([])
+    db.close()
+  })
+
   it('L0 交接卡 7 天 TTL 与确定性最近会话工作台回退 + L1 常驻/L2 task 混合召回 + session_artifacts 搜索', async () => {
     const db = openV11Db()
     const ingest = createIngestService({ sqlite: db, getSummarizer: () => null, onIngest: () => {} })

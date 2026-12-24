@@ -118,4 +118,32 @@ describe('normalizeProjects', () => {
     const ids = (db.prepare(`SELECT id FROM projects ORDER BY id`).all() as Array<{ id: number }>).map((r) => r.id)
     expect(ids).toEqual([a, b])
   })
+
+  /**
+   * 回归(2026-12-24,别机 0.8.0 报障):重复项目之一上挂着 project_handoffs(v11 新建,
+   * project_id REFERENCES projects(id))时,旧逻辑只改指 sessions/memories/digests,
+   * 删重复项目的 DELETE 直接抛 FOREIGN KEY constraint failed —— core-schema init
+   * 在 provide('ingest') 之前中断,所有捕获插件报 Service not available: ingest,
+   * 会话列表 Unknown channel: core-schema:sessions:list,整个应用看起来坏了。
+   */
+  it('重复项目上的 project_handoffs 一起改指,不触发外键失败(v11 之后)', () => {
+    db.pragma('foreign_keys = ON')
+    const a = insertProject(SAME_DIR[0], 'demo')
+    const b = insertProject(SAME_DIR[1], 'demo')
+    // a 会话多 → 保留 a;b 是待删除的重复项目,且挂着一条交接卡
+    insertSession(a, SAME_DIR[0], 's1')
+    insertSession(a, SAME_DIR[0], 's2')
+    db.prepare(
+      `INSERT INTO project_handoffs (handoff_uid, project_id, done, created_at, updated_at)
+       VALUES ('h-1', ?, '旧进度', 1, 1)`
+    ).run(b)
+
+    const res = normalizeProjects(db)
+    expect(res.removedProjects).toBe(1)
+    const h = db.prepare(`SELECT project_id FROM project_handoffs WHERE handoff_uid = 'h-1'`).get() as {
+      project_id: number
+    }
+    expect(h.project_id).toBe(a)
+    expect(db.pragma('foreign_key_check')).toEqual([])
+  })
 })

@@ -54,9 +54,20 @@ const plugin: MemorySQLPlugin = {
 
   init(ctx) {
     ctx.db.migrate(CORE_MIGRATIONS)
-    // 存量归一:同一目录的 `\` 与 `/` 两种写法并成一个项目(详见 project-merge.ts)
-    const normalized = normalizeProjects(ctx.db.sqlite)
-    if (normalized.mergedGroups > 0 || normalized.removedProjects > 0 || normalized.canonicalizedPaths > 0) {
+    // 存量归一:同一目录的 `\` 与 `/` 两种写法并成一个项目(详见 project-merge.ts)。
+    // 这是数据整理,不是可用性前提:归一失败(比如历史数据碰到未预料的外键/约束)
+    // 不能把整个 core-schema init 带走 —— 否则 ingest 服务不提供,所有捕获插件
+    // 全部报「Service not available: ingest」,整个应用看起来像坏了。记错误继续。
+    let normalized: ReturnType<typeof normalizeProjects> | null = null
+    try {
+      normalized = normalizeProjects(ctx.db.sqlite)
+    } catch (err) {
+      ctx.log.error('projects normalize failed (non-fatal, continuing):', err)
+    }
+    if (
+      normalized &&
+      (normalized.mergedGroups > 0 || normalized.removedProjects > 0 || normalized.canonicalizedPaths > 0)
+    ) {
       ctx.log.info(
         `projects normalized: ${normalized.mergedGroups} groups merged, ${normalized.removedProjects} duplicates removed, ` +
           `${normalized.repointedRows} rows re-pointed, ${normalized.canonicalizedPaths} paths canonicalized`

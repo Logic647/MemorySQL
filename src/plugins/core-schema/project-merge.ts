@@ -60,12 +60,19 @@ export function normalizeProjects(sqlite: Database.Database): ProjectMergeResult
   const hasDigests = tableExists(sqlite, 'project_digests')
   const hasDigestState = tableExists(sqlite, 'project_digest_state')
   const hasCurationState = tableExists(sqlite, 'memory_curation_state')
+  const hasHandoffs = tableExists(sqlite, 'project_handoffs')
 
   const countSessions = sqlite.prepare(
     `SELECT COUNT(*) AS n FROM sessions WHERE project_id = ? AND deleted = 0`
   )
   const stmtSessionsRepoint = sqlite.prepare(`UPDATE sessions SET project_id = ? WHERE project_id = ?`)
   const stmtMemoriesRepoint = sqlite.prepare(`UPDATE memories SET project_id = ? WHERE project_id = ?`)
+  // project_handoffs(核心 schema v11 新建)的 project_id 是 `REFERENCES projects(id)`。
+  // 不把重复项目上的交接卡一起改指,删重复项目那一步会 FOREIGN KEY constraint failed ——
+  // core-schema init 整个抛错,所有依赖 `ingest` 服务的捕获插件全挂(2026-12-24 实测复现)。
+  const stmtHandoffsRepoint = hasHandoffs
+    ? sqlite.prepare(`UPDATE project_handoffs SET project_id = ? WHERE project_id = ?`)
+    : null
   const stmtDigestsRepoint = hasDigests
     ? sqlite.prepare(`UPDATE project_digests SET project_id = ? WHERE project_id = ?`)
     : null
@@ -116,8 +123,9 @@ export function normalizeProjects(sqlite: Database.Database): ProjectMergeResult
       for (const dup of ranked.slice(1)) {
         const s = stmtSessionsRepoint.run(keeper.id, dup.id)
         const m = stmtMemoriesRepoint.run(keeper.id, dup.id)
+        const h = stmtHandoffsRepoint?.run(keeper.id, dup.id).changes ?? 0
         const d = stmtDigestsRepoint?.run(keeper.id, dup.id).changes ?? 0
-        result.repointedRows += s.changes + m.changes + d
+        result.repointedRows += s.changes + m.changes + h + d
         // 状态表以 project_id 为主键:保留行已有状态时重复行丢弃;否则**搬过去**
         // (直接删会连 last_covered_ts 水位一起丢,下次总结会把老会话重嚼一遍)
         moveOrDrop(stmtDigestStateHas, stmtDigestStateMove, stmtDigestStateDel, keeper.id, dup.id)

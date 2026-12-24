@@ -264,22 +264,31 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_path ON session_artifacts(path COLLATE 
 CREATE INDEX IF NOT EXISTS idx_artifacts_updated ON session_artifacts(updated_at);
 
 -- 4) 无损迁移历史 log_progress 候选到 project_handoffs,并将原候选归档
+--    外键保护:老库里可能残留指向已不存在项目/会话的行(早期版本硬删过,或同步导入
+--    的分叉数据)。project_handoffs 的 project_id/source_session_id 都有 REFERENCES,
+--    带着孤儿引用 INSERT 会 FOREIGN KEY constraint failed 让整个 v11 迁移回滚,
+--    core-schema init 失败 → 所有捕获插件失去 ingest 服务(2026-12-24 实测)。
+--    孤儿引用一律置 NULL,保留交接内容本身。
 INSERT INTO project_handoffs
   (handoff_uid, project_id, done, agent_type, source, source_session_id, created_at, updated_at, device_id, deleted)
 SELECT lower(hex(randomblob(16))),
-       project_id,
-       content,
-       agent_type,
-       COALESCE(source, 'agent:mcp:log_progress'),
-       source_session_id,
-       updated_at,
-       updated_at,
-       COALESCE(device_id, 'local'),
+       CASE WHEN m.project_id IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM projects p WHERE p.id = m.project_id)
+            THEN m.project_id ELSE NULL END,
+       m.content,
+       m.agent_type,
+       COALESCE(m.source, 'agent:mcp:log_progress'),
+       CASE WHEN m.source_session_id IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = m.source_session_id)
+            THEN m.source_session_id ELSE NULL END,
+       COALESCE(m.updated_at, 0),
+       COALESCE(m.updated_at, 0),
+       COALESCE(m.device_id, 'local'),
        0
-  FROM memories
- WHERE deleted = 0
-   AND status != 'retired'
-   AND source LIKE 'agent:mcp:log_progress%';
+  FROM memories m
+ WHERE m.deleted = 0
+   AND m.status != 'retired'
+   AND m.source LIKE 'agent:mcp:log_progress%';
 
 UPDATE memories
    SET status = 'retired'
