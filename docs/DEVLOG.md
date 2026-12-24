@@ -4,6 +4,26 @@
 
 ---
 
+## 2026-12-24 · v0.8.1 发版(修复 0.8.0 升级启动异常 + MCP 端口后台重试)
+
+- **GitHub Release**:https://github.com/Logic647/MemorySQL/releases/tag/v0.8.1 (tag `43078e3`,**20 资产**,mac 双架构 `latest-mac.yml` 合并后 811B、`VERIFY OK`)。
+- **内容**(两条):①别机 0.8.0 报障「25 个插件失败」的根因修复 —— `normalizeProjects` 合并重复项目时同步改指
+  `project_handoffs` + 改为非致命,`v11` 迁移对孤儿 `project_id/source_session_id` 置 NULL;②对照 magpie 插件
+  0.9.1 补的 MCP 端口后台重试(连续 11 个端口全占后不再永久放弃,后台每 5s 重试到绑定成功或 stop/restart)。
+  发版说明 `docs/releases/v0.8.1-notes.md` 只写用户可感知变化。
+- **CI**:main run `51553481709` **6/6 全绿**;tag run `51554533950` **6/6 全绿**(四平台 `native-runtime-*.zip`
+  自动补挂);`scripts/publish-release.mjs` 校验 20 项资产后转正(`draft=false, assets=20`)。
+- **收尾验收**:`website/releases.json` 已重生成至 0.8.1;`sync-downloads` 6/6(本机下载约 10s/个)、
+  `out/tmp/push-downloads.mjs 0.8.1` scp 到 ECS `/var/www/msql-downloads/`(`/health` `dlCachedFiles: 30`);
+  公网 `/updates/latest.yml|latest-linux.yml|latest-mac.yml` 均返回 **0.8.1** 且 url 为 GitHub 绝对地址;
+  `/api/download` `source: live, version: 0.8.1`;`HEAD /dl?file=MemorySQL-Setup-0.8.1.exe` 200,
+  `Content-Length: 104427779` 且 `Accept-Ranges: bytes`;GitHub Release 三清单公网 200;winget 升版 PR
+  [#516131](https://github.com/microsoft/winget-pkgs/pull/516131) 已提交(校验中);ECS `/root/MemorySQL`
+  已同步至最新 main(无 `--update-env` 重启 `msql-website`,环境变量保留)。
+- 验证:`typecheck` 0、vitest **981 passed / 7 skipped**(91 文件)、`npm run build` 通过。
+
+---
+
 ## 2026-12-24 · 别机 0.8.0 报障「25 个插件失败 / Service not available: ingest / Unknown channel: core-schema:sessions:list」
 
 **现象**(他人机器截图):会话列表 0 条并报 `Unknown channel: core-schema:sessions:list`;全部 25 个捕获插件红点,
