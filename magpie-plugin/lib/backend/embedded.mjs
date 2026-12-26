@@ -23,6 +23,14 @@ import {
   readAppSessions,
   resolveAppDbPath
 } from './app-sync.mjs'
+import {
+  appSyncConfig,
+  exchangeWithApp,
+  nextSince,
+  pluginDeviceId,
+  saveAppSyncConfig
+} from './app-memory-sync.mjs'
+import { getEndpoint } from '../endpoint.mjs'
 import { agentTypeOf } from '../agent-map.mjs'
 import {
   chat as llmChat,
@@ -242,6 +250,12 @@ export async function createEmbeddedBackend(options = {}) {
   const all = (sql, ...params) => db.prepare(sql).all(...params)
   const get = (sql, ...params) => db.prepare(sql).get(...params)
   const run = (sql, ...params) => db.prepare(sql).run(...params)
+
+  // ----- 与应用双向记忆同步（状态与定时器）-------------------------------
+  let appSyncRunning = false
+  let appSyncSoonTimer = null
+  let appSyncStartTimer = null
+  let appSyncInterval = null
 
   // ----- 记忆活动 ---------------------------------------------------------
   // 只存计数，从不存记忆正文。按本地日期逐日累加，用来回答「记忆在做多少、
@@ -1732,6 +1746,7 @@ export async function createEmbeddedBackend(options = {}) {
     note('created', 1, 'agent')
     if (supersededIds.length > 0) note('cleaned', supersededIds.length, 'agent')
     secureDbFiles()
+    scheduleAppSyncSoon()
     const bits = [`kind=${kind}`, `scope=${scope}`, `tier=${tier}`]
     if (topicKey) bits.push(`topic=${topicKey}`)
     if (agent) bits.push(`agent=${agent}`)
@@ -1777,6 +1792,7 @@ export async function createEmbeddedBackend(options = {}) {
       )
       if (leaving) note('cleaned', 1, 'agent')
       secureDbFiles()
+      scheduleAppSyncSoon()
       return `已归档记忆 #${id}`
     }
     if (action === 'restore') {
@@ -1786,6 +1802,7 @@ export async function createEmbeddedBackend(options = {}) {
         id
       )
       secureDbFiles()
+      scheduleAppSyncSoon()
       return `已恢复记忆 #${id} 为活跃状态`
     }
     if (action === 'pin' || action === 'unpin') {
@@ -1793,6 +1810,7 @@ export async function createEmbeddedBackend(options = {}) {
       run(`UPDATE memories SET tier = ?, updated_at = ? WHERE id = ?`, nextTier, now, id)
       if (row.tier !== nextTier) note('updated', 1)
       secureDbFiles()
+      scheduleAppSyncSoon()
       return `已将记忆 #${id} 设为 ${nextTier === 'core' ? 'core(常驻核心)' : 'recall(按需经验)'}`
     }
 
@@ -1831,6 +1849,7 @@ export async function createEmbeddedBackend(options = {}) {
     })
     note('updated', 1)
     secureDbFiles()
+    scheduleAppSyncSoon()
     return `已更新记忆:新建 #${newId} 取代旧 #${id} (tier=${nextTier}${nextTopic ? `, topic=${nextTopic}` : ''})`
   }
 
@@ -1874,6 +1893,7 @@ export async function createEmbeddedBackend(options = {}) {
       ).lastInsertRowid
     )
     secureDbFiles()
+    scheduleAppSyncSoon()
     const bits = [`交接卡 #${id}`]
     if (matched) bits.push(`关联项目 ${matched.name}`)
     else bits.push(`项目「${projectName}」尚未登记，已保存提示`)
@@ -2586,6 +2606,7 @@ export async function createEmbeddedBackend(options = {}) {
         Number(before.locked) !== 1
       if (changed) note('updated', 1)
       secureDbFiles()
+      scheduleAppSyncSoon()
       return { ok: true, id }
     }
     const dup = get(
@@ -2618,6 +2639,7 @@ export async function createEmbeddedBackend(options = {}) {
     )
     note('created', 1, 'user')
     secureDbFiles()
+    scheduleAppSyncSoon()
     return { ok: true, id: newId }
   }
 
@@ -2630,6 +2652,7 @@ export async function createEmbeddedBackend(options = {}) {
     run('UPDATE memories SET tier = ?, updated_at = ? WHERE id = ? AND deleted = 0', tier, Date.now(), id)
     if (before.tier !== tier) note('updated', 1)
     secureDbFiles()
+    scheduleAppSyncSoon()
     return { ok: true, id, tier }
   }
 
@@ -2716,6 +2739,7 @@ export async function createEmbeddedBackend(options = {}) {
         id
       )
       secureDbFiles()
+      scheduleAppSyncSoon()
       return { ok: true, id }
     }
     const newId = Number(
@@ -2735,6 +2759,7 @@ export async function createEmbeddedBackend(options = {}) {
       ).lastInsertRowid
     )
     secureDbFiles()
+    scheduleAppSyncSoon()
     return { ok: true, id: newId }
   }
 
@@ -2745,6 +2770,7 @@ export async function createEmbeddedBackend(options = {}) {
     if (!existing) return { ok: false, error: '交接卡不存在' }
     run('UPDATE project_handoffs SET deleted = 1, updated_at = ? WHERE id = ?', Date.now(), id)
     secureDbFiles()
+    scheduleAppSyncSoon()
     return { ok: true, id }
   }
 
@@ -2770,6 +2796,7 @@ export async function createEmbeddedBackend(options = {}) {
         ? before.filter((row) => row.status === 'active' || row.status === 'candidate').length
         : 0
     if (leaving) note('cleaned', leaving, 'you')
+    scheduleAppSyncSoon()
     return { ok: true, count: Number(res.changes ?? ids.length) }
   }
 
@@ -2791,6 +2818,7 @@ export async function createEmbeddedBackend(options = {}) {
       ...ids
     )
     if (Number(live?.n) > 0) note('cleaned', Number(live.n), 'you')
+    scheduleAppSyncSoon()
     return { ok: true, count: Number(res.changes ?? ids.length) }
   }
 
@@ -2802,6 +2830,7 @@ export async function createEmbeddedBackend(options = {}) {
     const locked = args.pinned ? 1 : 0
     run('UPDATE memories SET locked = ?, updated_at = ? WHERE id = ? AND deleted = 0', locked, Date.now(), id)
     if (Number(before.locked) !== locked) note('updated', 1)
+    scheduleAppSyncSoon()
     return { ok: true }
   }
 
@@ -2872,6 +2901,100 @@ export async function createEmbeddedBackend(options = {}) {
     }
     saveAppImportConfig(config)
     return { ok: true, ...config }
+  }
+
+  // ----- 与应用双向记忆同步 -----------------------------------------------
+  // 开启后：本地记忆/交接卡写入后约 1.5s 推一次；后台每 60s 拉一次应用侧变化。
+  // 应用不在运行时记 lastError、保留配置，下次 tick/手动再试；只通过应用本地
+  // MCP HTTP 端点（POST /memory-sync）交换，两边各自只写自己的 SQLite。
+  async function runAppSync() {
+    const config = appSyncConfig(db)
+    if (!config.enabled) {
+      return { ok: false, enabled: false, error: '未开启与 MemorySQL 应用双向同步记忆' }
+    }
+    if (appSyncRunning) return { ok: false, running: true, error: '正在同步中' }
+    appSyncRunning = true
+    try {
+      const endpoint = await getEndpoint(options, { scan: true, fresh: true })
+      if (!endpoint) {
+        const error = '未找到运行中的 MemorySQL 应用（需应用在运行且本地 MCP 端点开启）'
+        saveAppSyncConfig(db, { lastError: error })
+        return { ok: false, enabled: true, available: false, error }
+      }
+      const deviceId = pluginDeviceId(db)
+      const sinceMs = nextSince(config.lastAt)
+      const result = await exchangeWithApp(db, endpoint, { deviceId, sinceMs })
+      const lastResult = {
+        at: Date.now(),
+        pushed: result.pushed,
+        pulled: result.pulled,
+        applied: result.applied,
+        appVersion: endpoint.version || ''
+      }
+      saveAppSyncConfig(db, { lastAt: result.now, lastResult, lastError: '' })
+      secureDbFiles()
+      return { ok: true, available: true, enabled: true, ...result, lastResult }
+    } catch (err) {
+      const error = String(err?.message ?? err).slice(0, 300)
+      saveAppSyncConfig(db, { lastError: error })
+      return { ok: false, enabled: true, available: true, error }
+    } finally {
+      appSyncRunning = false
+    }
+  }
+
+  async function appSyncStatus() {
+    const config = appSyncConfig(db)
+    let available = null
+    if (config.enabled) {
+      try {
+        available = Boolean(await getEndpoint(options, { scan: false }))
+      } catch {
+        available = false
+      }
+    }
+    return {
+      ok: true,
+      backend: 'embedded',
+      enabled: config.enabled,
+      lastAt: config.lastAt,
+      lastResult: config.lastResult,
+      lastError: config.lastError,
+      running: appSyncRunning,
+      available,
+      deviceId: pluginDeviceId(db)
+    }
+  }
+
+  async function setAppSync(args = {}) {
+    if (typeof args.enabled !== 'boolean') return { ok: false, error: '缺少 enabled 参数' }
+    saveAppSyncConfig(db, { enabled: args.enabled })
+    let run = null
+    if (args.enabled) run = await runAppSync()
+    return { ...(await appSyncStatus()), run }
+  }
+
+  function scheduleAppSyncSoon() {
+    if (appSyncSoonTimer) return
+    try {
+      if (!appSyncConfig(db).enabled) return
+    } catch {
+      return
+    }
+    appSyncSoonTimer = setTimeout(() => {
+      appSyncSoonTimer = null
+      void runAppSync().catch(() => {})
+    }, 1500)
+    appSyncSoonTimer.unref?.()
+  }
+
+  async function appSyncTick() {
+    try {
+      if (!appSyncConfig(db).enabled || appSyncRunning) return
+      await runAppSync()
+    } catch {
+      /* 定时器不能把宿主带崩 */
+    }
   }
 
   async function appImportStatus() {
@@ -3448,6 +3571,7 @@ Leave out anything you would not change. If nothing should change, answer {}.`
       distill.error = String(err?.message ?? err).slice(0, 400)
       distill.left = Math.max(0, distill.of - distill.doing)
     } finally {
+      if (distill.added > 0) scheduleAppSyncSoon()
       distill.running = false
       distill.job = ''
       distill.doing = 0
@@ -3791,6 +3915,7 @@ Leave out anything you would not change. If nothing should change, answer {}.`
       distill.changes = changes
       distill.running = false
       distill.job = ''
+      if (changes.length > 0) scheduleAppSyncSoon()
       saveState()
       releaseJobLease()
     }
@@ -3884,6 +4009,7 @@ Leave out anything you would not change. If nothing should change, answer {}.`
     distill.dreamUndoAt = Date.now()
     distill.dreamUndoRestored = restored
     distill.dreamUndoKept = kept
+    if (restored > 0 || removed > 0) scheduleAppSyncSoon()
     saveState()
     return { ok: true, restored, removed, kept }
   }
@@ -4120,6 +4246,15 @@ Leave out anything you would not change. If nothing should change, answer {}.`
     tickTimeout.unref?.()
     tickInterval = setInterval(schedulerTick, 10 * 60_000)
     tickInterval.unref?.()
+    // 与应用双向记忆同步：启动 20s 后拉一次，之后每 60s 拉一次（仅在开启时真正请求）
+    appSyncStartTimer = setTimeout(() => {
+      void appSyncTick()
+    }, 20_000)
+    appSyncStartTimer.unref?.()
+    appSyncInterval = setInterval(() => {
+      void appSyncTick()
+    }, 60_000)
+    appSyncInterval.unref?.()
   }
 
   const ui = {
@@ -4138,6 +4273,9 @@ Leave out anything you would not change. If nothing should change, answer {}.`
     setAppImport,
     listAppImportSessions,
     importAppSessions,
+    appSyncStatus,
+    setAppSync,
+    runAppSync,
     distillState,
     setDistill,
     runDistill,
@@ -4199,6 +4337,12 @@ Leave out anything you would not change. If nothing should change, answer {}.`
       if (tickInterval) clearInterval(tickInterval)
       tickTimeout = null
       tickInterval = null
+      if (appSyncStartTimer) clearTimeout(appSyncStartTimer)
+      if (appSyncInterval) clearInterval(appSyncInterval)
+      if (appSyncSoonTimer) clearTimeout(appSyncSoonTimer)
+      appSyncStartTimer = null
+      appSyncInterval = null
+      appSyncSoonTimer = null
       if (appReadCacheDir) clearAppReadCache(appReadCacheDir)
       releaseSchedulerLease()
       if (!distill.running) releaseJobLease()

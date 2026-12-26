@@ -26,7 +26,7 @@ test('migrate 幂等：新库跑两次不报错', async (t) => {
   migrate(db)
   assert.equal(
     db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value,
-    '5'
+    '6'
   )
   assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name='memory_stats'").get())
   assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name='tidy_changes'").get())
@@ -36,6 +36,8 @@ test('migrate 幂等：新库跑两次不报错', async (t) => {
   assert.ok(memCols.includes('tier'))
   assert.ok(memCols.includes('topic_key'))
   assert.ok(memCols.includes('superseded_by'))
+  assert.ok(memCols.includes('memory_uid'))
+  assert.ok(memCols.includes('device_id'))
   const ftsCols = db.prepare('PRAGMA table_info(memories_fts)').all().map((r) => r.name)
   assert.ok(ftsCols.includes('topic_key'))
   const since = db.prepare("SELECT value FROM meta WHERE key='stats_since'").get()
@@ -103,7 +105,7 @@ test('migrate v4→v5 无损迁移：历史 log_progress 搬进 project_handoffs
 
   migrate(db)
 
-  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '5')
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '6')
   const handoffs = db.prepare('SELECT * FROM project_handoffs').all()
   assert.equal(handoffs.length, 1)
   assert.equal(handoffs[0].project_id, pid)

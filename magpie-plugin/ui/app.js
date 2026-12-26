@@ -17,6 +17,8 @@ const state = {
   appOpen: false,
   appList: { sessions: [], total: 0, loading: false, error: '', filteredBy: 'all', all: false },
   appPicked: new Set(),
+  appSync: null,
+  appSyncOpen: false,
   guideOpen: false,
   poll: 0
 }
@@ -164,7 +166,7 @@ async function loadStatus() {
     setStatus(bits.join(' · '), 'ok')
     if (state.backend !== 'embedded') {
       notice('app 后端：记忆管理请在 MemorySQL 应用里操作；这里仍可查看项目与搜索。')
-      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel', '#appImportPanel', '#handoffPanel']) {
+      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel', '#appImportPanel', '#appSyncPanel', '#handoffPanel']) {
         const node = $(sel)
         if (node) node.hidden = true
       }
@@ -172,7 +174,7 @@ async function loadStatus() {
       if (list) list.replaceChildren(el('div', 'mem-none', 'app 后端：请到 MemorySQL 应用里管理记忆。'))
     } else {
       notice('')
-      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel', '#appImportPanel', '#handoffPanel']) {
+      for (const sel of ['#view-memory .controls', '#view-memory .mem-bar', '#activityPanel', '#appImportPanel', '#appSyncPanel', '#handoffPanel']) {
         const node = $(sel)
         if (node) node.hidden = false
       }
@@ -200,6 +202,7 @@ function switchView(view) {
     void loadHandoffs()
     void loadActivity()
     void refreshAppPanel()
+    void refreshAppSyncPanel()
   }
   if (view === 'projects') void loadProjects()
   if (view === 'search') {
@@ -1602,6 +1605,184 @@ async function importPickedAppSessions(button) {
   }
 }
 
+// ----- 与应用双向同步记忆 ------------------------------------------------
+
+async function loadAppSyncStatus() {
+  if (state.backend !== 'embedded') {
+    state.appSync = null
+    return
+  }
+  try {
+    state.appSync = await api('api/app/sync')
+  } catch {
+    state.appSync = null
+  }
+}
+
+function appSyncTime(ts) {
+  if (!ts) return ''
+  try {
+    return new Date(ts).toLocaleString('zh-CN', { hour12: false })
+  } catch {
+    return String(ts)
+  }
+}
+
+function appSyncLine(data) {
+  if (!data) return '读取状态…'
+  if (!data.enabled) return '未开启（打开后与应用双向合并记忆与交接卡）'
+  const bits = ['已开启']
+  if (data.running) bits.push('同步中…')
+  else if (data.lastError) bits.push('最近同步失败')
+  else if (data.lastAt) bits.push(`上次同步 ${appSyncTime(data.lastAt)}`)
+  else bits.push('尚未同步')
+  if (data.available === false) bits.push('未找到应用')
+  return bits.join(' · ')
+}
+
+async function refreshAppSyncPanel() {
+  if (state.backend !== 'embedded') return
+  await loadAppSyncStatus()
+  renderAppSyncPanel()
+}
+
+function renderAppSyncPanel() {
+  const panel = $('#appSyncPanel')
+  if (!panel) return
+  const line = $('#appSyncLine')
+  if (line) line.textContent = appSyncLine(state.appSync)
+  const open = state.backend === 'embedded' && state.appSyncOpen
+  panel.classList.toggle('open', open)
+  const head = $('#appSyncHead')
+  if (head) head.setAttribute('aria-expanded', String(open))
+  const more = $('#appSyncMore')
+  if (more) more.textContent = open ? '收起' : '展开'
+  const body = $('#appSyncBody')
+  if (!body) return
+  body.hidden = !open
+  if (open) body.replaceChildren(renderAppSyncBody())
+  else body.replaceChildren()
+}
+
+async function toggleAppSyncPanel() {
+  state.appSyncOpen = !state.appSyncOpen
+  await refreshAppSyncPanel()
+}
+
+function renderAppSyncBody() {
+  const data = state.appSync
+  const wrap = el('div', 'app-body')
+
+  const top = el('div', 'app-row-top')
+  const switchLabel = el('label', 'switch')
+  switchLabel.title = '开启后自动在插件与 MemorySQL 应用之间双向合并记忆和交接卡'
+  const toggle = document.createElement('input')
+  toggle.type = 'checkbox'
+  toggle.id = 'appSyncOn'
+  toggle.checked = Boolean(data?.enabled)
+  toggle.addEventListener('change', () => void saveAppSync({ enabled: toggle.checked }))
+  switchLabel.append(toggle, el('span'))
+
+  const who = el('div', 'who')
+  who.append(el('span', 'sub', appSyncLine(data)))
+  const runBtn = el('button', 'primary', data?.running ? '同步中…' : '立即同步')
+  runBtn.type = 'button'
+  runBtn.id = 'appSyncRun'
+  runBtn.disabled = !data?.enabled || Boolean(data?.running)
+  runBtn.addEventListener('click', () => void runAppSyncNow(runBtn))
+  top.append(switchLabel, who, runBtn)
+  wrap.append(top)
+
+  const result = data?.lastResult
+  if (result) {
+    const pushed = result.pushed || {}
+    const pulled = result.pulled || {}
+    const applied = result.applied || {}
+    wrap.append(
+      el(
+        'p',
+        'muted hint',
+        `上次同步 ${appSyncTime(result.at)}：推送插件变更 记忆 ${pushed.memories ?? 0} · 交接卡 ${
+          pushed.handoffs ?? 0
+        }；从应用读取 记忆 ${pulled.memories ?? 0} · 交接卡 ${pulled.handoffs ?? 0}；应用内合并 记忆 ${
+          applied.memories ?? 0
+        } · 交接卡 ${applied.handoffs ?? 0}${result.appVersion ? `（应用 v${result.appVersion}）` : ''}`
+      )
+    )
+  }
+  if (data?.deviceId) wrap.append(el('p', 'muted hint', `插件同步设备 ID：${data.deviceId}`))
+  if (data?.available === false) {
+    wrap.append(
+      el('p', 'muted hint', '未找到运行中的 MemorySQL 应用：请先打开应用，并确认设置里「MCP 服务」处于开启状态。')
+    )
+  }
+  if (data?.lastError) wrap.append(el('p', 'muted hint err', `最近失败：${data.lastError}`))
+  if (!data?.enabled) {
+    wrap.append(
+      el(
+        'p',
+        'muted hint',
+        '开启后：应用里新增/整理/归档的记忆与工作台交接卡会合并进插件库；插件里通过工具写入、整理、归档的记忆与交接卡也会写回应用（按 updated_at 后写胜出，删除用墓碑传播）。两套数据库文件互不直接写对方。'
+      )
+    )
+  }
+  return wrap
+}
+
+async function saveAppSync(body) {
+  try {
+    const data = await api('api/app/sync/config', { method: 'POST', body })
+    state.appSync = data
+    if (data.enabled && data.run && !data.run.ok) {
+      notice(`已开启双向同步，但首次同步未成功：${data.run.error || '应用未运行'}`)
+    } else if (data.enabled) {
+      notice('已开启与 MemorySQL 应用的双向记忆同步。')
+    } else if (data.ok !== false) {
+      notice('已关闭与应用的双向记忆同步。')
+    } else {
+      notice(`同步设置失败：${data.error || '未知错误'}`)
+    }
+  } catch (err) {
+    notice(`同步设置失败：${err.message}`)
+  }
+  await refreshAppSyncPanel()
+  if (state.appSync?.enabled) {
+    await loadMemory()
+    await loadHandoffs()
+    await loadActivity()
+  }
+}
+
+async function runAppSyncNow(button) {
+  if (button) {
+    button.disabled = true
+    button.textContent = '同步中…'
+  }
+  try {
+    const data = await api('api/app/sync/run', { method: 'POST', body: {} })
+    if (data.ok) {
+      const pushed = data.pushed || {}
+      const pulled = data.pulled || {}
+      const applied = data.applied || {}
+      notice(
+        `同步完成：读取应用 记忆 ${pulled.memories ?? 0} · 交接卡 ${pulled.handoffs ?? 0}，合并 记忆 ${
+          applied.memories ?? 0
+        } · 交接卡 ${applied.handoffs ?? 0}，推送插件变更 记忆 ${pushed.memories ?? 0} · 交接卡 ${
+          pushed.handoffs ?? 0
+        }`
+      )
+    } else {
+      notice(`同步失败：${data.error || '未知错误'}`)
+    }
+  } catch (err) {
+    notice(`同步失败：${err.message}`)
+  }
+  await refreshAppSyncPanel()
+  await loadMemory()
+  await loadHandoffs()
+  await loadActivity()
+}
+
 // ----- 给 agent 的使用指引 -------------------------------------------------
 
 function renderGuide() {
@@ -2013,6 +2194,7 @@ function wire() {
       await loadHandoffs()
       await loadActivity()
       await refreshAppPanel()
+      await refreshAppSyncPanel()
     } else if (state.view === 'projects') {
       await loadProjects()
       if (state.selected) await loadTab()
@@ -2025,6 +2207,7 @@ function wire() {
     renderHandoffPanel()
   })
   $('#appImportHead').addEventListener('click', () => void toggleAppPanel())
+  $('#appSyncHead').addEventListener('click', () => void toggleAppSyncPanel())
   $('#guideHead').addEventListener('click', () => {
     state.guideOpen = !state.guideOpen
     renderGuide()

@@ -4,6 +4,17 @@
 
 ---
 
+## 2026-12-26 · magpie 插件 0.9.3：与应用双向记忆同步（记忆 + L0 交接卡）
+
+- **背景**：应用库与插件内置库默认隔离，此前仅有只读「从应用导入会话」（0.8.0）；新增默认关闭、可在记忆页开启的双向记忆同步。
+- **Schema v6**：`memories` 增 `memory_uid`/`device_id`，`project_handoffs` 增 `handoff_uid`/`device_id`；唯一索引 + 启动自愈回填 + `AFTER INSERT` 触发器自动补 UID；FTS 更新触发器收窄到 `content, topic_key` 避免 uid 赋值触发无谓重建/递归。
+- **插件模块 `lib/backend/app-memory-sync.mjs`**：`exportPluginChanges`（墓碑/状态归一/项目路径/设备 ID 兜底）、`mergeFromApp`（LWW + 同毫秒 deviceId 破平 + 墓碑保护 + 内容认领 uid + 项目路径解析/建档 + 交接卡）、`exchangeWithApp`（POST 应用 `/memory-sync`，60s 重叠游标）、配置存 `meta`（`app_sync_enabled/last_at/last_result/last_error`、`plugin_device_id`）。
+- **embedded / service / UI**：开启即同步、本地写入/整理/撤销 1.5s 防抖推、60s 后台拉、应用不可用保留配置重试；`ui.appSyncStatus/setAppSync/runAppSync`；`service.mjs` 增 `/api/app/sync{,/config,/run}`；记忆页新增折叠区「与应用双向同步记忆」（开关/状态/上次同步计数/立即同步）。
+- **验证**：`node --test` **95 项（94 pass / 1 skip / 0 fail）**；magpie 自带 Bun 1.4.5 **93 pass / 1 skip**；与桌面端应用 `exchangeMemorySync` 临时 HTTP 联调双向通过（记忆/交接卡拉入、插件写入/归档回写、应用修改拉回）。
+- **待办**：桌面应用重编译重启后真机点击验收；社区仓库 PR（0.9.3，上游 `packages/memorysql` 需同步本分支改动）。
+
+---
+
 ## 2026-12-20 · magpie 插件 0.9.0：同步上游 0.8.5 基线 + 对齐应用 v0.8.0 三层认知记忆架构
 
 - **同步社区上游 0.8.5 基线**：先将 `magpie-community/plugins` 的 `0.8.3`–`0.8.5` 变更合回 `magpie-plugin/`（`pagePort: 0` 临时端口测试、跳过 `pi-desktop` 的 `plugin-complete:*`、严格 JSON 校验 + `reasoningEffort`/`jsonMaxTokens`、SQLite `txImmediate` 并发安全、多宿主 `distill.json` 合并写回与调度/任务租约），版本号升至 **`0.9.0`**。

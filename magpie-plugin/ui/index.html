@@ -157,6 +157,24 @@
         <div id="appImportBody" class="extra-body" hidden></div>
       </section>
 
+      <!-- 与应用双向记忆同步：走应用本地 MCP 端点交换记忆/交接卡（需要应用在运行） -->
+      <section id="appSyncPanel" class="panel extras">
+        <button
+          type="button"
+          class="extra-head"
+          id="appSyncHead"
+          aria-expanded="false"
+          title="与 MemorySQL 桌面应用双向同步记忆与工作台交接卡"
+        >
+          <span class="who">
+            <strong>与应用双向同步记忆</strong>
+            <span id="appSyncLine" class="sub">未开启</span>
+          </span>
+          <span class="extra-more" id="appSyncMore">展开</span>
+        </button>
+        <div id="appSyncBody" class="extra-body" hidden></div>
+      </section>
+
       <!-- 给 agent 的使用指引：一段可直接复制的系统提示词，让 agent 自己知道何时查/存记忆 -->
       <section id="guidePanel" class="panel extras">
         <button

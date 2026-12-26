@@ -107,7 +107,7 @@ magpie 窗口 ── page iframe ──► 插件服务 127.0.0.1:3517 ──►
   sessions 时间是**秒**，memories/projects.updated_at 是**毫秒**)；
   v2 加 `source_session_id` / `why` / `distilled_at` / `distilled_count` 与 `project_digests`；
   v3 加 `memory_stats`(每日计数，只存 metric/origin/count，不存正文)与
-  `meta.stats_since`(开始逐日统计的日期)；v4 加 `tidy_changes`(整理撤销记录)；v5 对齐应用 v0.8.0 三层认知记忆架构：`memories` 加 `tier`/`topic_key`/`superseded_by`（`memories_fts` 重建为 `content, topic_key`），新增 `project_handoffs`（L0 工作台交接卡，7 天 TTL）与 `session_artifacts`（确定性触达文件索引），历史 `log_progress` 候选无损迁入 `project_handoffs` 并回填核心分层
+  `meta.stats_since`(开始逐日统计的日期)；v4 加 `tidy_changes`(整理撤销记录)；v5 对齐应用 v0.8.0 三层认知记忆架构：`memories` 加 `tier`/`topic_key`/`superseded_by`（`memories_fts` 重建为 `content, topic_key`），新增 `project_handoffs`（L0 工作台交接卡，7 天 TTL）与 `session_artifacts`（确定性触达文件索引），历史 `log_progress` 候选无损迁入 `project_handoffs` 并回填核心分层；**v6 与应用双向记忆同步**：`memories` 加 `memory_uid`/`device_id`、`project_handoffs` 加 `handoff_uid`/`device_id`（唯一索引 + 启动自愈回填 + 插入触发器自动补 uid），FTS 更新触发器收窄到 `content, topic_key` 避免 uid/设备列赋值触发无谓重建
 - FTS5 trigram 外部内容表：`sessions_fts` / `messages_fts` / `memories_fts`，
   配 `AFTER INSERT/UPDATE/DELETE` 触发器同步
 - 索引：agent/project/scope/status/content
@@ -209,7 +209,17 @@ journal/synchronous/foreign_keys，`busy_timeout=500ms`；导入关闭时状态�
    「导入所选」、应用数据目录输入与状态行）；列表默认跨全部项目（记忆页没有「当前
    项目」概念，最多 50 场）。app 后端模式没有内置 `ui`，该区块不显示。
 
-### 3.4.2 给 agent 的使用指引(页面)
+### 3.4.2 与应用双向同步记忆(可选，0.9.3)
+
+内置存储与应用（桌面版）的记忆/交接卡**双向**合并：
+
+- **传输**：插件向应用本地 MCP HTTP 端点 `POST /memory-sync` 发请求（发现方式同 `backend: "app"` 的 `/health` 探活，默认 8642+顺延端口）。请求带 `{version:1, device, since, memories, handoffs}`；应用先按同一套规则并入插件推来的变更，再把应用自 `since` 以来 `updated_at > since` 的记忆/交接卡回给插件合并。两边进程各自只写自己的 SQLite（应用不把库交给插件直写，插件库也不被应用进程直写）。
+- **对齐与冲突**：记忆按 `memory_uid`、交接卡按 `handoff_uid`；`updated_at` 毫秒 LWW（同毫秒按 `deviceId` 字典序破平）；`deleted=1` 墓碑传播且本地墓碑不被较旧活跃行复活；状态对外归一为 `active` / `archived`（应用存 `retired`，插件 `archived`/`superseded` 都归一 `archived`）；内容+范围+项目相同的旧行会认领远端 uid 避免首次同步重复；项目在目标库按规范化路径解析/新建。字段含 kind/content/scope/projectPath/projectName/tier/topicKey/locked/tags/confidence/status/agentType/source/时间戳/deviceId，`why` 为插件本地注释不跨端，`superseded_by` 为本地数字引用不跨端。
+- **触发**：配置存插件库 `meta`（`app_sync_enabled` / `app_sync_last_at` / `app_sync_last_result` / `app_sync_last_error`，设备 ID `plugin_device_id`）。开启时立刻同步；本地写记忆/交接卡或整理/撤销后 1.5s 防抖推一次；后台每 60s tick 拉一次（启动 20s 后首拉）；游标 `since = lastAt - 60s` 重叠防边界漏拉。应用未运行时不报崩，记 `lastError`，下次重试。
+- **页面**：记忆页新增可折叠区「与应用双向同步记忆」（`#appSyncPanel`）：开关、状态行、上次同步计数（推送/读取/应用内合并）、设备 ID、最近失败原因、「立即同步」按钮；API `GET /api/app/sync`、`POST /api/app/sync/config`、`POST /api/app/sync/run`。仅 `backend: "embedded"` 可用。
+- **应用侧**：`src/plugins/core-schema/memory-sync.ts`（导出/合并/交换）；`src/plugins/mcp-server/index.ts` 新增 `POST /memory-sync` 路由（32MB body 上限、Host/Origin 校验沿用现有监听器；`/health` 带 `memorySync:1`），并入成功广播 `memories:changed`（交接卡同时 `sessions:changed`）。错误载荷返回 400。
+
+### 3.4.3 给 agent 的使用指引(页面)
 
 记忆页另有「给 agent 的使用指引」折叠区：`ui/app.js` 的 `GUIDE_PROMPT` 常量渲染成
 可复制的系统提示词，**只讲「需要查阅记忆时主动调用」**（何时 `get_context` /
@@ -233,7 +243,8 @@ minmax(0,1fr)`），续接包/项目总结不再因 `max-height: 52vh` 在底部
   `/api/sessions/rename`、`/api/search`、`/api/context`、`/api/digest`、`/api/session`，以及记忆页的
   `/api/memories`(GET/POST)、`/api/memories/status|remove|pin`、
   `/api/distill`(GET/POST)、`/api/distill/run`、`/api/dream/run`、
-  `/api/digest/run`、`/api/digest/generate`，全部转给当前后端。`/api/search` 在内置后端用
+  `/api/digest/run`、`/api/digest/generate`、应用导入 `/api/app/{status,config,sessions,import}`、
+  双向同步 `/api/app/sync`、`/api/app/sync/config`、`/api/app/sync/run`，全部转给当前后端。`/api/search` 在内置后端用
   `format:'json'` 拿结构化命中（会话 id + 命中片段 + 时间），app 后端仍返回文本。
   **sandbox iframe 的 Origin 是 `null`**：API 响应显式回
   `Access-Control-Allow-Origin: null` 并处理 `OPTIONS` 预检；每次宿主启动生成
@@ -351,7 +362,7 @@ schema 一改就漂移。app 模式走 MCP 契约；embedded 模式用自己的�
 |---|---|
 | 默认内置 SQLite,而不是要求装 MemorySQL | 用户要的是「装 magpie 插件即用」;零外部依赖是社区插件的基本盘 |
 | app 后端保留为可选 | 已经有 MemorySQL 的用户能复用 24+ agent 文件捕获、curator、语义检索 |
-| 两种后端数据不自动合并 | 静默合并两套 schema/语义风险高;先让用户显式选择 |
+| 两种后端数据不自动合并 | 静默合并两套 schema/语义风险高;先让用户显式选择；要两套一致时改用内置存储并显式开启「与应用双向同步记忆」 |
 | 内置的 LLM 走 magpie 网关 | 插件没有自己的 key;复用 magpie 已配置模型(默认用 magpie 记忆蒸馏的 lastModel),用户不用再配一遍 |
 | 蒸馏候选先待确认 | 模型会编;引用必须是用户原话，候选要用户确认后才进续接包 |
 | 迁移自愈 | 中间版本把版本号写成 2 却没 ALTER，真库缺列；每次启动按 `hasColumn` 补齐，不信版本号 |
@@ -362,6 +373,12 @@ schema 一改就漂移。app 模式走 MCP 契约；embedded 模式用自己的�
 | 不改 magpie 内置 Memory | 不可插件化;硬替换会和用户已有数据/蒸馏流程打架 |
 
 ## 6. 验证
+
+2026-12-26（与应用双向记忆同步，0.9.3）：
+
+- 插件：schema v6 迁移/回填/触发器、导出（墓碑/状态归一/项目/设备 ID）、合并（新增/LWW/同毫秒破平/墓碑保护/内容认领 uid/项目路径/交接卡）、`exchangeWithApp` 真实 HTTP 假应用、`createEmbeddedBackend` 开关/立即同步/写入推送、页面路由；`node --test` **95 项（94 pass / 1 skip）**；Bun 测试见 CI。
+- 应用：`test/memory-sync.test.ts` 7 条 + `test/memory-sync-http.test.ts` 端点；全套 vitest **992 passed / 7 skipped**；并与插件侧临时联调（应用 MemorySync ⇄ 插件 backend，HTTP 真连接）验证记忆/交接卡双向、归档/恢复、应用修改拉回插件。
+- 实机联调未做（需重编译应用并重启 magpie）；覆盖按单测 + 临时端到端。
 
 2026-11-20:
 

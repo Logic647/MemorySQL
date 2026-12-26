@@ -510,3 +510,46 @@ test('空库与未命中项目过滤：format=json 与页面 API 返回空数组
   assert.match(await backend.call('memory_search', { query: 'test', project: 'nonexistent' }), /未找到与/)
   assert.equal(await backend.call('memory_search', { query: 'test', project: 'nonexistent', format: 'json' }), '[]')
 })
+
+test('页面 API：与应用双向同步状态/开关路由（默认关闭，不触网）', async (t) => {
+  resetBackend()
+  const svc = startService({ pagePort: 0, backend: 'embedded', dataDir: ':memory:', llm })
+  t.after(() => {
+    stopService()
+    resetBackend()
+  })
+  const port = await svc.ready
+  const base = `http://127.0.0.1:${port}`
+  const html = await (await fetch(`${base}/`)).text()
+  const token = html.match(/name="memorysql-token" content="([^"]+)"/)?.[1]
+  assert.ok(token)
+  const auth = { 'x-memorysql-token': token, 'content-type': 'application/json' }
+
+  const status = await (await fetch(`${base}/api/app/sync`, { headers: auth })).json()
+  assert.equal(status.ok, true)
+  assert.equal(status.backend, 'embedded')
+  assert.equal(status.enabled, false)
+  assert.equal(status.available, null)
+  assert.match(status.deviceId, /^magpie-[0-9a-f]{8}$/)
+
+  // 关闭状态下的 config/run：不发送任何网络请求
+  const cfg = await (
+    await fetch(`${base}/api/app/sync/config`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ enabled: false })
+    })
+  ).json()
+  assert.equal(cfg.ok, true)
+  assert.equal(cfg.enabled, false)
+  const run = await (
+    await fetch(`${base}/api/app/sync/run`, { method: 'POST', headers: auth, body: '{}' })
+  ).json()
+  assert.equal(run.ok, false)
+  assert.equal(run.enabled, false)
+  // 错误参数
+  const bad = await (
+    await fetch(`${base}/api/app/sync/config`, { method: 'POST', headers: auth, body: '{}' })
+  ).json()
+  assert.equal(bad.ok, false)
+})

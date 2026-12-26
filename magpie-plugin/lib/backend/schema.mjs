@@ -6,7 +6,7 @@
 // projects/memories/project_handoffs.updated_at 是 **毫秒**。
 import { parseLegacyProgress } from './artifacts.mjs'
 
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 6
 
 const TABLES = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -71,7 +71,9 @@ CREATE TABLE IF NOT EXISTS memories (
   why               TEXT,
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL,
-  deleted           INTEGER NOT NULL DEFAULT 0
+  deleted           INTEGER NOT NULL DEFAULT 0,
+  memory_uid        TEXT,
+  device_id         TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent_type, last_message_at DESC);
@@ -128,6 +130,35 @@ END;
 CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
   INSERT INTO memories_fts(memories_fts, rowid, content, topic_key) VALUES ('delete', old.id, old.content, old.topic_key);
   INSERT INTO memories_fts(rowid, content, topic_key) VALUES (new.id, new.content, new.topic_key);
+END;
+`
+
+// v6：与应用双向记忆同步。FTS 更新触发器收窄到内容/主题列，避免
+// memory_uid/device_id/updated_at 赋值触发无谓的 FTS 删除重建（也避免
+// 「插入触发器补 uid → 触发更新触发器」的递归）。
+const MEMORY_TRIGGERS_V6 = `
+DROP TRIGGER IF EXISTS memories_ai;
+DROP TRIGGER IF EXISTS memories_ad;
+DROP TRIGGER IF EXISTS memories_au;
+CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+  INSERT INTO memories_fts(rowid, content, topic_key) VALUES (new.id, new.content, new.topic_key);
+END;
+CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, content, topic_key) VALUES ('delete', old.id, old.content, old.topic_key);
+END;
+CREATE TRIGGER memories_au AFTER UPDATE OF content, topic_key ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, content, topic_key) VALUES ('delete', old.id, old.content, old.topic_key);
+  INSERT INTO memories_fts(rowid, content, topic_key) VALUES (new.id, new.content, new.topic_key);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_uid_ai AFTER INSERT ON memories
+WHEN new.memory_uid IS NULL OR new.memory_uid = ''
+BEGIN
+  UPDATE memories SET memory_uid = lower(hex(randomblob(16))) WHERE id = new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS handoffs_uid_ai AFTER INSERT ON project_handoffs
+WHEN new.handoff_uid IS NULL OR new.handoff_uid = ''
+BEGIN
+  UPDATE project_handoffs SET handoff_uid = lower(hex(randomblob(16))) WHERE id = new.id;
 END;
 `
 
@@ -190,6 +221,7 @@ CREATE INDEX IF NOT EXISTS idx_digests_project ON project_digests(project_id, cr
 const HANDOFFS = `
 CREATE TABLE IF NOT EXISTS project_handoffs (
   id                INTEGER PRIMARY KEY,
+  handoff_uid       TEXT,
   project_id        INTEGER REFERENCES projects(id),
   project_hint      TEXT,
   done              TEXT NOT NULL,
@@ -201,7 +233,8 @@ CREATE TABLE IF NOT EXISTS project_handoffs (
   source_session_id INTEGER REFERENCES sessions(id),
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL,
-  deleted           INTEGER NOT NULL DEFAULT 0
+  deleted           INTEGER NOT NULL DEFAULT 0,
+  device_id         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_handoffs_project ON project_handoffs(project_id, deleted, created_at DESC, id DESC);
 `
@@ -367,6 +400,44 @@ export function migrate(db) {
     `)
   }
 
+  // v6 与应用双向记忆同步：记忆/交接卡加跨端稳定 UID 与设备标识、自愈补列与
+  // 回填存量行；同步合并靠 memory_uid / handoff_uid 对齐，不依赖本地数字 id。
+  if (!hasColumn(db, 'memories', 'memory_uid')) {
+    db.exec('ALTER TABLE memories ADD COLUMN memory_uid TEXT')
+  }
+  if (!hasColumn(db, 'memories', 'device_id')) {
+    db.exec('ALTER TABLE memories ADD COLUMN device_id TEXT')
+  }
+  if (!hasColumn(db, 'project_handoffs', 'handoff_uid')) {
+    db.exec('ALTER TABLE project_handoffs ADD COLUMN handoff_uid TEXT')
+  }
+  if (!hasColumn(db, 'project_handoffs', 'device_id')) {
+    db.exec('ALTER TABLE project_handoffs ADD COLUMN device_id TEXT')
+  }
+  if (hasColumn(db, 'memories', 'memory_uid')) {
+    db.exec(
+      "UPDATE memories SET memory_uid = lower(hex(randomblob(16))) WHERE memory_uid IS NULL OR memory_uid = ''"
+    )
+  }
+  if (hasColumn(db, 'project_handoffs', 'handoff_uid')) {
+    db.exec(
+      "UPDATE project_handoffs SET handoff_uid = lower(hex(randomblob(16))) WHERE handoff_uid IS NULL OR handoff_uid = ''"
+    )
+  }
+  try {
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_uid ON memories(memory_uid)')
+  } catch {
+    /* 存量异常重复不阻塞启动；同步合并仍按 memory_uid 查找 */
+  }
+  try {
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_handoffs_uid ON project_handoffs(handoff_uid)')
+  } catch {
+    /* 同上 */
+  }
+  if (hasColumn(db, 'memories', 'topic_key') && hasColumn(db, 'project_handoffs', 'done')) {
+    db.exec(MEMORY_TRIGGERS_V6)
+  }
+
   const since = db.prepare("SELECT value FROM meta WHERE key = 'stats_since'").get()
   if (!since) {
     db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('stats_since', ?)").run(localDay())
@@ -382,5 +453,8 @@ export function migrate(db) {
   }
   if (current < 5) {
     db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '5')").run()
+  }
+  if (current < 6) {
+    db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '6')").run()
   }
 }

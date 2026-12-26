@@ -264,6 +264,18 @@ async function api(req, res, url, options, backendPromise) {
       if (!requireUi()) return
       return json(res, 200, await ui.importAppSessions(body))
     }
+    if (url.pathname === '/api/app/sync') {
+      if (!requireUi()) return
+      return json(res, 200, await ui.appSyncStatus())
+    }
+    if (url.pathname === '/api/app/sync/config' && method === 'POST') {
+      if (!requireUi()) return
+      return json(res, 200, await ui.setAppSync(body))
+    }
+    if (url.pathname === '/api/app/sync/run' && method === 'POST') {
+      if (!requireUi()) return
+      return json(res, 200, await ui.runAppSync(body))
+    }
     if (url.pathname === '/api/digest/generate' && method === 'POST') {
       if (!requireUi()) return
       return json(res, 200, await ui.generateDigest(body))

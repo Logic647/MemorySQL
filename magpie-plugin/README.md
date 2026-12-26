@@ -14,6 +14,7 @@
 - **按 agent 注入**：可以注入到全部 agent，也可以只选某几个（默认全部）；列表复用 magpie 已识别的 agent（含还没会话的）
 - **会话回写（默认开）**：内置存储默认把本机每个经 magpie 网关的 agent 对话（user/assistant 文本）写进本地会话档案；app 后端默认关，避免和 MemorySQL 自己的文件捕获双写。数据只在本机，不需要时可在插件选项 `capture: false` 关掉
 - **从 MemorySQL 应用导入（默认关，可选）**：桌面应用全量扫描各 agent，插件只看得到经 magpie 网关的对话；在记忆页的「从 MemorySQL 应用导入」折叠区打开开关后，可浏览应用库里的会话，勾选导入到插件库。按 `(agent_type, external_id)` 合并，重复导入不追加；应用更全时补尾部，内容分叉时保留插件原文
+- **与应用双向同步记忆（默认关，可选）**：在记忆页的「与应用双向同步记忆」折叠区打开开关后，插件与正在运行的 MemorySQL 应用按 `memory_uid`/`handoff_uid` 双向合并记忆与工作台交接卡（`updated_at` 后写胜出、删除用墓碑传播）；应用不在运行时自动等待重试。走应用本地 MCP 端点 `POST /memory-sync`，两套库各自只写自己的 SQLite
 - **给 agent 的使用指引**：记忆页的「给 agent 的使用指引」折叠区有一段可直接复制的系统提示词，只讲「需要查阅记忆时主动调用」（`get_context` 传 `task` / `search` 按内容或文件名 / `get_project_brief` / `get_project_digest` / `list_sessions` / `get_session` 传 `before_seq`），让 agent 自己知道何时翻历史
 - **记忆页**：L0 工作台交接卡管理区、五分段视图（全部有效 / 常驻核心 / 按需经验 / 待确认 / 已归档）、搜索（内容/主题键/标签/原因）/作用域筛选、逐条编辑（含 `pitfall` 踩坑与主题键）/升为核心/移回经验/确认/归档/删除；多行记忆折叠显示首行、展开按原样换行，并显示被召回次数与取代链
 - **记忆活动**：近 7 / 30 天的新增、召回率、更新率、清理率和注入会话数，带每日趋势；页面自己的搜索不计入召回率
@@ -121,6 +122,23 @@ magpie plugin dump     # 看钩子/选项
 - 应用正开着也能读（WAL + `busy_timeout` 5s）；应用库不存在时状态行会显示探测到的默认路径。
 - 导入后会话立刻出现在插件页、搜索和续接包里。
 
+### 2.6 与应用双向同步记忆（可选，默认关）
+
+想让内置库与 MemorySQL 桌面应用长期保持同一份记忆（而不是二选一），在记忆页展开「与应用双向同步记忆」打开开关即可：
+
+1. 需要 MemorySQL 应用正在运行，并在设置里开启「MCP 服务」（默认开启；插件会自动探测 `127.0.0.1:8642` 及顺延端口，也可用插件选项 `port` / `endpoint` 指定）。
+2. 打开开关会立刻同步一次；之后插件本地写入/编辑/归档/整理记忆或交接卡约 1.5 秒后自动推一次，后台每 60 秒拉一次应用侧变化。也可以随时点「立即同步」。
+3. 状态行显示上次同步时间与计数（推送插件变更、从应用读取、应用内合并），应用未运行时提示并在下次重试。
+
+同步口径：
+
+- **双向**：应用里新增/整理/归档/恢复/删除的记忆与工作台交接卡会合并进插件库；插件里通过工具、页面、整理/撤销产生的记忆与交接卡也会写回应用。
+- **只写各自的库**：插件不直接打开应用库写文件；交换走应用本地 MCP HTTP 端点 `POST /memory-sync`（应用侧并入后再把应用自上次游标以来的变化回给插件）。
+- **冲突**：按 `memory_uid` / `handoff_uid` 对齐，`updated_at` 毫秒时间戳后写胜出，同毫秒按设备 ID 字典序破平；`deleted=1` 墓碑传播删除，本地已删的行不被较旧活跃行复活；内容相同（同范围/项目）的旧行认领远端 uid，避免初次同步重复。
+- **字段**：kind、content、scope、项目（按规范化路径在目标库解析/建档）、tier（core/recall）、topic_key、locked、tags、confidence、状态（active / archived）、agent 类型、来源；应用 `retired` 与插件 `archived`/`superseded` 对外统一按 archived 同步。`superseded_by` 数字引用是本地关系，不跨库。
+- **首次升级**：插件库 schema 自动升到 v6（记忆加 `memory_uid`/`device_id`，交接卡加 `handoff_uid`/`device_id`，存量行自动回填，插入触发器自动补新 uid）。
+- `backend: "app"` 时页面与工具直接读应用数据，不需要本同步（开关仅在内置存储后端可用）。
+
 ### 3. 记忆页、项目总结、整理
 
 **记忆页**：
@@ -130,7 +148,7 @@ magpie plugin dump     # 看钩子/选项
 - 每条可以一键升为核心 / 移回经验 / 确认 / 归档 / 恢复 / 删除；模型整理出来的可以置顶（锁定，之后整理不再动它）
 - 手动添加的记忆标为「手写」，整理和 `memorysql_manage` 都不会误改
 - 多行记忆折叠时显示第一行 + `…`，展开后按原样换行；行内显示 `#id`、主题键、取代关系、被 agent 召回的次数和最近时间
-- 折叠区里另有「从 MemorySQL 应用导入」（见 2.5）与「给 agent 的使用指引」（一段可复制的系统提示词）
+- 折叠区里另有「从 MemorySQL 应用导入」（见 2.5）、「与应用双向同步记忆」（见 2.6）与「给 agent 的使用指引」（一段可复制的系统提示词）
 
 **记忆活动**（记忆页第二块）：
 
@@ -223,7 +241,7 @@ CORS，别的站点就算嵌一个 sandbox 也读不到 token，不能直连 loo
 | `pagePort` | `3517` | 页面服务端口 |
 | `reasoningEffort` | `""` | 整理/蒸馏/总结的推理档位（`reasoning_effort`）；空 = 推理模型自动用最低可用档位（通常 `low`），也可填 `low`/`medium`/`high`/`none` |
 | `jsonMaxTokens` | `4096` | 整理/蒸馏/项目总结这类 JSON 任务的输出 token 上限（512–32768）；输出被截断（`finish_reason=length`）会报错且不推进成功时间 |
-| `port` / `endpoint` | `8642` / `""` | 仅 `backend: "app"`：MemorySQL MCP 端口/显式端点 |
+| `port` / `endpoint` | `8642` / `""` | 定位本机 MemorySQL 应用：`backend: "app"` 代理它；内置存储的「与应用双向同步记忆」也用它（默认自动发现） |
 
 ### 什么时候用 `backend: "app"`
 
@@ -233,9 +251,10 @@ CORS，别的站点就算嵌一个 sandbox 也读不到 token，不能直连 loo
 - 记忆 curator / 语义检索 / 同步 / 夜间整理
 - 已经在 MemorySQL 应用里积累的会话与记忆
 
-把 `backend` 改成 `app`，并让 MemorySQL 在托盘运行即可。注意两套数据是分开的：
+把 `backend` 改成 `app`，并让 MemorySQL 在托盘运行即可。注意两套数据默认是分开的：
 内置库 `~/.config/magpie/memorysql/memory.db` 与 MemorySQL 的 `memory.db` 不会自动合并；
-切换后页面/工具看到的是 app 的数据。app 模式下记忆页只读（管理在 MemorySQL 应用里）。
+切换后页面/工具看到的是 app 的数据，app 模式下记忆页只读（管理在 MemorySQL 应用里）。
+如果想两套数据保持一致，用内置存储并在记忆页开启「与应用双向同步记忆」（见 2.6）。
 
 ---
 
@@ -247,6 +266,7 @@ CORS，别的站点就算嵌一个 sandbox 也读不到 token，不能直连 loo
 - **项目总结/整理记忆会把会话或记忆文本发给 magpie 网关背后的模型厂商**（默认用 magpie 记忆蒸馏的模型）；不想发就关掉这两个开关。
 - 不想让某个 agent 看到记忆：把它加进 `skipAgents`；不想让远程请求看到：保持 `recallRemote` / `captureRemote` 为 false。
 - 记忆活动只存每日计数（新增/更新/清理/搜索/注入），不存记忆正文；只在本机库里。
+- 开启「与应用双向同步记忆」时，插件只与本机 `127.0.0.1` 上运行的 MemorySQL 应用交换记忆/交接卡，不经过任何外部服务；两套 SQLite 各自由自己的进程写入。
 - 记忆页可编辑；服务只绑 loopback，API 还要每次启动的随机 token（HTML 里注入，别的站点读不到）。
 
 ---
@@ -254,11 +274,12 @@ CORS，别的站点就算嵌一个 sandbox 也读不到 token，不能直连 loo
 ## 开发
 
 ```sh
-node --test        # 88 项单测（Windows 跳过 1 项 POSIX 文件权限）：三层记忆与 memorysql_manage、
+node --test        # 95 项单测（Windows 跳过 1 项 POSIX 文件权限）：三层记忆与 memorysql_manage、
                    # L0 工作台交接卡、确定性 session_artifacts、多词/短词与 topic_key 检索、
-                   # before_seq 分页、schema v4→v5 无损迁移与自愈、<think> 剥除与 reasoning_effort 降级、
-                   # 多宿主调度/任务租约、应用库 v10+ 只读导入、11 工具契约、记忆活动统计、
-                   # 整理撤销、项目总结、协议注入、钩子召回/捕获、页面服务与 token/CORS、页面服务端口占用后台重试与 stop 取消
+                   # before_seq 分页、schema v4→v5→v6 无损迁移与自愈、 thinking 剥除与 reasoning_effort 降级、
+                   # 多宿主调度/任务租约、应用库 v10+ 只读导入、与应用双向记忆同步（LWW/墓碑/uid 认领/FTS）、
+                   # 11 工具契约、记忆活动统计、整理撤销、项目总结、协议注入、钩子召回/捕获、
+                   # 页面服务与 token/CORS、页面服务端口占用后台重试与 stop 取消
 bun test           # 同一套测试也能跑在 magpie 的 Bun 宿主里（CI 用）
 magpie plugin add .   # 加载到本机 magpie
 magpie plugin         # 看工具/钩子/页面是否都在
