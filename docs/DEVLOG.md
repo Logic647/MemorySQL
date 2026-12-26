@@ -4,6 +4,16 @@
 
 ---
 
+## 2026-12-26 · v0.8.2 发版(会话详情折叠思考/工具调用 + 捕获模型思考 + 截断自动提额 + 应用↔插件双向记忆同步)
+
+- **GitHub Release**:https://github.com/Logic647/MemorySQL/releases/tag/v0.8.2 (tag `5c1b531`,**20 资产**,mac 双架构 `latest-mac.yml` 合并后 811B、`VERIFY OK`)。
+- **内容**(三条):①会话详情折叠「思考过程 + 工具调用 + 系统注入」,适配器捕获各 agent 思考过程为 `role:'thinking'`(MCP/搜索/摘要读侧不变;`parserVersion` 升 2 首次重扫补齐历史);②结构化任务(记忆整理/项目总结/冲突检测)输出被 token 上限截断时自动翻倍提额重试(最多 2 次、封顶 32768);③应用侧与 magpie 插件(0.9.3,社区 PR #3027)双向同步记忆/工作台交接卡(`POST /memory-sync`,默认关)。发版说明 `docs/releases/v0.8.2-notes.md` 只写用户可感知变化。
+- **CI**:main run `51961207335` **6/6 全绿**;tag run `51961991802` **6/6 全绿**(四平台 `native-runtime-*.zip` 自动补挂);`scripts/publish-release.mjs` 校验 20 项资产后转正(`draft=false, assets=20`)。注:推送期间另一会话补了文档提交 `5c1b531`(插件版本号定为 0.9.3),tag 打在该 commit 上。
+- **收尾验收**:`website/releases.json` 已重生成至 0.8.2;6 个面向用户资产已下载到 `out/downloads`(本次直连单连接仅 ~300KB/s,改 `out/tmp/parallel-download.mjs` 分片多连接 ~2-3MB/s、逐项用 release API `digest` 校 SHA256 全过);`out/tmp/push-downloads.mjs 0.8.2` scp 到 ECS `/var/www/msql-downloads/`(`/health` `dlCachedFiles: 36`);重启 `msql-website`(无 `--update-env`,清 `/updates` 5 分钟缓存)后公网 `/updates/latest.yml|latest-linux.yml|latest-mac.yml` 均返回 **0.8.2** 且 url 为 GitHub 绝对地址;`/api/download` `source: live, version: 0.8.2`;`HEAD /dl?file=MemorySQL-Setup-0.8.2.exe` 200,`Content-Length: 104432598` 且 `Accept-Ranges: bytes`;winget 升版 PR [#518093](https://github.com/microsoft/winget-pkgs/pull/518093) 已提交(校验中);ECS `/root/MemorySQL` 已同步至最新 main。
+- 验证:`typecheck` 0、vitest **1009 passed / 7 skipped**(96 文件,3 文件按环境 skip)、`npm run build` 通过。
+
+---
+
 ## 2026-12-26 · 结构化任务截断自动提额重试(修复记忆整理偶发被 5000 上限截断失败)
 
 - **现象**:设置 → 项目记忆偶发出现 `上次失败: LLM 输出被 token 上限(5000)截断,已按失败处理(结果不完整)…`(如 MemorySQL / Study-extra 两个项目同时红)。根因是结构化任务(记忆整理 / 项目总结 / 冲突检测)的默认输出预算是 5000/3500/3200~8000;推理型模型把预算花在「思考」上,偶尔正文只写了一半 → 被截断。之前 `llm-refine` 直接抛 `LlmTruncatedError`,项目只好记失败等下一轮。
