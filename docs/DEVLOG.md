@@ -24,14 +24,14 @@
 
 ---
 
-## 2026-12-26 · 应用 ↔ magpie 插件双向记忆同步（插件 0.10.0，未发版）
+## 2026-12-26 · 应用 ↔ magpie 插件双向记忆同步（插件 0.9.3，未发版）
 
 - **背景**：桌面应用库（`%APPDATA%/memorysql/data/memory.db`）与 magpie 插件内置库（`~/.config/magpie/memorysql/memory.db`）此前只支持「应用库只读导入会话」，记忆与 L0 交接卡互不相通。新增显式可选（默认关）的双向记忆同步，让两边长期保持同一份三层记忆与工作台交接卡，同时保持「两套 SQLite 各自由自己的进程写」。
 - **协议**：插件主动向运行中的 MemorySQL 应用本地 MCP HTTP 端点 `POST /memory-sync` 发请求（`version:1`，`device`、`since`、`memories`、`handoffs`）；应用先按同一套规则并入插件推来的变更，再回给插件应用侧 `updated_at > since` 的变更（含墓碑）。对端只按 `memory_uid` / `handoff_uid` 对齐，不传本地数字 id；`updated_at` 毫秒后写胜出、同毫秒按 `deviceId` 字典序破平；`deleted=1` 墓碑传播且本地墓碑不被较旧活跃行复活；内容+范围+项目相同的旧行认领远端 uid 防空库首次同步重复；项目按规范化路径（Windows 反斜杠/大小写等价）在目标库解析/建档；状态对外归一 `active`/`archived`（应用 `retired`，插件 `archived`/`superseded`）；`why` 仅插件本地不跨端，`superseded_by` 本地引用不跨端；`ref` 字段含 kind/content/scope/projectPath/projectName/tier/topicKey/locked/tags/confidence/status/agentType/source/时间戳/deviceId。
 - **桌面端**：新增 `src/plugins/core-schema/memory-sync.ts`（`mergeIntoApp` / `exportFromApp` / `exchangeMemorySync`，坏载荷抛 `MemorySyncError`）；`mcp-server` 新增 `POST /memory-sync` 路由（32MB 上限、沿用 Host/Origin 校验，成功合并后广播 `memories:changed` / `sessions:changed`，错误 400/500），`/health` 带 `memorySync:1`。**应用进程写自己的库**，插件不直写应用库；`app 后端` 仍只读视图。
-- **插件端（magpiebranch，版本 0.10.0）**：`schema.mjs` v6 自愈加 `memories.memory_uid/device_id`、`project_handoffs.handoff_uid/device_id` + 唯一索引 + 回填 + 插入触发器补 uid，FTS 更新触发器收窄到 `content/topic_key`；新增 `lib/backend/app-memory-sync.mjs`（导出/合并/LWW/墓碑/项目/设备 ID/`exchangeWithApp`/60s 重叠游标）；`embedded.mjs` 接入配置（`meta`：`app_sync_enabled`/`app_sync_last_at`/`app_sync_last_result`/`app_sync_last_error`/`plugin_device_id`）、开启立即同步、本地写入/整理/撤销后 1.5s 防抖推、60s 后台拉、应用不可用保留配置重试；`ui` 暴露 `appSyncStatus/setAppSync/runAppSync`，`service.mjs` 增 `/api/app/sync`、`/api/app/sync/config`、`/api/app/sync/run`；记忆页新增可折叠「与应用双向同步记忆」区（开关/状态/上次同步计数/立即同步）。README、设计文档同步。
-- **验证**：桌面端 `typecheck` 0；`vitest` **992 passed / 7 skipped**（94 文件，新增 `test/memory-sync.test.ts` 7 条 + `test/memory-sync-http.test.ts` 1 条）；插件 `node --test` **95 项（94 pass / 1 skip）**、magpie 自带 Bun 1.4.5 `bun test` **93 pass / 1 skip**（新增 schema v6/导出/合并/HTTP 交换/后端自动同步/页面路由测试）；另用临时跨端测试（应用侧 `exchangeMemorySync` HTTP 服务 ⇄ 插件 `createEmbeddedBackend` 真实连接）验证：应用记忆/交接卡拉入插件、插件写入/归档回写应用、应用修改拉回插件。**未做**：重编译应用 + 重启 magpie 的真机点击验收（发版/联调时补）；社区 PR 待提。
-- **待办**：应用侧发版前真机验收；插件社区仓库提 PR（0.10.0，社区包 `packages/memorysql` 需同步这些改动，以及 registry/README 如有需要）。
+- **插件端（magpiebranch，版本 0.9.3）**：`schema.mjs` v6 自愈加 `memories.memory_uid/device_id`、`project_handoffs.handoff_uid/device_id` + 唯一索引 + 回填 + 插入触发器补 uid，FTS 更新触发器收窄到 `content/topic_key`；新增 `lib/backend/app-memory-sync.mjs`（导出/合并/LWW/墓碑/项目/设备 ID/`exchangeWithApp`/60s 重叠游标）；`embedded.mjs` 接入配置（`meta`：`app_sync_enabled`/`app_sync_last_at`/`app_sync_last_result`/`app_sync_last_error`/`plugin_device_id`）、开启立即同步、本地写入/整理/撤销后 1.5s 防抖推、60s 后台拉、应用不可用保留配置重试；`ui` 暴露 `appSyncStatus/setAppSync/runAppSync`，`service.mjs` 增 `/api/app/sync`、`/api/app/sync/config`、`/api/app/sync/run`；记忆页新增可折叠「与应用双向同步记忆」区（开关/状态/上次同步计数/立即同步）。README、设计文档同步。
+- **验证**：桌面端 `typecheck` 0；`vitest` **992 passed / 7 skipped**（94 文件，新增 `test/memory-sync.test.ts` 7 条 + `test/memory-sync-http.test.ts` 1 条）；插件 `node --test` **95 项（94 pass / 1 skip）**、magpie 自带 Bun 1.4.5 `bun test` **93 pass / 1 skip**（新增 schema v6/导出/合并/HTTP 交换/后端自动同步/页面路由测试）；另用临时跨端测试（应用侧 `exchangeMemorySync` HTTP 服务 ⇄ 插件 `createEmbeddedBackend` 真实连接）验证：应用记忆/交接卡拉入插件、插件写入/归档回写应用、应用修改拉回插件。**未做**：重编译应用 + 重启 magpie 的真机点击验收（发版/联调时补）；社区 PR #3027 已提。
+- **待办**：应用侧发版前真机验收；插件社区 PR #3027（0.9.3，社区包 `packages/memorysql` 已同步，registry/README 已更新）。
 
 ---
 
