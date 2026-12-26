@@ -30,8 +30,9 @@
     systemd 服务无 `WorkingDirectory`，cwd=/。修：`NasAgent.sessionEnv`(`cline` 加
     `{ CLINE_TRUST_WORKSPACE: '1' }`)，`runStep(cmd, ms, extraEnv)` 仅给该命令追加环境；NAS 实测
     `CLINE_TRUST_WORKSPACE=1 cline "Reply..."` 正常出会话。
-- **验证**:`typecheck` 0；vitest **984 passed / 7 skipped**(92 文件，新增 3 条 + 守卫测试)；NAS 14:17 上报
-  25 条为修复前版本，需下一轮(或手动复跑)确认 pi/omp/omo、codebuddy/copilot、cline 转 🟢。
+- **验证**:`typecheck` 0；vitest **984 passed / 7 skipped**(92 文件，新增 3 条 + 守卫测试)；NAS 14:35
+  手动复跑上报成功(25 条、0 漂移 / 0 检查器故障 / 0 过期；pi/omp/omo/cline/codebuddy/copilot 全 🟢，闭源
+  qoder/codebuddy/droid/copilot ok)，看板 `ledgerAgreement=match`、双源各 25 条、`probeHealth` 双 ok。
 - **仍留待**:① gemini 需 `GEMINI_API_KEY`(或重新登录)；② **kimicli 真实数据已迁到
   `~/.kimi-code/sessions/<wd>/<session>/`(`state.json` + `agents/main/wire.jsonl`，2.11.0)**，台账
   `localRoots=[".kimi/sessions"]` 与解析器(`context.jsonl`)还是旧布局 → 黑盒报 `absent` 是盲区，待适配；
