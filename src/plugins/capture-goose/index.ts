@@ -31,6 +31,8 @@ export default createCapturePlugin({
   id: 'capture-goose',
   name: 'Capture: Goose',
   agentType: 'goose',
+  // 2026-12-26 起解析器捕获思考过程(role:thinking);升版让已入库的旧会话重读补齐
+  parserVersion: 2,
   defaultRoot: defaultRoot(),
   collect: (root) => collectGoose(root),
   collectSince: (root, sinceMs) => {

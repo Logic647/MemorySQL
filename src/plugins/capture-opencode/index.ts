@@ -49,7 +49,7 @@ export default createCapturePlugin({
   // 1 = 2026-12-05 起按表存在性读每一种布局(≥2.4 的 session_part 拆分表)。
   // 旧解析器见到旧三表就判 legacy,已升级到 2.4 的用户那些会话只读到了用户消息 ——
   // 升版本号让这些残缺会话在升级应用后被全量重读一次,而不是等它们「再变一次」
-  parserVersion: 1,
+  parserVersion: 2,
   defaultRoot: os.homedir(),
   sourceExists: (home) =>
     findOpencodeDb() !== null || findOpencodeStorage(home, userDataDir('local')) !== null,

@@ -107,6 +107,8 @@ export default createCapturePlugin({
   id: 'capture-claudecode',
   name: 'Capture: Claude Code',
   agentType: 'claudecode',
+  // 2026-12-26 起解析器捕获思考过程(role:thinking);升版让已入库的旧会话重读补齐
+  parserVersion: 2,
   defaultRoot: path.join(claudeHome, 'projects'),
   // CLI 源可以不在了(只用桌面版),此时桌面端会话存储就是唯一的信号
   sourceExists: (root) => {

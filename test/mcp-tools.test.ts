@@ -449,6 +449,21 @@ describe('memory_get_session full mode', () => {
     // 保留的窗口是连续的最新一段,不是零散抽样
     expect(out).toContain('MSG-58-')
   })
+
+  // 思考过程(role:'thinking')不返回给 agent:agent 读会话的口径与之前一致
+  it('不返回 thinking 消息(思考过程只给界面折叠展示)', async () => {
+    db.prepare(
+      `INSERT INTO session_messages (session_id, seq, role, content, ts)
+       VALUES (10, 5, 'thinking', 'THINKING_ONLY_IN_UI_MARKER', strftime('%s','now'))`
+    ).run()
+    const out = await call('memory_get_session', { id: 10 })
+    expect(out).not.toContain('THINKING_ONLY_IN_UI_MARKER')
+    // 正文照常返回,tail 模式也不被 thinking 占掉名额
+    expect(out).toContain('memories_fts 触发器就位')
+    const tailed = await call('memory_get_session', { id: 10, tail: 1 })
+    expect(tailed).toContain('memories_fts 触发器就位')
+    expect(tailed).not.toContain('THINKING_ONLY_IN_UI_MARKER')
+  })
 })
 
 describe('memory_search filters', () => {

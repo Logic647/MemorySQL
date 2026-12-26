@@ -17,6 +17,8 @@ export default createCapturePlugin({
   id: 'capture-codebuddy',
   name: 'Capture: CodeBuddy Code',
   agentType: 'codebuddy',
+  // 2026-12-26 起解析器捕获思考过程(role:thinking);升版让已入库的旧会话重读补齐
+  parserVersion: 2,
   defaultRoot: path.join(codebuddyHome, 'projects'),
   collect: (root): RawSession[] => {
     const sessions: RawSession[] = []

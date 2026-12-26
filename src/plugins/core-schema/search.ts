@@ -155,7 +155,8 @@ export function createSearchService(sqlite: Database.Database): SearchService {
 
       // ---- messages ------------------------------------------------------
       if (want('message')) {
-        const where = ['s.deleted = 0', 'm.deleted = 0']
+        // thinking(模型思考过程)只给界面折叠展示,不进搜索(与 FTS 不索引它一致)
+        const where = ['s.deleted = 0', 'm.deleted = 0', "m.role <> 'thinking'"]
         const params: unknown[] = []
         if (agent) {
           where.push('s.agent_type = ?')

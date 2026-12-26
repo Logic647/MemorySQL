@@ -36,7 +36,7 @@ import { safeDir, walkWithin } from '../../main/core/safe-path.ts'
  *          AGENTS.md / skill …)」两类,靠 `data.source.kind === 'user'` 区分,
  *          只收真人提示。
  *        - `assistant/message` 的 `data.message.content` 是块数组:text = 正文,
- *          tool-call = 工具调用(转 role:'tool'),reasoning = 思考(跳过)。
+ *          tool-call = 工具调用(转 role:'tool'),reasoning = 思考(转 role:'thinking',界面折叠)。
  *        - 独立的 `tool/call` 是 log-only,与 assistant 里的 tool-call 块同源,
  *          只从 assistant 块提取避免重复;`tool/result` 按既有约定跳过(配对
  *          的 tool-call 已带上下文,与 claude-parser 一致)。
@@ -106,6 +106,9 @@ function assistantContentToMessages(content: unknown, ts?: number): RawMessage[]
     if (!block || typeof block !== 'object') continue
     if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
       out.push({ role: 'assistant', content: block.text, ts })
+    } else if (block.type === 'reasoning' && typeof block.text === 'string' && block.text.trim()) {
+      // 思考过程:入库为 thinking(界面折叠;agent 读侧/摘要/FTS 跳过)
+      out.push({ role: 'thinking', content: block.text, ts })
     } else if (block.type === 'tool-call' && typeof block.name === 'string') {
       out.push({
         role: 'tool',
@@ -114,7 +117,7 @@ function assistantContentToMessages(content: unknown, ts?: number): RawMessage[]
         ts
       })
     }
-    // reasoning / image / 其他块不进入会话正文
+    // image / 其他块不进入会话正文
   }
   return out
 }

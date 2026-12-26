@@ -44,8 +44,23 @@ function partToMessages(
   const out: RawMessage[] = []
   if (!Array.isArray(parts)) return out
   const texts: string[] = []
+  const thoughts: string[] = []
   for (const part of parts as QwenPart[]) {
     if (!part || typeof part !== 'object') continue
+    // Gemini 风格 thought part(text 里是思考内容,thought=true 标记)与 thinking 字段
+    const isThought = part.thought === true || typeof part.thought === 'string' || typeof part.thinking === 'string'
+    if (isThought) {
+      const t =
+        typeof part.thought === 'string'
+          ? part.thought
+          : typeof part.thinking === 'string'
+            ? part.thinking
+            : typeof part.text === 'string'
+              ? part.text
+              : ''
+      if (t.trim()) thoughts.push(t)
+      continue
+    }
     if (typeof part.text === 'string' && part.text.trim()) {
       texts.push(part.text)
     } else if (part.functionCall && typeof part.functionCall === 'object') {
@@ -57,9 +72,10 @@ function partToMessages(
         ts
       })
     }
-    // thought/thinking and functionResponse parts carry no displayable turn text
+    // functionResponse parts carry no displayable turn text
   }
   if (texts.length > 0) out.unshift({ role, content: texts.join(''), ts })
+  if (thoughts.length > 0) out.unshift({ role: 'thinking', content: thoughts.join('\n'), ts })
   return out
 }
 

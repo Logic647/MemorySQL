@@ -342,7 +342,7 @@ export function createMcpTools(deps: {
       sqlite
         .prepare(
           `SELECT role, content, ts, tool_name FROM session_messages
-           WHERE session_id = ? AND deleted = 0 ORDER BY seq DESC LIMIT ?`
+           WHERE session_id = ? AND deleted = 0 AND role <> 'thinking' ORDER BY seq DESC LIMIT ?`
         )
         .all(sessionId, maxMessages) as Array<{ role: string; content: string; ts: number | null; tool_name: string | null }>
     ).reverse()
@@ -1108,38 +1108,42 @@ export function createMcpTools(deps: {
         const rawBeforeSeq = args.before_seq != null ? Number(args.before_seq) : NaN
         const beforeSeq =
           Number.isFinite(rawBeforeSeq) && Math.trunc(rawBeforeSeq) >= 0 ? Math.trunc(rawBeforeSeq) : null
+        // 思考过程(role='thinking')只给界面折叠展示,不返回给 agent ——
+        // 保持 agent 读会话的口径与之前完全一致
         const totalMsgs = (
-          sqlite.prepare('SELECT count(*) AS n FROM session_messages WHERE session_id = ? AND deleted = 0').get(id) as {
-            n: number
-          }
+          sqlite
+            .prepare(
+              "SELECT count(*) AS n FROM session_messages WHERE session_id = ? AND deleted = 0 AND role <> 'thinking'"
+            )
+            .get(id) as { n: number }
         ).n
         let messages: Array<{ seq: number; role: string; content: string; ts: number | null; tool_name: string | null }>
         if (beforeSeq != null && tail > 0) {
           messages = (
             sqlite
               .prepare(
-                'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 AND seq < ? ORDER BY seq DESC LIMIT ?'
+                "SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 AND role <> 'thinking' AND seq < ? ORDER BY seq DESC LIMIT ?"
               )
               .all(id, beforeSeq, tail) as typeof messages
           ).reverse()
         } else if (beforeSeq != null) {
           messages = sqlite
             .prepare(
-              'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 AND seq < ? ORDER BY seq'
+              "SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 AND role <> 'thinking' AND seq < ? ORDER BY seq"
             )
             .all(id, beforeSeq) as typeof messages
         } else if (tail > 0) {
           messages = (
             sqlite
               .prepare(
-                'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 ORDER BY seq DESC LIMIT ?'
+                "SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 AND role <> 'thinking' ORDER BY seq DESC LIMIT ?"
               )
               .all(id, tail) as typeof messages
           ).reverse()
         } else {
           messages = sqlite
             .prepare(
-              'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 ORDER BY seq'
+              "SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? AND deleted = 0 AND role <> 'thinking' ORDER BY seq"
             )
             .all(id) as typeof messages
         }

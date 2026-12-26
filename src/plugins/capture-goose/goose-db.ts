@@ -92,7 +92,9 @@ function contentToRaw(json: string, role: 'user' | 'assistant', ts: number | und
     if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
       text += (text ? '\n' : '') + b.text
     } else if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
-      // 思考内容并入正文前的独立消息会打断时间线 —— 丢弃,与其他适配器口径一致
+      // 思考过程:入库为 thinking(界面折叠;agent 读侧/摘要/FTS 跳过)
+      flush()
+      out.push({ role: 'thinking', content: b.thinking, ts })
     } else if (b.type === 'toolRequest') {
       const call = b.toolCall?.value
       if (call?.name) {

@@ -103,12 +103,15 @@ describe('parseAgentSqliteSessions (opencode-lineage stores)', () => {
       expect(s.startedAt).toBe(1789990000)
       expect(s.endedAt).toBe(1789990600)
       const roles = s.messages.map((m) => m.role)
-      expect(roles).toEqual(['user', 'assistant', 'tool'])
+      expect(roles).toEqual(['user', 'thinking', 'assistant', 'tool'])
       expect(s.messages[0].content).toBe('帮我统计收支')
-      expect(s.messages[1].content).toBe('好的，\n先建表。')
+      // reasoning part 单独成 role:'thinking'(界面折叠;读侧过滤),不并进 assistant 正文
+      expect(s.messages[1].content).toBe('内心独白')
       expect(s.messages[1].ts).toBe(1789990020)
-      expect(s.messages[2].toolName).toBe('Bash')
-      expect(s.messages[2].content).toContain('ls money')
+      expect(s.messages[2].content).toBe('好的，\n先建表。')
+      expect(s.messages[2].ts).toBe(1789990020)
+      expect(s.messages[3].toolName).toBe('Bash')
+      expect(s.messages[3].content).toContain('ls money')
       fs.rmSync(file, { force: true })
     }
   })
@@ -164,13 +167,14 @@ describe('parseAgentSqliteSessions (opencode-lineage stores)', () => {
     expect(s.title).toBe('鹈鹕骑自行车的 SVG')
     expect(s.startedAt).toBe(1790311305)
     expect(s.endedAt).toBe(1790316900)
-    // idle/synthetic rows are not turns; reasoning is not content
-    expect(s.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool'])
+    // idle/synthetic rows are not turns; reasoning becomes role:'thinking', not assistant text
+    expect(s.messages.map((m) => m.role)).toEqual(['user', 'thinking', 'assistant', 'tool'])
     expect(s.messages[0].content).toBe('生成一张鹈鹕骑自行车的 SVG')
-    expect(s.messages[1].content).toBe('已生成 SVG 文件。')
-    expect(s.messages[1].ts).toBe(1790311305)
-    expect(s.messages[2].toolName).toBe('write')
-    expect(s.messages[2].content).toContain('pelican.svg')
+    expect(s.messages[1].content).toBe('内心独白不应出现')
+    expect(s.messages[2].content).toBe('已生成 SVG 文件。')
+    expect(s.messages[2].ts).toBe(1790311305)
+    expect(s.messages[3].toolName).toBe('write')
+    expect(s.messages[3].content).toContain('pelican.svg')
     const one = parseAgentSqliteSessions(file, 'opencode', 'ses_svg1')
     expect(one).toHaveLength(1)
     fs.rmSync(file, { force: true })
@@ -345,7 +349,8 @@ describe('opencode ≥2.4 split layout (session_part)', () => {
 
   it('没有 session_part 表的旧 v2 库不受影响(parts 仍在 data.content)', () => {
     const file = buildV2Fixture()
-    expect(parseAgentSqliteSessions(file, 'opencode')[0].messages).toHaveLength(3)
+    // user + thinking + assistant + tool
+    expect(parseAgentSqliteSessions(file, 'opencode')[0].messages).toHaveLength(4)
     fs.rmSync(file, { force: true })
   })
 })

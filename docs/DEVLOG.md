@@ -4,6 +4,17 @@
 
 ---
 
+## 2026-12-26 · 会话详情折叠「思考过程 + 工具调用」+ 捕获模型思考(未发版)
+
+- **需求**:详情页里 70%+ 是工具调用(本机真库 tool 73k 条 / 52MB,assistant 只有 4.7MB),真正的人机对话被淹没;且适配器此前把模型思考/推理内容直接丢弃(zcode db 里 19,370 条 reasoning / 58.8MB),用户无法按需回看。
+- **数据模型**:`MessageRole` 增加 `thinking`(无 schema 变更,`role TEXT`)。口径:**thinking 只给界面折叠展示**;读侧保持 agent 口径不变 —— `mcp-tools` 的 `memory_get_session`(total + 4 条查询)与 `memory_get_context` 的 `renderTail` 全部 `role <> 'thinking'`;`search.ts` 的 FTS/LIKE 消息检索过滤;`ingest` 不把 thinking 写进 `messages_fts`;摘要器输入过滤 thinking。`message_count` 含 thinking(与 `session_messages` 行数/详情页 total 一致)。
+- **适配器捕获**:`agent-db-parser`(zcode/opencode/mimocode/deveco;`type:'reasoning'` 的 `text`)→ thinking 消息排在同条 assistant/tool 前;`capture-zcode` rollout `response.reasoningText`;`capture-claudecode`(含 codebuddy/qoder 共用)的 `thinking` block;`capture-codex` 的 `response_item type=reasoning`(summary/content);`capture-antigravity` 的 `step.thinking`;`capture-dsh` reasoning 块;`capture-goose` thinking 块;`capture-qwencode` `thought:true` part(此前会混进正文);`capture-kimicli` ThinkPart;`capture-cline`/`capture-droid`/`capture-minimax`/`_lib/pi-jsonl` 的 thinking 块。**parserVersion 升 2**(zcode 常量 + 工厂 spec:opencode/mimocode/deveco/antigravity/claudecode/codebuddy/qoder/cline/droid/dsh/goose/kimicli/minimax/omo/omp/pi/qwencode;codex 无水位本就每轮全量)→ 首次扫描全量重读、补历史思考。**防重摘要**:`hashSession(s,{ignoreThinking:true})` —— 旧库 `content_hash` 等于「去掉 thinking 的消息序列」哈希时沿用旧标题/摘要,不因补思考触发全量 LLM 重摘要。
+- **界面(`App.tsx` + 新纯函数 `renderer/src/message-groups.ts`)**:连续的过程类消息(`role==='thinking'`、`role==='tool'`、以及读侧标 `system` 的 harness 注入 user 消息)归并成一个**默认收起**的折叠组(`groupTimeline`/`describeProcess`),组头显示 `思考 N 段 · 工具调用 N 次(Bash ×3 · Read ×2) · 系统注入 N 条` + 起止时间 + 展开/收起;展开后按原顺序渲染原消息卡片(思考段带 `💭 思考过程` 标签与新 `.msg-thinking` 样式;工具/系统注入沿用原样式)。详情页头部在存在过程组时加「展开全部过程/收起全部过程」按钮;切换会话重置展开态,同会话刷新/加载更早保留。样式全部走 token(`.process-group/.process-head/.process-body`、`.msg-thinking`),不写字面颜色。
+- **测试**:`test/message-groups.test.ts`(分组/汇总/边界 5 条)、`test/thinking-messages.test.ts`(入库不索引不喂摘要 + 升版重扫复用旧摘要 + 5 个适配器捕获 7 条)、`mcp-tools`(不返回 thinking + tail 不被占位)、`search`(FTS 与 LIKE 均不命中 thinking);旧断言(agent-db-parser/antigravity/dsh/kimi/goose 原先断言「thinking 不进时间线」)改为断言 `role:'thinking'`。验证:`typecheck` 0;vitest **1006 passed / 7 skipped**(96 文件,3 文件按环境 skip);`npm run build` 通过;真实 `~/.zcode/cli/db/db.sqlite` 只读解析 156 会话 / 17,848 条 thinking(1.77s),内存库全量 ingest 7.7s、二次扫描 156 全 skipped(FTS 行 66,796,0 条 thinking)。
+- **注意**:解析器升版后**首次启动**会全量重扫把历史思考补进库(消息既存行重写、`message_count` 增大、库体积约 +60~70MB);同时会话列表的 `msg` 计数会随之变大(与详情页 total 一致)。未发版、未提交。
+
+---
+
 ## 2026-12-26 · 应用 ↔ magpie 插件双向记忆同步（插件 0.10.0，未发版）
 
 - **背景**：桌面应用库（`%APPDATA%/memorysql/data/memory.db`）与 magpie 插件内置库（`~/.config/magpie/memorysql/memory.db`）此前只支持「应用库只读导入会话」，记忆与 L0 交接卡互不相通。新增显式可选（默认关）的双向记忆同步，让两边长期保持同一份三层记忆与工作台交接卡，同时保持「两套 SQLite 各自由自己的进程写」。

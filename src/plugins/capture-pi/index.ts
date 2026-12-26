@@ -88,6 +88,8 @@ export default createCapturePlugin({
   id: 'capture-pi',
   name: 'Capture: Pi',
   agentType: 'pi',
+  // 2026-12-26 起解析器捕获思考过程(role:thinking);升版让已入库的旧会话重读补齐
+  parserVersion: 2,
   defaultRoot: defaultPiRoot(),
   sourceExists: (root) => piRoots(root).some((d) => fs.existsSync(d)),
   collect: (root) => collectPi(root),

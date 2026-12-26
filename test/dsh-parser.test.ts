@@ -77,7 +77,7 @@ function titleLine(title: string): string {
 }
 
 describe('parseDshSession', () => {
-  it('解析用户/助手/工具调用,跳过注入上下文与 reasoning 块', () => {
+  it('解析用户/助手/工具调用与思考过程,跳过注入上下文', () => {
     const text = [
       HEADER,
       userLine('帮我修登录报错', 1783951005000),
@@ -107,11 +107,12 @@ describe('parseDshSession', () => {
     // 每条消息带自己的时间
     expect(s!.messages[0].ts).toBe(Math.floor(1783951005000 / 1000))
     expect(s!.messages[1].ts).toBe(Math.floor(1783951060000 / 1000))
-    // 注入上下文被跳过、reasoning 被跳过
-    expect(s!.messages).toHaveLength(3)
+    // 注入上下文被跳过;reasoning 单独成 role:'thinking'(界面折叠,不并进 assistant 正文)
+    expect(s!.messages).toHaveLength(4)
     expect(s!.messages[0]).toMatchObject({ role: 'user', content: '帮我修登录报错' })
-    expect(s!.messages[1]).toMatchObject({ role: 'assistant', content: '我来看看' })
-    expect(s!.messages[2]).toMatchObject({ role: 'tool', toolName: 'bash' })
+    expect(s!.messages[1]).toMatchObject({ role: 'thinking', content: '先看错误' })
+    expect(s!.messages[2]).toMatchObject({ role: 'assistant', content: '我来看看' })
+    expect(s!.messages[3]).toMatchObject({ role: 'tool', toolName: 'bash' })
   })
 
   it('没有事件 time 时 endedAt 回落到 createdAt', () => {

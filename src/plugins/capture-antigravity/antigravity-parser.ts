@@ -25,7 +25,7 @@ import type { RawMessage, RawSession } from '../../shared/types'
  * transcript JSONL 每行一个 step:
  *   { step_index, source, type, status, created_at, content?, thinking?, tool_calls? }
  *   - USER_INPUT        → user 消息(剥去 <USER_REQUEST> 壳与 <ADDITIONAL_METADATA>/<USER_SETTINGS_CHANGE>)
- *   - PLANNER_RESPONSE  → assistant 消息(忽略 thinking)+ tool_calls 转 role:'tool'(args 值为 JSON 字符串,还原后序列化)
+ *   - PLANNER_RESPONSE  → assistant 消息 + thinking 转 role:'thinking'(界面折叠)+ tool_calls 转 role:'tool'(args 值为 JSON 字符串,还原后序列化)
  *   - GENERIC           → 工具输出(与 claude/dsh 同口径跳过:配对的 tool_calls 已带上下文,且完整输出动辄 46KB)
  *   - SYSTEM_MESSAGE    → 系统内部通知(跳过)
  *   - step_index 回退   → 用户编辑/重发某条消息时,append-only 日志会以更小的 step_index 重写后续分支;
@@ -54,6 +54,8 @@ interface AntigravityStep {
   status?: unknown
   created_at?: unknown
   content?: unknown
+  /** 模型思考过程(入库为 role:'thinking',界面折叠;读侧过滤) */
+  thinking?: unknown
   tool_calls?: unknown
 }
 
@@ -303,6 +305,11 @@ export function parseAntigravityTranscript(
       // 被取消且没有正文与工具调用的半截 thinking 跳过
       if (status === 'CANCELED' && !textContent && toolCalls.length === 0) continue
 
+      const thinkingText = typeof ev.thinking === 'string' ? ev.thinking.trim() : ''
+      if (thinkingText) {
+        bumpTs(ts)
+        messages.push({ role: 'thinking', content: thinkingText, ts })
+      }
       if (textContent) {
         bumpTs(ts)
         messages.push({ role: 'assistant', content: textContent, ts })

@@ -29,7 +29,13 @@ export type AgentType =
   | 'copilot'
   | 'antigravity'
   | (string & {})
-export type MessageRole = 'user' | 'assistant' | 'tool' | 'system'
+/**
+ * 会话消息角色。
+ * `thinking` = 模型的思考/推理过程(适配器从源里单独抓出、原文可含敏感内容):
+ * **只给界面展示**(会话详情默认折叠);MCP 给 agent 读会话、搜索索引、摘要/总结
+ * 素材一律跳过它 —— 保持 agent 调用口径不变(见 core-schema 读侧过滤)。
+ */
+export type MessageRole = 'user' | 'assistant' | 'tool' | 'system' | 'thinking'
 
 /** Normalized message produced by capture adapters. */
 export interface RawMessage {

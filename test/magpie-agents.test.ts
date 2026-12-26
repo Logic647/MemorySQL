@@ -70,11 +70,12 @@ describe('capture-goose(goose-db)', () => {
     expect(main.cwd).toBe('H:\\proj')
     expect(main.startedAt).toBe(Math.floor(Date.parse('2026-11-09T10:00:00Z') / 1000))
     expect(main.endedAt).toBe(Math.floor(Date.parse('2026-11-09T10:30:00Z') / 1000))
-    expect(main.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool'])
-    expect(main.messages[2].toolName).toBe('developer__shell')
-    expect(JSON.parse(main.messages[2].content)).toEqual({ command: 'ls' })
-    // thinking 块不进时间线
-    expect(main.messages[1].content).toBe('好的')
+    // thinking 单独成 role:'thinking'(界面折叠,不并进 assistant 正文)
+    expect(main.messages.map((m) => m.role)).toEqual(['user', 'thinking', 'assistant', 'tool'])
+    expect(main.messages[1].content).toBe('内部推理')
+    expect(main.messages[2].content).toBe('好的')
+    expect(main.messages[3].toolName).toBe('developer__shell')
+    expect(JSON.parse(main.messages[3].content)).toEqual({ command: 'ls' })
 
     const sub = out.find((s) => s.externalId === 's2')!
     expect(sub.isSubagent).toBe(true)

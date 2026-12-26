@@ -78,8 +78,10 @@ export function resolveZcodeSources(configured?: string): ZcodeResolvedSources {
  * 解析器版本:共用 agent-db-parser,读法有实质变更(修的正是「读得少/读错」)时 +1。
  * 升版后第一次扫描忽略水位做全量,把已入库的残缺会话补齐 —— 只加不降。
  * 1 = 2026-12-05 起按表存在性读每一种布局(≥2.4 的 session_part 拆分表)。
+ * 2 = 2026-12-26 起捕获 reasoning part / rollouts reasoningText 为 role:'thinking'
+ *     (界面折叠展示;MCP/摘要/FTS 读侧过滤)—— 升版让旧会话重读补齐思考过程。
  */
-const PARSER_VERSION = 1
+const PARSER_VERSION = 2
 
 let lastStatus: CaptureStatus = {
   pluginId: 'capture-zcode',

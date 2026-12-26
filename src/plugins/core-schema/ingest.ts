@@ -23,13 +23,17 @@ function cap(text: string): string {
   return text.length > CONTENT_CAP ? `${text.slice(0, CONTENT_CAP)}\n…[truncated]` : text
 }
 
-function hashSession(s: RawSession): string {
+function hashSession(s: RawSession, opts?: { ignoreThinking?: boolean }): string {
   const h = crypto.createHash('sha256')
   h.update(s.agentType)
   h.update('\0')
   h.update(s.externalId)
   h.update('\0')
   for (const m of s.messages) {
+    // ignoreThinking 用于「思考过程是后加的」兼容判断:旧库 content_hash 没有
+    // thinking 行,解析器升版补捕思考后哈希必然变化 —— 但这不代表对话内容
+    // 变了,不应因此重新调一遍 LLM 摘要
+    if (opts?.ignoreThinking && m.role === 'thinking') continue
     h.update(m.role)
     h.update('\0')
     h.update(cap(m.content))
@@ -325,7 +329,11 @@ export function createIngestService(deps: IngestDeps): IngestService {
     const existing = stmtSessionFind.get(s.agentType, s.externalId) as
       | { title: string | null; summary: string | null; content_hash: string }
       | undefined
-    if (existing?.title && existing.content_hash === hashSession(s)) {
+    if (
+      existing?.title &&
+      (existing.content_hash === hashSession(s) ||
+        existing.content_hash === hashSession(s, { ignoreThinking: true }))
+    ) {
       return { title: existing.title, summary: existing.summary ?? '' }
     }
     // 逐个可用 provider 尝试:LLM 配置了但调用失败/超时,继续用规则摘要器。
@@ -343,7 +351,8 @@ export function createIngestService(deps: IngestDeps): IngestService {
           provider.summarize({
             agentType: s.agentType,
             cwd: s.cwd,
-            messages: s.messages,
+            // 思考过程不进摘要素材(与 agent 读侧同口径:摘要只看对话正文与工具)
+            messages: s.messages.filter((m) => m.role !== 'thinking'),
             currentTitle: s.title
           }),
           SUMMARY_BUDGET_MS
@@ -461,6 +470,8 @@ export function createIngestService(deps: IngestDeps): IngestService {
     const { title, summary: summaryText } = { title: nextTitle, summary: summary.summary }
     const toolCalls = s.messages.filter((m) => m.role === 'tool').length
     const counts = {
+      // 与 session_messages 行数/详情页 total 一致(thinking 也是入库的行);
+      // 读侧(MCP/搜索/摘要)另外过滤 thinking,不受这个计数影响
       message_count: s.messages.length,
       tool_call_count: toolCalls
     }
@@ -596,7 +607,8 @@ export function createIngestService(deps: IngestDeps): IngestService {
         device_id: deviceIdOf()
       }) as { lastInsertRowid: number | bigint }
       // index meaningful content only; skip empty/tool-argument noise bodies
-      if (m.content.trim().length > 0) {
+      // and thinking(模型思考过程不参与 messages_fts —— 搜索口径不变)
+      if (m.content.trim().length > 0 && m.role !== 'thinking') {
         stmtFtsMsgIns.run(Number(res.lastInsertRowid), cap(m.content))
       }
     }

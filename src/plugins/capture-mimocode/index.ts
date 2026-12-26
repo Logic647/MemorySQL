@@ -52,7 +52,7 @@ export default createCapturePlugin({
   name: 'Capture: MiMo Code',
   agentType: 'mimocode',
   // 同 capture-opencode:共用 agent-db-parser,布局探测改了就要让已入库的残缺会话重读一次
-  parserVersion: 1,
+  parserVersion: 2,
   defaultRoot: mimocodeRoots()[0],
   collect: (root) => collectMimocode(root),
   collectSince: (root, sinceMs) => {

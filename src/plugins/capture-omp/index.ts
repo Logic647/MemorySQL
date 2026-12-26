@@ -65,6 +65,8 @@ export default createCapturePlugin({
   id: 'capture-omp',
   name: 'Capture: omp',
   agentType: 'omp',
+  // 2026-12-26 起解析器捕获思考过程(role:thinking);升版让已入库的旧会话重读补齐
+  parserVersion: 2,
   defaultRoot: ompAgentDirs()[0],
   collect: (root) => collectOmp(root),
   sourceExists: (root) => ompRoots(root).some((d) => fs.existsSync(path.join(d, 'sessions'))),

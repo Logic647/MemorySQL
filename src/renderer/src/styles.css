@@ -423,6 +423,24 @@ select option { background: var(--msql-bg-solid); color: var(--msql-fg); }
 .msg-system .msg-content { font-size: var(--msql-fs-sm); color: var(--msql-fg-dim); max-height: 96px; overflow: auto; }
 .msg-assistant { border-left: 2px solid var(--msql-success); }
 .msg-tool { border-left: 2px solid var(--msql-warning); background: var(--msql-tool-bg); }
+/* 思考过程:模型推理原文(默认折叠在过程组里,展开后才显示) */
+.msg-thinking { border-left: 2px solid var(--msql-agent-hermes); background: var(--msql-surface-subtle); }
+.msg-thinking .msg-role { color: var(--msql-agent-hermes); }
+.msg-thinking .msg-content { font-size: var(--msql-fs-sm); color: var(--msql-fg-muted); }
+/* 过程折叠组:连续的思考 / 工具调用 / 系统注入合并成一个可展开卡片 */
+.process-group { border: 1px solid var(--msql-glass-border); border-radius: var(--msql-radius-md); background: var(--msql-surface-faint); overflow: hidden; }
+.process-head {
+  display: flex; align-items: center; gap: var(--msql-sp-2); width: 100%;
+  padding: var(--msql-sp-2) var(--msql-sp-3); border: none; background: transparent;
+  color: var(--msql-fg-muted); cursor: pointer; text-align: left;
+  font-family: inherit; font-size: var(--msql-fs-sm);
+}
+.process-head:hover { background: var(--msql-hover); color: var(--msql-fg); }
+.process-caret { font-family: var(--msql-font-mono); color: var(--msql-fg-dim); flex-shrink: 0; }
+.process-title { flex: 1; min-width: 0; }
+.process-ts { font-family: var(--msql-font-mono); font-size: var(--msql-fs-xs); color: var(--msql-fg-dim); white-space: nowrap; }
+.process-hint { font-size: var(--msql-fs-xs); color: var(--msql-accent-fg-dim); flex-shrink: 0; }
+.process-body { display: flex; flex-direction: column; gap: var(--msql-sp-2); padding: 0 var(--msql-sp-2) var(--msql-sp-2); }
 .msg-role { font-family: var(--msql-font-mono); font-size: var(--msql-fs-xs); color: var(--msql-fg-dim); margin-bottom: 6px; }
 .msg-ts { margin-left: 8px; }
 .msg-content { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: var(--msql-fs-md); line-height: 1.65; font-family: inherit; }

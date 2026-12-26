@@ -36,6 +36,7 @@ interface ClineMessage {
 interface ContentBlock {
   type?: string
   text?: string
+  thinking?: string
   name?: string
   input?: unknown
   content?: unknown
@@ -51,8 +52,18 @@ function blockText(content: unknown): string {
   return parts.join('\n')
 }
 
+function blockThinking(content: unknown): string {
+  if (!Array.isArray(content)) return ''
+  return (content as ContentBlock[])
+    .map((b) => (b.type === 'thinking' && typeof b.thinking === 'string' ? b.thinking : ''))
+    .filter((t) => t.trim())
+    .join('\n')
+}
+
 function blocksToRaw(content: unknown, ts: number | undefined, role: 'user' | 'assistant'): RawMessage[] {
   const out: RawMessage[] = []
+  const thinking = blockThinking(content)
+  if (thinking) out.push({ role: 'thinking', content: thinking, ts })
   const asText = blockText(content)
   if (asText.trim()) out.push({ role, content: asText, ts })
   if (!Array.isArray(content)) return out

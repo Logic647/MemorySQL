@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Brain, Settings2, History, Sun, Moon } from 'lucide-react'
 import appIcon from './assets/icon.png'
-import type { SearchHit, SessionSummaryRow } from '../../shared/types'
+import type { MessageRow, SearchHit, SessionSummaryRow } from '../../shared/types'
 import { describeEarlyAgents } from '../../shared/agent-processes'
 import { api, type DigestLatest, type DigestStatusInfo, type Overview, type SessionDetail } from './api'
 import { edgeScrollDelta } from './drag-autoscroll'
 import { orderAgentChips } from './chips-order'
+import { describeProcess, groupTimeline, type ProcessGroup } from './message-groups'
 import MemoriesView from './MemoriesView'
 import SettingsView from './SettingsView'
 
@@ -52,6 +53,25 @@ const CAPTURE_PLUGINS: Array<{ id: string; label: string }> = [
 function fmtTime(ts: number | null | undefined): string {
   if (!ts) return '—'
   return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false })
+}
+
+/** 单条消息卡片(对话正文与展开后的过程条目共用) */
+function MessageCard({ m }: { m: MessageRow }): ReactNode {
+  return (
+    <div className={`msg msg-${m.role}${m.system ? ' msg-system' : ''}`}>
+      <div className="msg-role">
+        {m.role === 'thinking'
+          ? '💭 思考过程'
+          : m.role === 'tool'
+            ? `🔧 ${m.toolName ?? 'tool'}`
+            : m.role === 'user' && m.system
+              ? 'user · 系统注入'
+              : m.role}
+        {m.ts ? <span className="msg-ts"> · {fmtTime(m.ts)}</span> : null}
+      </div>
+      <pre className="msg-content">{m.content}</pre>
+    </div>
+  )
 }
 
 const pad2 = (n: number): string => (n < 10 ? `0${n}` : String(n))
@@ -258,6 +278,30 @@ export default function App() {
   // 子代理会话:默认折叠在父会话下面(它们过去直接把列表挤满 —— 真机 100 条
   // zcode 里 37 条是子代理),点开才按需拉取,不占列表分页的名额
   const [expandedSubs, setExpandedSubs] = useState<Set<number>>(new Set())
+  /** 会话详情过程折叠组(思考过程 / 工具调用 / 系统注入):默认收起,按组首条消息 id 记展开态 */
+  const [expandedProcesses, setExpandedProcesses] = useState<Set<number>>(new Set())
+  // 会话详情时间线:把连续的过程消息归并成一个折叠组(真正对话内容不再被淹没)
+  const timeline = useMemo(() => (selected ? groupTimeline(selected.messages) : []), [selected])
+  const processKeys = useMemo(
+    () => timeline.filter((e): e is ProcessGroup => e.kind === 'process').map((e) => e.key),
+    [timeline]
+  )
+  const allProcessesOpen = processKeys.length > 0 && processKeys.every((k) => expandedProcesses.has(k))
+  // 切到另一个会话时收起全部过程组;同会话刷新/加载更早消息保留展开态
+  useEffect(() => {
+    setExpandedProcesses(new Set())
+  }, [selected?.session.id])
+  const toggleProcess = useCallback((key: number): void => {
+    setExpandedProcesses((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }, [])
+  const toggleAllProcesses = useCallback((): void => {
+    setExpandedProcesses(allProcessesOpen ? new Set() : new Set(processKeys))
+  }, [allProcessesOpen, processKeys])
   const [subagentRows, setSubagentRows] = useState<Record<number, SessionSummaryRow[]>>({})
   const [draggingId, setDraggingId] = useState<number | null>(null)
   const [dropLine, setDropLine] = useState<{ afterId: number; below: boolean } | null>(null)
@@ -1607,6 +1651,15 @@ export default function App() {
                     >
                       导出 MD(脱敏)
                     </button>
+                    {processKeys.length > 0 && (
+                      <button
+                        className="btn btn-small"
+                        title="过程 = 模型思考过程 + 工具调用 + 系统注入,默认折叠;点这里一次展开/收起全部"
+                        onClick={toggleAllProcesses}
+                      >
+                        {allProcessesOpen ? '收起全部过程' : `展开全部过程(${processKeys.length})`}
+                      </button>
+                    )}
                   </div>
                   {selected.session.summary && (
                     <pre className="detail-summary">{selected.session.summary}</pre>
@@ -1618,19 +1671,36 @@ export default function App() {
                       加载更早的消息(已显示 {selected.messages.length} / {selected.total})
                     </button>
                   )}
-                  {selected.messages.map((m) => (
-                    <div key={m.id} className={`msg msg-${m.role}${m.system ? ' msg-system' : ''}`}>
-                      <div className="msg-role">
-                        {m.role === 'tool'
-                          ? `🔧 ${m.toolName ?? 'tool'}`
-                          : m.role === 'user' && m.system
-                            ? 'user · 系统注入'
-                            : m.role}
-                        {m.ts ? <span className="msg-ts"> · {fmtTime(m.ts)}</span> : null}
+                  {timeline.map((entry) => {
+                    if (entry.kind === 'message') return <MessageCard key={entry.msg.id} m={entry.msg} />
+                    const open = expandedProcesses.has(entry.key)
+                    const tsRange =
+                      entry.firstTs != null
+                        ? `${fmtTime(entry.firstTs)}${entry.lastTs != null && entry.lastTs !== entry.firstTs ? ` ~ ${fmtTime(entry.lastTs)}` : ''}`
+                        : null
+                    return (
+                      <div key={`p-${entry.key}`} className={`process-group${open ? ' open' : ''}`}>
+                        <button
+                          className="process-head"
+                          aria-expanded={open}
+                          title="模型思考过程、工具调用与系统注入默认折叠,点击展开查看原内容"
+                          onClick={() => toggleProcess(entry.key)}
+                        >
+                          <span className="process-caret">{open ? '▾' : '▸'}</span>
+                          <span className="process-title">{describeProcess(entry)}</span>
+                          {tsRange && <span className="process-ts">{tsRange}</span>}
+                          <span className="process-hint">{open ? '收起' : '展开'}</span>
+                        </button>
+                        {open && (
+                          <div className="process-body">
+                            {entry.items.map((m) => (
+                              <MessageCard key={m.id} m={m} />
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      <pre className="msg-content">{m.content}</pre>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               </>
             ) : (

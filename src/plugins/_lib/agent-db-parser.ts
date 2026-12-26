@@ -69,6 +69,7 @@ function epoch(ms: unknown): number | undefined {
 interface ContentPart {
   type?: unknown
   text?: unknown
+  thinking?: unknown
   tool?: unknown
   name?: unknown
   state?: { input?: unknown }
@@ -91,9 +92,17 @@ function messageToRaw(messageData: string, parts: PartRow[], forcedRole?: string
 
   const out: RawMessage[] = []
   let text = ''
+  /** 思考/推理过程(只给界面折叠展示;读侧 MCP/摘要/FTS 会跳过 thinking) */
+  const thinkings: string[] = []
   const eatPart = (pd: ContentPart): void => {
     if (pd.type === 'text' && typeof pd.text === 'string' && pd.text.trim()) {
       text += (text ? '\n' : '') + pd.text
+    } else if (pd.type === 'reasoning') {
+      const think = firstText(
+        typeof pd.text === 'string' ? pd.text : undefined,
+        typeof pd.thinking === 'string' ? pd.thinking : undefined
+      )
+      if (think) thinkings.push(think)
     } else if (pd.type === 'tool') {
       // legacy parts name the tool `tool`, v2 content parts name it `name`
       const toolName = typeof pd.tool === 'string' ? pd.tool : typeof pd.name === 'string' ? pd.name : null
@@ -106,7 +115,7 @@ function messageToRaw(messageData: string, parts: PartRow[], forcedRole?: string
         })
       }
     }
-    // reasoning / step-finish / timeline … carry no displayable turn content
+    // step-finish / timeline … carry no displayable turn content
   }
   for (const p of parts) {
     try {
@@ -126,7 +135,13 @@ function messageToRaw(messageData: string, parts: PartRow[], forcedRole?: string
     text = j.text
   }
   if (text.trim()) out.unshift({ role, content: text, ts: created })
+  if (thinkings.length > 0) out.unshift({ role: 'thinking', content: thinkings.join('\n'), ts: created })
   return out
+}
+
+function firstText(a?: string, b?: string): string {
+  const v = (a ?? b ?? '').trim()
+  return v
 }
 
 /** which of the three layouts this store carries (several can coexist — see the header) */

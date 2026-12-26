@@ -70,9 +70,13 @@ function contentToRaw(content: unknown, role: 'user' | 'assistant', ts: number |
       acc = ''
     }
   }
-  for (const b of blocks as Array<{ type?: string; text?: string; name?: string; input?: unknown }>) {
+  for (const b of blocks as Array<{ type?: string; text?: string; thinking?: string; name?: string; input?: unknown }>) {
     if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
       acc += (acc ? '\n' : '') + b.text
+    } else if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
+      // 思考过程:入库为 thinking(界面折叠;agent 读侧/摘要/FTS 跳过)
+      flush()
+      out.push({ role: 'thinking', content: b.thinking, ts })
     } else if ((b.type === 'tool_use' || b.type === 'toolCall') && typeof b.name === 'string' && b.name) {
       flush()
       out.push({ role: 'tool', toolName: b.name, content: JSON.stringify(b.input ?? {}), ts })

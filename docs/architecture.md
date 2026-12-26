@@ -76,6 +76,7 @@ FTS: sessions_fts(title, summary) · messages_fts(content)  — contentless + �
 ```
 
 - 所有业务表带 `updated_at / device_id / deleted`(tombstone),为 sync-folder 增量同步预留;会话原始数据 append-only 天然免冲突,记忆 LWW 合并。`device_id` 由 core-schema 统一生成(优先沿用 `devices` 表已有身份)并通过 `device-id` 服务共享给 sync-folder,不再恒为 `'local'`
+- **消息角色 `role`**:`user | assistant | tool | system | thinking`。`thinking` = 模型思考/推理过程(适配器从源里单独抓出,原文可含敏感内容):**只给会话详情界面折叠展示**;MCP 给 agent 读会话(`memory_get_session`/`get_context` 的 renderTail)、`memory_search`、`messages_fts` 索引、摘要素材一律跳过它 —— agent 调用口径不变。会话统计 `message_count` 按 `session_messages` 行数含 `thinking`(与详情页 total 一致)。新增 `thinking` 行属于解析器升版(`parserVersion: 2`),首次重扫依靠 `hashSession(s,{ignoreThinking:true})` 复用旧标题/摘要、不重调 LLM
 - DB 文件:`<dataDir>/memory.db`;数据目录自包含(vault/ + memory.db + settings.json)→ 整夹拷贝即迁移
 - **时间单位(混用,勿误判为时间戳损坏)**:`sessions.started_at / ended_at` 与 `session_messages.ts` 存 **Unix 秒**(写侧各 parser `Math.floor(t/1000)`,如 `_lib/agent-db-parser.ts` 的 `epoch()`;读侧 `App.tsx fmtTime` 统一 `new Date(ts*1000)`);各表 `updated_at` 存 **毫秒**。直查库时按秒解读 `started_at`,否则全显示 1970
 

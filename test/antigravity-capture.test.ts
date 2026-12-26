@@ -114,7 +114,7 @@ describe('antigravity-parser 基础工具', () => {
 })
 
 describe('parseAntigravityTranscript', () => {
-  it('解析对话、还原 tool_calls 参数、忽略 thinking/GENERIC/SYSTEM_MESSAGE,并正确裁掉 step_index 回退分支', () => {
+  it('解析对话、还原 tool_calls 参数、捕获 thinking 为 role:thinking、跳过 GENERIC/SYSTEM_MESSAGE,并正确裁掉 step_index 回退分支', () => {
     // 复现 2026-12-20 真机样本(7c377a2f):step 2 被用户编辑重发,日志里出现 step_index 2→3→4(CANCELED)→2→3→4→5
     const lines = [
       JSON.stringify({
@@ -200,15 +200,27 @@ describe('parseAntigravityTranscript', () => {
     expect(s).not.toBeNull()
     expect(s!.agentType).toBe('antigravity')
     expect(s!.externalId).toBe('conv-1')
-    expect(s!.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'tool', 'assistant'])
-    // 旧分支的「你要怎么加 MCP」已被裁掉
+    expect(s!.messages.map((m) => m.role)).toEqual([
+      'user',
+      'thinking',
+      'assistant',
+      'user',
+      'thinking',
+      'tool',
+      'assistant'
+    ])
+    // 旧分支的「你要怎么加 MCP」已被裁掉(旧分支的 thinking 也一并裁掉)
     expect(s!.messages.map((m) => m.content)).not.toContain('你要怎么加 MCP')
-    expect(s!.messages[2].content).toBe('我要怎么加 MCP')
+    expect(s!.messages.map((m) => m.content)).not.toContain('半截思考')
+    expect(s!.messages[3].content).toBe('我要怎么加 MCP')
+    // thinking 单独成 role:'thinking'(界面折叠,不并进 assistant 正文)
+    expect(s!.messages[1]).toMatchObject({ role: 'thinking', content: '内部推理不进正文' })
+    expect(s!.messages[4]).toMatchObject({ role: 'thinking', content: '去读文档' })
+    expect(s!.messages[2].content).toBe('你好!有什么可以帮你?')
     // tool_calls 参数还原了一层 JSON 编码
-    expect(s!.messages[3].toolName).toBe('read_file')
-    expect(JSON.parse(s!.messages[3].content)).toEqual({ Path: 'C:\\docs\\mcp.md', StartLine: 1 })
-    // thinking 与 GENERIC 大输出不进入时间线
-    expect(s!.messages.some((m) => m.content.includes('内部推理'))).toBe(false)
+    expect(s!.messages[5].toolName).toBe('read_file')
+    expect(JSON.parse(s!.messages[5].content)).toEqual({ Path: 'C:\\docs\\mcp.md', StartLine: 1 })
+    // GENERIC 大输出不进入时间线
     expect(s!.messages.some((m) => m.content.includes('46KB'))).toBe(false)
     expect(s!.startedAt).toBe(Math.floor(Date.parse('2026-12-20T06:46:00Z') / 1000))
     expect(s!.endedAt).toBe(Math.floor(Date.parse('2026-12-20T06:47:00Z') / 1000))

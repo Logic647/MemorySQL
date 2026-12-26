@@ -50,6 +50,7 @@ interface PiLine {
 interface PiPart {
   type?: string
   text?: string
+  thinking?: string
   name?: string
   arguments?: unknown
 }
@@ -92,6 +93,13 @@ function contentToRaw(content: unknown, ts: number | undefined, role: 'user' | '
   for (const p of content as PiPart[]) {
     if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
       text += (text ? '\n' : '') + p.text
+    } else if (p.type === 'thinking' || p.type === 'reasoning') {
+      // 思考过程:入库为 thinking(界面折叠;agent 读侧/摘要/FTS 跳过)
+      const think = (typeof p.thinking === 'string' ? p.thinking : typeof p.text === 'string' ? p.text : '').trim()
+      if (think) {
+        flush()
+        out.push({ role: 'thinking', content: think, ts })
+      }
     } else if (p.type === 'toolCall' && typeof p.name === 'string' && p.name) {
       flush()
       out.push({ role: 'tool', toolName: p.name, content: JSON.stringify(p.arguments ?? {}), ts })
