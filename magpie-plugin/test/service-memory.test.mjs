@@ -470,3 +470,43 @@ test('页面 API（v0.9.0）：tier 分段与升降、L0 工作台交接、task 
   const handoffsAfter = await (await fetch(`${base}/api/handoffs`, { headers: auth })).json()
   assert.equal(handoffsAfter.handoffs.length, 0)
 })
+
+test('空库与未命中项目过滤：format=json 与页面 API 返回空数组而不是文本', async (t) => {
+  resetBackend()
+  const svc = startService({ pagePort: 0, backend: 'embedded', dataDir: ':memory:', llm })
+  t.after(() => {
+    stopService()
+    resetBackend()
+  })
+  const port = await svc.ready
+  const base = `http://127.0.0.1:${port}`
+  const html = await (await fetch(`${base}/`)).text()
+  const token = html.match(/name="memorysql-token" content="([^"]+)"/)?.[1]
+  assert.ok(token)
+  const auth = { 'x-memorysql-token': token }
+
+  const projects = await (await fetch(`${base}/api/projects?limit=100`, { headers: auth })).json()
+  assert.equal(projects.ok, true)
+  assert.deepEqual(projects.projects, [])
+
+  const sessions = await (
+    await fetch(`${base}/api/sessions?project=nonexistent`, { headers: auth })
+  ).json()
+  assert.equal(sessions.ok, true)
+  assert.deepEqual(sessions.sessions, [])
+
+  const search = await (
+    await fetch(`${base}/api/search?q=test&project=nonexistent`, { headers: auth })
+  ).json()
+  assert.equal(search.ok, true)
+  assert.deepEqual(search.hits, [])
+
+  // 文本格式仍返回可读提示
+  const backend = await getBackend({ backend: 'embedded', dataDir: ':memory:', llm })
+  assert.equal(await backend.call('memory_list_projects', {}), '知识库里还没有项目。')
+  assert.equal(await backend.call('memory_list_projects', { format: 'json' }), '[]')
+  assert.match(await backend.call('memory_list_sessions', { project: 'nonexistent' }), /未找到与/)
+  assert.equal(await backend.call('memory_list_sessions', { project: 'nonexistent', format: 'json' }), '[]')
+  assert.match(await backend.call('memory_search', { query: 'test', project: 'nonexistent' }), /未找到与/)
+  assert.equal(await backend.call('memory_search', { query: 'test', project: 'nonexistent', format: 'json' }), '[]')
+})

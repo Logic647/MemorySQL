@@ -1,6 +1,6 @@
 {
   "name": "@magpie-community/tools-memorysql",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Cross-agent session archive and 3-tier cognitive memory inside magpie: a built-in local SQLite knowledge base that archives local agent conversations by default (capture: false opts out), L0 working handoffs, L1 core / L2 recall tiers with pitfall and topic evolution, deterministic file artifact index, optional import of chosen sessions from a local MemorySQL app database, per-agent memory injection, memory activity and recall stats, LLM project summaries and memory tidying with undo, 11 memory/session tools (including manage), and a MemorySQL page. No separate app needed.",
   "type": "module",
   "main": "./index.mjs",

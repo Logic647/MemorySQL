@@ -1087,7 +1087,7 @@ export async function createEmbeddedBackend(options = {}) {
         LIMIT ?`,
       limit
     )
-    if (rows.length === 0) return '知识库里还没有项目。'
+    if (rows.length === 0) return args.format === 'json' ? '[]' : '知识库里还没有项目。'
     if (args.format === 'json') {
       return JSON.stringify(rows.map((r) => ({ ...r, digest: null })), null, 2)
     }
@@ -1107,7 +1107,9 @@ export async function createEmbeddedBackend(options = {}) {
     const offset = Math.max(Number(args.offset) || 0, 0)
     const since = Number(args.since)
     const matched = resolveProjects({ project: keyword, cwd })
-    if ((keyword || cwd) && matched.length === 0) return `未找到与"${keyword ?? cwd}"匹配的项目。`
+    if ((keyword || cwd) && matched.length === 0) {
+      return args.format === 'json' ? '[]' : `未找到与"${keyword ?? cwd}"匹配的项目。`
+    }
     const where = ['s.deleted = 0']
     const params = []
     if (matched.length > 0) {
@@ -1552,6 +1554,7 @@ export async function createEmbeddedBackend(options = {}) {
     if (keyword || cwd) {
       const matched = resolveProjects({ project: keyword, cwd })
       if (matched.length === 0) {
+        if (args.format === 'json') return '[]'
         return `未找到与"${keyword ?? cwd}"匹配的项目 — 项目过滤后无结果。可去掉 project 参数全库搜索。`
       }
       projectIds = matched.map((p) => p.id)
