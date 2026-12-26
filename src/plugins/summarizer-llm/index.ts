@@ -67,15 +67,27 @@ export function normalizeReasoningEffort(value: string | undefined): string | nu
  * 而且下一轮不会再重试。这里把它变成一个明确的错误。
  */
 export class LlmTruncatedError extends Error {
-  constructor(readonly maxTokens: number) {
+  constructor(
+    readonly maxTokens: number,
+    /** 已自动提额重试的次数(0 = 没重试过;>0 时说明提额后仍被截断或提额请求被拒) */
+    readonly retries = 0
+  ) {
     super(
-      `LLM 输出被 token 上限(${maxTokens})截断,已按失败处理(结果不完整)。` +
-        '推理型模型会把输出预算花在思考上:在 设置 → 智能引擎 调高「结构化任务输出上限」、' +
-        '降低推理强度,或换非推理模型'
+      retries > 0
+        ? `LLM 输出被 token 上限(${maxTokens})截断(已自动提额重试 ${retries} 次仍未完成)。` +
+            '可在 设置 → 智能引擎 调高「结构化任务输出上限」、降低推理强度,或换非推理模型'
+        : `LLM 输出被 token 上限(${maxTokens})截断,已按失败处理(结果不完整)。` +
+            '推理型模型会把输出预算花在思考上:在 设置 → 智能引擎 调高「结构化任务输出上限」、' +
+            '降低推理强度,或换非推理模型'
     )
     this.name = 'LlmTruncatedError'
   }
 }
+
+/** 结构化任务输出预算的硬上限(与设置页 jsonMaxTokens 的校验上限一致) */
+const JSON_TOKENS_CEILING = 32768
+/** 被截断后自动提额的次数(base → 2x → 4x,封顶 32768);仍截断才报错 */
+const TRUNCATION_RETRY_LIMIT = 2
 
 function coerceContent(raw: unknown): string {
   if (typeof raw === 'string') return raw
@@ -475,7 +487,7 @@ const plugin: MemorySQLPlugin = {
     const jsonMaxTokens = (): number => {
       const raw = Number(ctx.settings.get<string>('jsonMaxTokens', ''))
       if (!Number.isFinite(raw) || raw <= 0) return 0
-      return Math.min(32768, Math.max(512, Math.floor(raw)))
+      return Math.min(JSON_TOKENS_CEILING, Math.max(512, Math.floor(raw)))
     }
     ctx.services.provide('llm-refine', {
       available: () => provider.available(),
@@ -483,16 +495,43 @@ const plugin: MemorySQLPlugin = {
         prompt: string,
         opts?: { system?: string; maxTokens?: number; timeoutMs?: number }
       ): Promise<string> => {
-        const cap = jsonMaxTokens()
-        return callLlm(
-          getConfig(),
-          prompt,
-          cap > 0 ? cap : (opts?.maxTokens ?? 2000),
-          opts?.system,
-          opts?.timeoutMs,
-          // 结构化结果必须完整:半截 JSON 对调用方来说比报错更糟(会被当成「无需修改」)
-          { requireComplete: true }
-        )
+        const explicit = jsonMaxTokens()
+        let budget = explicit > 0 ? explicit : (opts?.maxTokens ?? 2000)
+        let retries = 0
+        let lastTruncated: LlmTruncatedError | null = null
+        for (;;) {
+          try {
+            return await callLlm(
+              getConfig(),
+              prompt,
+              budget,
+              opts?.system,
+              opts?.timeoutMs,
+              // 结构化结果必须完整:半截 JSON 对调用方来说比报错更糟(会被当成「无需修改」)
+              { requireComplete: true }
+            )
+          } catch (err) {
+            if (!(err instanceof LlmTruncatedError)) {
+              // 自动提额重试阶段失败:服务端可能拒绝更大的 max_tokens(模型硬上限更低)。
+              // 保留截断错误(带原始上限与重试次数)比裸 HTTP 400 更有指导性。
+              if (lastTruncated) {
+                ctx.log.warn(`llm-refine escalation at max_tokens=${budget} failed:`, err)
+                throw new LlmTruncatedError(lastTruncated.maxTokens, retries)
+              }
+              throw err
+            }
+            lastTruncated = err
+            const next = Math.min(JSON_TOKENS_CEILING, budget * 2)
+            if (retries >= TRUNCATION_RETRY_LIMIT || next <= budget) {
+              throw new LlmTruncatedError(budget, retries)
+            }
+            retries += 1
+            ctx.log.warn(
+              `llm-refine 输出被上限(${budget})截断,自动提额到 ${next} 后重试(${retries}/${TRUNCATION_RETRY_LIMIT})`
+            )
+            budget = next
+          }
+        }
       },
       describe: (): string => {
         const cfg = getConfig()

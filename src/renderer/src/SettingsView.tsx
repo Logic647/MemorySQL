@@ -668,7 +668,7 @@ export default function SettingsView() {
                 </label>
               )}
               <p className="hint">
-                项目总结、记忆整理、冲突检测要求完整的 JSON:输出被上限截断时会明确报错并留到下一轮重试,不会把半截结果当成「没有需要变更」。推理型模型(把输出预算花在思考上的那类)容易触发 —— 可调高上限,或(服务商支持时)降低推理强度。
+                项目总结、记忆整理、冲突检测要求完整的 JSON:输出被上限截断时会自动翻倍提额重试(最多 2 次,封顶 32768),仍截断才明确报错并留到下一轮重试,不会把半截结果当成「没有需要变更」。上面的上限作为起始预算(留空 = 各任务默认);推理型模型(把输出预算花在思考上的那类)容易触发 —— 可调高上限,或(服务商支持时)降低推理强度。
               </p>
 
               <div className="field-row">
@@ -1647,7 +1647,10 @@ function MemoryCuratorSection() {
             <div className="agent-main">
               <div className="agent-name">
                 {p.name}
-                <span className={`agent-state ${p.lastError ? 'bad' : p.curated ? 'ok' : 'dim'}`}>
+                <span
+                  className={`agent-state ${p.lastError ? 'bad' : p.curated ? 'ok' : 'dim'}`}
+                  title={p.lastError ?? undefined}
+                >
                   {p.lastError
                     ? `上次失败: ${p.lastError.slice(0, 80)}`
                     : p.curated
@@ -1678,7 +1681,10 @@ function MemoryCuratorSection() {
           <div className="agent-main">
             <div className="agent-name">
               全局记忆
-              <span className={`agent-state ${st.global.lastError ? 'bad' : st.global.memoryCount > 0 ? 'ok' : 'dim'}`}>
+              <span
+                className={`agent-state ${st.global.lastError ? 'bad' : st.global.memoryCount > 0 ? 'ok' : 'dim'}`}
+                title={st.global.lastError ?? undefined}
+              >
                 {st.global.lastError
                   ? `上次失败: ${st.global.lastError.slice(0, 80)}`
                   : st.global.memoryCount > 0

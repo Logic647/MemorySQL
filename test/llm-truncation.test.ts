@@ -123,7 +123,7 @@ describe('readLlmReply / reasoning_effort(纯函数)', () => {
   })
 })
 
-describe('llm-refine(结构化任务):截断即失败', () => {
+describe('llm-refine(结构化任务):截断自动提额重试,仍截断则失败', () => {
   beforeEach(() => {
     handlers = new Map()
     boot(OPENAI)
@@ -132,15 +132,68 @@ describe('llm-refine(结构化任务):截断即失败', () => {
     vi.unstubAllGlobals()
   })
 
-  it('finish_reason=length → 抛 LlmTruncatedError,不把半截 JSON 交给调用方', async () => {
+  it('finish_reason=length → 自动提额重试(5000→10000→20000),全截断才抛 LlmTruncatedError', async () => {
+    const spy = reply({
+      choices: [{ message: { content: '{"project": [{"op":"add","kind":"fact","content":"半' }, finish_reason: 'length' }]
+    })
+    vi.stubGlobal('fetch', spy)
+    await expect(refine!.refine('p', { maxTokens: 5000 })).rejects.toBeInstanceOf(LlmTruncatedError)
+    await expect(refine!.refine('p', { maxTokens: 5000 })).rejects.toThrow(/上限\(20000\)截断\(已自动提额重试 2 次/)
+    const budgets = spy.mock.calls.map(
+      (c) => (JSON.parse(String(c[1]?.body)) as { max_tokens: number }).max_tokens
+    )
+    expect(budgets).toEqual([5000, 10000, 20000, 5000, 10000, 20000])
+  })
+
+  it('首次截断、提额后成功 → 返回正文(不再报错)', async () => {
+    let n = 0
+    const spy = vi.fn(async (_url: string, _init?: RequestInit) => {
+      n++
+      const payload =
+        n === 1
+          ? { choices: [{ message: { content: '{"project": [{"op":"add"' }, finish_reason: 'length' }] }
+          : { choices: [{ message: { content: '{"project":[]}' }, finish_reason: 'stop' }] }
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
+    vi.stubGlobal('fetch', spy)
+    await expect(refine!.refine('p', { maxTokens: 5000 })).resolves.toBe('{"project":[]}')
+    expect(spy).toHaveBeenCalledTimes(2)
+    const budgets = spy.mock.calls.map(
+      (c) => (JSON.parse(String(c[1]?.body)) as { max_tokens: number }).max_tokens
+    )
+    expect(budgets).toEqual([5000, 10000])
+  })
+
+  it('提额封顶 32768:起始 20000 时只再试一次 32768', async () => {
+    const spy = reply({ choices: [{ message: { content: '{"p":' }, finish_reason: 'length' }] })
+    vi.stubGlobal('fetch', spy)
+    await expect(refine!.refine('p', { maxTokens: 20000 })).rejects.toThrow(
+      /上限\(32768\)截断\(已自动提额重试 1 次/
+    )
+    const budgets = spy.mock.calls.map(
+      (c) => (JSON.parse(String(c[1]?.body)) as { max_tokens: number }).max_tokens
+    )
+    expect(budgets).toEqual([20000, 32768])
+  })
+
+  it('提额请求被服务端拒绝(400)时仍报截断错误,而不是裸 HTTP 400', async () => {
+    let n = 0
     vi.stubGlobal(
       'fetch',
-      reply({
-        choices: [{ message: { content: '{"project": [{"op":"add","kind":"fact","content":"半' }, finish_reason: 'length' }]
+      vi.fn(async () => {
+        n++
+        if (n === 1) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: '{"p":' }, finish_reason: 'length' }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
+        return new Response('max_tokens exceeds model limit', { status: 400 })
       })
     )
-    await expect(refine!.refine('p', { maxTokens: 5000 })).rejects.toBeInstanceOf(LlmTruncatedError)
-    await expect(refine!.refine('p', { maxTokens: 5000 })).rejects.toThrow(/上限\(5000\)截断/)
+    await expect(refine!.refine('p', { maxTokens: 5000 })).rejects.toThrow(
+      /上限\(5000\)截断\(已自动提额重试 1 次仍未完成\)/
+    )
   })
 
   it('finish_reason=stop → 原样返回正文', async () => {

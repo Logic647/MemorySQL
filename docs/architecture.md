@@ -48,8 +48,9 @@
     会与托盘里的 GUI 实例并存。所以 `PluginContext.headless` 为 true 时,**事件驱动的后台任务**(定时项目总结、
     记忆整理这类会调 LLM/写库的)必须跳过,否则两个进程各跑一遍;显式命令路径(`runAll`/`syncNow`/`scanNow`)不受影响。
   - 结构化 LLM 任务(项目总结/记忆整理/冲突检测)统一走 `llm-refine`:回包被 token 上限截断
-    (`finish_reason=length` / `stop_reason=max_tokens`)时抛 `LlmTruncatedError`,调用方按失败处理、不推进成功时间;
-    只有合法的空结果才算「没有需要变更」。输出上限可用 `summarizer-llm:jsonMaxTokens` 统一覆盖。
+    (`finish_reason=length` / `stop_reason=max_tokens`)时先自动翻倍提额重试(起始预算→2x→4x,最多 2 次、封顶 32768;
+    `summarizer-llm:jsonMaxTokens` 或任务默认值作起始),仍截断才抛 `LlmTruncatedError`,调用方按失败处理、不推进成功时间;
+    只有合法的空结果才算「没有需要变更」。
 - 内置插件与未来社区插件走同一加载协议;API 未稳定前不承诺外部兼容
 
 ## 4. 数据模型(SQLite,FTS5 全文检索)

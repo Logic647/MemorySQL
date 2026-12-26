@@ -298,7 +298,7 @@ describe('memory-curator plugin', () => {
     expect(distilled.status).toBe('candidate')
   })
 
-  it('llm-refine 报截断:不重试(上限没变,重试只是再烧一次 token),记为失败且不动候选', async () => {
+  it('llm-refine 报截断:curator 自身不重试(提额重试在 llm-refine 内完成),记为失败且不动候选', async () => {
     refineImpl = async (_prompt, opts) => {
       if ((opts?.system ?? '').includes('项目记忆整理器')) throw new LlmTruncatedError(5000)
       return JSON.stringify({ global: [] })
