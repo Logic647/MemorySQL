@@ -6,6 +6,12 @@ import { handleRpc, parseRpcMessage, type JsonRpcRequest } from '../../main/core
 import { MEMORYSQL_INSTRUCTIONS } from '../../shared/mcp-instructions'
 import type { EarlyAgent } from '../../shared/agent-processes'
 import { findAgentsStartedBefore } from '../../main/core/agent-processes'
+import {
+  exchangeMemorySync,
+  MEMORY_SYNC_PATH,
+  MEMORY_SYNC_VERSION,
+  MemorySyncError
+} from '../core-schema/memory-sync'
 
 /**
  * Serves every tool registered through ctx.mcp over MCP Streamable HTTP
@@ -111,9 +117,63 @@ function startServer(): Promise<void> {
               server: 'memorysql-mcp',
               port,
               version: app.getVersion(),
-              tools: ctx.mcp.list().length
+              tools: ctx.mcp.list().length,
+              // 本地 magpie 插件据此判断能否 POST /memory-sync 双向同步记忆
+              memorySync: MEMORY_SYNC_VERSION
             })
           )
+          return
+        }
+        if (req.url === MEMORY_SYNC_PATH) {
+          if (req.method !== 'POST') {
+            res.writeHead(405, { Allow: 'POST' }).end()
+            return
+          }
+          const chunks: Buffer[] = []
+          let bytes = 0
+          let tooLarge = false
+          req.on('data', (c: Buffer) => {
+            bytes += c.length
+            if (bytes > 32 * 1024 * 1024) {
+              tooLarge = true
+              res.writeHead(413).end()
+              req.destroy()
+              return
+            }
+            if (!tooLarge) chunks.push(c)
+          })
+          req.on('error', () => {
+            /* client aborted mid-request */
+          })
+          res.on('error', () => {
+            /* socket closed before response finished */
+          })
+          req.on('end', () => {
+            if (tooLarge || res.writableEnded) return
+            try {
+              const payload = JSON.parse(Buffer.concat(chunks).toString('utf-8'))
+              const out = exchangeMemorySync(ctx.db.sqlite, payload, 'memorysql-app')
+              if (out.applied.memories > 0 || out.applied.handoffs > 0) {
+                // 让已打开的记忆页/会话页和语义索引知道外部同步进来了变更
+                ctx.events.emit('memories:changed')
+                if (out.applied.handoffs > 0) ctx.events.emit('sessions:changed')
+              }
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify(out))
+            } catch (e) {
+              const badRequest = e instanceof SyntaxError || e instanceof MemorySyncError
+              if (!badRequest) ctx.log.error('memory-sync failed:', e)
+              if (!res.headersSent) {
+                res.writeHead(badRequest ? 400 : 500, { 'Content-Type': 'application/json' })
+              }
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  error: String((e as Error)?.message ?? e).slice(0, 300)
+                })
+              )
+            }
+          })
           return
         }
         if (req.url === '/mcp' && req.method !== 'POST') {
