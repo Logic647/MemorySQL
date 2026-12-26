@@ -16,6 +16,8 @@ export interface NasAgent {
   updateTimeoutMs?: number
   /** 没有 latestCmd 的(二进制安装器类/闭源):距上次成功升级满几天就强制重装,默认 7 */
   forceUpgradeDays?: number
+  /** 仅给最小会话命令追加的环境变量(cline 需 `CLINE_TRUST_WORKSPACE=1` 否则 cwd=/ 报不受信任) */
+  sessionEnv?: Record<string, string>
 }
 
 /** 版本字符串归一:取首个 x.y.z,取不到返回 null */

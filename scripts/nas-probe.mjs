@@ -143,7 +143,7 @@ function processAgent(a, root, prev) {
   const runSession = (why) => {
     fact.sessionRan = true
     log(`${a.id}: ${why},跑最小会话逼新格式…`)
-    const sess = runStep(a.sessionCmd, 180_000)
+    const sess = runStep(a.sessionCmd, 180_000, a.sessionEnv ?? null)
     if (!sess.ok) {
       fact.sessionError = sess.out
       log(`⚠ ${a.id}: 最小会话失败(${sess.out})—— 若是登录过期,需人工重新登录`)

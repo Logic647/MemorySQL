@@ -60,14 +60,18 @@ export function failureSummary(cmd, e) {
  * 超时/非零退出/命令不存在都归 ok:false,out 是一行结论(failureSummary)。
  * stdio:stdin 不接(免得 CLI 等交互),输出全部接住 —— 既是为了拿版本号,
  * 也是为了失败时有东西可看。
+ *
+ * extraEnv:给单条命令追加环境变量(目前只有 cline 会话需要
+ * CLINE_TRUST_WORKSPACE=1;见 nas-targets)。继承 process.env,不替换。
  */
-export function runStep(cmd, timeoutMs) {
+export function runStep(cmd, timeoutMs, extraEnv = null) {
   const c = withGroupKill(cmd, timeoutMs)
   try {
     const out = execFileSync(c[0], c.slice(1), {
       encoding: 'utf-8',
       timeout: timeoutMs,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {})
     })
     return { ok: true, out }
   } catch (e) {

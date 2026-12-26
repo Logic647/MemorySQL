@@ -24,4 +24,8 @@ export declare function failureSummary(
   } | undefined
 ): string
 
-export declare function runStep(cmd: string[], timeoutMs: number): StepResult
+export declare function runStep(
+  cmd: string[],
+  timeoutMs: number,
+  extraEnv?: Record<string, string> | null
+): StepResult

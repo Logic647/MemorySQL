@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
 import { NAS_AGENTS, decideUpgrade, normalizeVersion, shouldRunSession } from '../scripts/nas-targets.mjs'
+import { runStep } from '../scripts/nas-run-step.mjs'
 
 /**
  * NAS 探针的 systemd 单元 —— 锁住几条**踩过才写对**的配置。
@@ -127,9 +128,31 @@ describe('nas-targets(看守表)', () => {
     expect(pi.updateCmd).toContain('--ignore-scripts')
     expect(pi.loginCmd, 'pi 只能 TUI /login 或 pi auth login <provider>').toBeNull()
     expect(byId.get('cline')!.sessionCmd[0]).toBe('cline')
+    // 2026-12-26 NAS 实测:cwd=/ 时 cline 报「/ is not a trusted folder」直接退出;
+    // 探针的会话命令必须带官方指明的环境变量绕过信任提示
+    expect(byId.get('cline')!.sessionEnv).toEqual({ CLINE_TRUST_WORKSPACE: '1' })
     // NAS 实测:omo 5.1.81 没有 run 子命令,print 模式是主命令上的 -p
     expect(byId.get('omo')!.sessionCmd[0]).toBe('omo')
     expect(byId.get('omo')!.sessionCmd[1]).toBe('-p')
+  })
+})
+
+describe('runStep 单条命令环境变量', () => {
+  it('extraEnv 只追加给该条命令,继承 process.env', () => {
+    const r = runStep(
+      [process.execPath, '-e', 'console.log(process.env.CLINE_TRUST_WORKSPACE || "")'],
+      10_000,
+      { CLINE_TRUST_WORKSPACE: '1' }
+    )
+    expect(r.ok).toBe(true)
+    expect(r.out.trim()).toBe('1')
+    // 不传 extraEnv 时看不到别人的覆盖
+    const r2 = runStep(
+      [process.execPath, '-e', 'console.log(process.env.CLINE_TRUST_WORKSPACE || "")'],
+      10_000
+    )
+    expect(r2.ok).toBe(true)
+    expect(r2.out.trim()).toBe('')
   })
 })
 

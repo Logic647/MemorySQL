@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { RawMessage, RawSession } from '../../shared/types'
-import { isWithin } from '../../main/core/safe-path'
+import { isWithin } from '../../main/core/safe-path.ts'
 
 /**
  * Pi 系(pi coding agent 与其 fork:omp / OmO)会话转录。格式按 magpie

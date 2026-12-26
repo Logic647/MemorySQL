@@ -26,7 +26,8 @@
 
 /** @typedef {{ id: string, label: string, updateCmd: string[], versionCmd: string[],
  *              sessionCmd: string[], loginCmd: string[] | null, sshFallback: string,
- *              latestCmd?: string[], updateTimeoutMs?: number, forceUpgradeDays?: number }} NasAgent */
+ *              latestCmd?: string[], updateTimeoutMs?: number, forceUpgradeDays?: number,
+ *              sessionEnv?: Record<string, string> }} NasAgent */
 
 /**
  * 版本字符串归一:取首个 x.y.z。各家 `--version` 的输出前缀五花八门
@@ -210,6 +211,9 @@ export const NAS_AGENTS = [
     versionCmd: ['cline', '--version'],
     // npm README:位置参数 one-shot(yolo 默认,跑完即退)
     sessionCmd: ['cline', 'Reply with exactly: ok'],
+    // / 不是受信任工作目录,不设会直接 exit 1(2026-12-26 NAS 实测;官方错误
+    // 文案就提示设它)。systemd 服务没有 WorkingDirectory,cwd=/。
+    sessionEnv: { CLINE_TRUST_WORKSPACE: '1' },
     loginCmd: ['cline', 'auth', 'cline'],
     sshFallback: 'ssh nas 后运行 cline auth(cline OAuth / API key 二选一)'
   }

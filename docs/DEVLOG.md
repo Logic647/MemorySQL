@@ -4,6 +4,41 @@
 
 ---
 
+## 2026-12-26 · 看板「契约异常」结案(NAS 关机断报 14 天,非契约分叉)+ 探针两处修复(pi 系 checker_error / cline 会话信任)
+
+- **现象**:看板 `ledgerAgreement = mismatch: server=9db0bc1a / probe=4099a8bb`。核对历史：`4099a8bb` = 12-09 版台账
+  (`5ec7020`)，server 与 dev 探针都是 `9db0bc1a`(当前 main = 当前台账)。**不是白盒/黑盒契约分叉** ——
+  NAS 探针源停在 12-11 05:08Z，旧指纹在 `computeSourcesAgreement`「任一非空源不一致即 mismatch」下触发告警。
+- **根因链**:NAS 12-18 23:09 的 `Persistent` 补跑里 `git pull` 3 次失败(当时 DNS/TLS 断) + qoder 的 npm 升级
+  `ETIMEDOUT` 失败；23:34 机器**完全关机**(`systemd-poweroff`，不是挂起)把探针在途中 SIGTERM，从此断报。
+  **WoL 只能唤 S3 挂起，完全关机无效** —— 12-25 用户按电源前，本机与路由器电源插件的 `poweron`(回执只是
+  `sent`)都唤不醒(ARP 一直 `Unreachable`，全网段扫不到 MAC)。12-25 22:58 开机后拉仓库 `73ce6e1 → fbf7ba8`。
+- **12-26 14:08 定时补跑**(开机 persistent 延迟后)上报成功：`ledgerAgreement = match`(server/probe 均
+  `9db0bc1a`)、双源各 25 条、`probeHealth` 双 ok、黑盒 0 漂移；但暴露以下环境与代码问题并已处置：
+  - **NAS 外网到 npmjs 全 ETIMEDOUT** → `npm config set registry https://registry.npmmirror.com`(写 `~/.npmrc`；
+    systemd 服务 HOME=/home/logic 生效)。qoder→1.2.6 / qwencode→0.31.1 / gemini→0.74.1 / kimi→2.11.0 /
+    pi→1.12.0 / omo→5.1.193 秒级完成。
+  - **断电打断 npm install 留下非空临时目录** `@tencent-ai/.codebuddy-code-0q5uPZlc`、
+    `@github/.copilot-1KbHy1kw` → 之后 npm reify 改名 `ENOTEMPTY`(exit 217)永久失败。清到
+    `~/.npm-stale-20261226` 后重装 7s/25s 恢复(`codebuddy 2.192.0`、`copilot 1.0.129`)。
+  - **🔴 pi 系 checker_error(真 bug)**:`src/plugins/_lib/pi-jsonl.ts` 12-20 审查新增的 `isWithin` 值导入漏了
+    `.ts` 扩展名 → NAS 纯 Node strip-types 报 `Cannot find module .../safe-path` → pi/omp/omo 三家
+    `checker_error`(dev 无这三家数据，本机 `upstream:check` 看不到)。修：补 `.ts`；新增
+    `test/check-imports.test.ts` 静态扫描 `upstream/check.ts` 可达的 runtime 相对导入(static/export/dynamic，
+    排除 `import type`/全 type 具名)，缺扩展名即红。
+  - **🔴 cline 最小会话失败(真 bug)**:`/ is not a trusted folder... or set CLINE_TRUST_WORKSPACE=1` ——
+    systemd 服务无 `WorkingDirectory`，cwd=/。修：`NasAgent.sessionEnv`(`cline` 加
+    `{ CLINE_TRUST_WORKSPACE: '1' }`)，`runStep(cmd, ms, extraEnv)` 仅给该命令追加环境；NAS 实测
+    `CLINE_TRUST_WORKSPACE=1 cline "Reply..."` 正常出会话。
+- **验证**:`typecheck` 0；vitest **984 passed / 7 skipped**(92 文件，新增 3 条 + 守卫测试)；NAS 14:17 上报
+  25 条为修复前版本，需下一轮(或手动复跑)确认 pi/omp/omo、codebuddy/copilot、cline 转 🟢。
+- **仍留待**:① gemini 需 `GEMINI_API_KEY`(或重新登录)；② **kimicli 真实数据已迁到
+  `~/.kimi-code/sessions/<wd>/<session>/`(`state.json` + `agents/main/wire.jsonl`，2.11.0)**，台账
+  `localRoots=[".kimi/sessions"]` 与解析器(`context.jsonl`)还是旧布局 → 黑盒报 `absent` 是盲区，待适配；
+  ③ omp 安装器 `curl | sh` 无 pipefail，下载失败时静默返回成功(仍 19.1.0)；④ droid 会话 `exit 143`。
+
+---
+
 ## 2026-12-24 · v0.8.1 发版(修复 0.8.0 升级启动异常 + MCP 端口后台重试)
 
 - **GitHub Release**:https://github.com/Logic647/MemorySQL/releases/tag/v0.8.1 (tag `43078e3`,**20 资产**,mac 双架构 `latest-mac.yml` 合并后 811B、`VERIFY OK`)。
