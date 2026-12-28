@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { RawMessage, RawSession } from '../../shared/types'
+import { isWithin } from '../../main/core/safe-path.ts'
 
 /**
  * Pi 系(pi coding agent 与其 fork:omp / OmO)会话转录。格式按 magpie
@@ -36,34 +37,43 @@ interface PiLine {
   parentSession?: string
   name?: string
   title?: string
+  timestamp?: string | number
+  ts?: string | number
   message?: {
     role?: string
     content?: unknown
-    timestamp?: string
+    timestamp?: string | number
+    ts?: string | number
   }
 }
 
 interface PiPart {
   type?: string
   text?: string
+  thinking?: string
   name?: string
   arguments?: unknown
 }
 
-/** 只认行内显式 "timestamp":"…"(用于 header:fallback 到 mtime 会误判 fork) */
-function explicitTsSec(line: string): number | undefined {
-  const i = line.indexOf('"timestamp":"')
-  if (i < 0) return undefined
-  const rest = line.slice(i + 13)
-  const j = rest.indexOf('"')
-  if (j < 0 || j > 40) return undefined
-  const ms = Date.parse(rest.slice(0, j))
-  return Number.isFinite(ms) ? Math.floor(ms / 1000) : undefined
+function parsePiTimestampSec(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+    return Math.floor(v > 1e11 ? v / 1000 : v)
+  }
+  if (typeof v === 'string' && v.trim()) {
+    const ms = Date.parse(v.trim())
+    if (Number.isFinite(ms) && ms > 0) return Math.floor(ms / 1000)
+  }
+  return undefined
 }
 
-/** 从一行 JSON 提取 ISO timestamp(与 magpie tsAt 同口径:只认 "timestamp":"…") */
-function lineTsSec(line: string, mtimeMs: number): number | undefined {
-  return explicitTsSec(line) ?? (mtimeMs > 0 ? Math.floor(mtimeMs / 1000) : undefined)
+/** 从解析后的 JSON 对象读取显式时间戳(避免字符串搜 `"timestamp":"` 误命中用户正文) */
+function explicitEntryTsSec(entry: PiLine): number | undefined {
+  return (
+    parsePiTimestampSec(entry.timestamp) ??
+    parsePiTimestampSec(entry.message?.timestamp) ??
+    parsePiTimestampSec(entry.ts) ??
+    parsePiTimestampSec(entry.message?.ts)
+  )
 }
 
 function contentToRaw(content: unknown, ts: number | undefined, role: 'user' | 'assistant'): RawMessage[] {
@@ -83,6 +93,13 @@ function contentToRaw(content: unknown, ts: number | undefined, role: 'user' | '
   for (const p of content as PiPart[]) {
     if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
       text += (text ? '\n' : '') + p.text
+    } else if (p.type === 'thinking' || p.type === 'reasoning') {
+      // 思考过程:入库为 thinking(界面折叠;agent 读侧/摘要/FTS 跳过)
+      const think = (typeof p.thinking === 'string' ? p.thinking : typeof p.text === 'string' ? p.text : '').trim()
+      if (think) {
+        flush()
+        out.push({ role: 'thinking', content: think, ts })
+      }
     } else if (p.type === 'toolCall' && typeof p.name === 'string' && p.name) {
       flush()
       out.push({ role: 'tool', toolName: p.name, content: JSON.stringify(p.arguments ?? {}), ts })
@@ -130,17 +147,18 @@ export function parsePiSessionFile(file: string, agentType: string): RawSession 
   for (const line of lines) {
     const t = line.trim()
     if (!t) continue
-    const ts = lineTsSec(t, mtimeMs)
     let entry: PiLine
     try {
       entry = JSON.parse(t) as PiLine
     } catch {
       continue // 半行,下次增量再收
     }
+    const explicitTs = explicitEntryTsSec(entry)
+    const ts = explicitTs ?? (mtimeMs > 0 ? Math.floor(mtimeMs / 1000) : undefined)
     if (!header && entry.type === 'session') {
       header = entry
       headerTs = ts
-      headerHasExplicitTs = explicitTsSec(t) != null
+      headerHasExplicitTs = explicitTs != null
       if (entry.title?.trim()) title = entry.title.trim()
       continue
     }
@@ -196,7 +214,17 @@ export function listPiSessionFiles(roots: string[]): string[] {
       } catch {
         continue
       }
-      out.push(...matches)
+      for (const m of matches) {
+        // globSync 会跟随符号链接:根内一个指向根外的 .jsonl 会被命中并读取。
+        // 只接受仍然位于 roots 内、且自身不是符号链接的普通文件。
+        if (!isWithin(root, m)) continue
+        try {
+          if (fs.lstatSync(m).isSymbolicLink()) continue
+        } catch {
+          continue
+        }
+        out.push(m)
+      }
     }
   }
   return [...new Set(out)]
@@ -224,7 +252,10 @@ export function parseOmpArtifacts(file: string, agentType: string): RawSession[]
     try {
       const s = parsePiSessionFile(path.join(artifactDir, e.name), agentType)
       if (!s) continue
-      out.push({ ...s, isSubagent: true, parentExternalId: parentId })
+      const externalId = s.externalId.startsWith(`${parentId}:`)
+        ? s.externalId
+        : `${parentId}:${s.externalId}`
+      out.push({ ...s, externalId, isSubagent: true, parentExternalId: parentId })
     } catch {
       continue
     }

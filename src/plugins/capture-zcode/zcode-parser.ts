@@ -17,6 +17,8 @@ interface ZcLine {
   request?: { messages?: Array<{ role?: string; content?: unknown }> }
   response?: {
     text?: string
+    /** 模型思考过程(rollout 里与 text/toolCalls 同层) */
+    reasoningText?: string
     toolCalls?: Array<{ toolName?: string; name?: string; input?: unknown; args?: unknown }>
   }
 }
@@ -105,6 +107,10 @@ export function parseZcodeRollout(filePath: string, text: string): RawSession[] 
       }
 
       const resp = line.response
+      // 模型的思考/推理过程 —— 入库为 role:'thinking',界面默认折叠;agent 读侧跳过
+      if (resp?.reasoningText && resp.reasoningText.trim()) {
+        messages.push({ role: 'thinking', content: resp.reasoningText })
+      }
       if (resp?.text && resp.text.trim() && !(resp.text === lastAssistant && lineIdx === lastAssistantLine)) {
         messages.push({ role: 'assistant', content: resp.text })
         lastAssistant = resp.text

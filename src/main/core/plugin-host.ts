@@ -65,12 +65,20 @@ export interface PluginContext {
   readonly db: {
     migrate(migrations: Migration[]): void
     sqlite: Database.Database
+    close?(): void
   }
   readonly settings: {
     get<T>(key: string, defaultValue: T): T
     set(key: string, value: unknown): void
   }
   readonly events: EventBus
+  /**
+   * 本进程是不是无头一次性命令(--scan / --sync / --digest …)。这类命令只 init、不 start
+   * (没有 watcher / MCP 监听),却会与正在运行的 GUI 实例并存 —— 它们**故意绕过**
+   * 单实例锁。事件驱动的后台任务(定时项目总结、记忆整理)必须据此跳过,否则两个
+   * 进程会对同一份数据各跑一遍 LLM。GUI 与单测的假 ctx 没有这个字段(= 不跳过)。
+   */
+  readonly headless?: boolean
   /** register a renderer-callable handler; full channel becomes `<id>:<name>` */
   readonly ipc: {
     handle(name: string, handler: IpcHandler): void
@@ -85,13 +93,19 @@ export interface PluginContext {
   }
   /** filesystem watcher (chokidar wrapper, path-agnostic by design) */
   readonly watcher: {
-    watch(targets: string[], onChange: (changedPath: string) => void, opts?: WatchOptions): UnwatchFn
+    watch(
+      targets: string[],
+      onChange: (changedPath: string) => Promise<void> | void,
+      opts?: WatchOptions
+    ): UnwatchFn
   }
   /** summarizer provider registry — first available provider wins */
   readonly summarizer: {
     registerProvider(provider: SummarizerProvider): void
     /** currently active provider (first registered & available) */
     pickActive(): SummarizerProvider | null
+    /** 全部当前可用的 provider(注册顺序);供调用方在首选失败时逐个降级 */
+    activeProviders?(): SummarizerProvider[]
   }
   /** plugin-to-plugin service locator */
   readonly services: {
@@ -153,7 +167,8 @@ export class PluginHost {
     private readonly env: AppEnv,
     private readonly db: { migrate(pluginId: string, migrations: Migration[]): void; sqlite: Database.Database },
     private readonly settings: SettingsStore,
-    private readonly events: EventBus
+    private readonly events: EventBus,
+    private readonly options: { headless?: boolean } = {}
   ) {}
 
   /** Register built-in plugins; external directory loading arrives in M4. */
@@ -203,12 +218,28 @@ export class PluginHost {
   }
 
   async stopAll(): Promise<void> {
-    const order = this.topoSort().reverse()
-    for (const plugin of order) {
-      await plugin.stop?.()
+    // 与 initAll/startAll 同一份隔离:一个插件 stop 抛错不能把其余插件
+    // (和 watcher 清理)一起带走 —— 无头路径 stopAll 一抛,app.exit(0) 永远
+    // 执行不到,进程就挂在没有窗口的 import:scan 里。
+    try {
+      for (const plugin of this.topoSort().reverse()) {
+        try {
+          await plugin.stop?.()
+        } catch (err) {
+          this.loadErrorLog.push(`${plugin.manifest.id}: stop 失败 — ${String(err)}`)
+          console.error(`[plugin-host] stop failed for ${plugin.manifest.id}:`, err)
+        }
+      }
+    } finally {
+      for (const un of this.unwatchers.splice(0)) {
+        try {
+          un()
+        } catch (err) {
+          console.error('[plugin-host] unwatch failed:', err)
+        }
+      }
+      this.started = false
     }
-    for (const un of this.unwatchers.splice(0)) un()
-    this.started = false
   }
 
   /** Entry point for renderer invokes. Channels are `<pluginId>:<name>`. */
@@ -252,7 +283,11 @@ export class PluginHost {
 
   /** Topologically sort by manifest.requires, skipping disabled plugins
    * (settings key `plugin.<id>.enabled`). Dependents of a disabled plugin
-   * are disabled too (cascading). */
+   * are disabled too (cascading).
+   *
+   * 环不能抛错:一个外部插件写错 `requires` 就 app.exit(1) 等于「一个坏清单
+   * 打不开应用」。与 init/start 的逐插件隔离保持一致 —— 环上的插件记一条
+   * load error 后跳过,其余插件照常启动。 */
   private topoSort(): MemorySQLPlugin[] {
     this.skipped = []
     const byId = new Map(this.plugins.map((p) => [p.manifest.id, p]))
@@ -265,10 +300,20 @@ export class PluginHost {
     const visited = new Set<string>()
     const skippedIds = new Set<string>()
     const visiting = new Set<string>()
+    const cycleIds = new Set<string>()
     const order: MemorySQLPlugin[] = []
 
     const visit = (id: string): void => {
-      if (visiting.has(id)) throw new Error(`Circular plugin dependency at: ${id}`)
+      if (cycleIds.has(id)) return
+      if (visiting.has(id)) {
+        cycleIds.add(id)
+        const msg = `${id}: 依赖成环,已跳过该插件(检查 manifest.requires)`
+        if (!this.loadErrorLog.includes(msg)) {
+          this.loadErrorLog.push(msg)
+          console.error(`[plugin-host] ${msg}`)
+        }
+        return
+      }
       if (visited.has(id)) return
       visiting.add(id)
       const plugin = byId.get(id)
@@ -282,7 +327,7 @@ export class PluginHost {
       }
       for (const dep of plugin.manifest.requires ?? []) visit(dep)
       const unmet = (plugin.manifest.requires ?? []).filter(
-        (dep) => skippedIds.has(dep)
+        (dep) => skippedIds.has(dep) || cycleIds.has(dep)
       )
       visiting.delete(id)
       visited.add(id)
@@ -317,13 +362,15 @@ export class PluginHost {
       env: this.env,
       db: {
         migrate: (migrations) => this.db.migrate(id, migrations),
-        sqlite: this.db.sqlite
+        sqlite: this.db.sqlite,
+        close: () => this.db.sqlite.close()
       },
       settings: {
         get: <T,>(key: string, defaultValue: T) => this.settings.get(`${id}:${key}`, defaultValue),
         set: (key, value) => this.settings.set(`${id}:${key}`, value)
       },
       events: this.events,
+      headless: this.options.headless === true,
       ipc: {
         handle: (name, handler) => {
           const channel = `${id}:${name}`
@@ -359,8 +406,10 @@ export class PluginHost {
           let timer: NodeJS.Timeout | null = null
           let pending = new Set<string>()
           const w = chokidar.watch(targets, {
-            ignoreInitial: opts?.ignoreInitial ?? true
+            ignoreInitial: opts?.ignoreInitial ?? true,
+            ignorePermissionErrors: true
           })
+          w.on('error', (err) => log.warn('watcher error:', err))
           const notify = (p: string): void => {
             // chokidar fires file events on 'add'/'change'; directories come as
             // 'addDir' which we don't subscribe to, but filter defensively.
@@ -371,7 +420,15 @@ export class PluginHost {
             timer = setTimeout(() => {
               const paths = [...pending]
               pending = new Set()
-              for (const path of paths) onChange(path)
+              for (const p of paths) {
+                try {
+                  Promise.resolve(onChange(p)).catch((err) =>
+                    log.warn('watcher handler failed:', err)
+                  )
+                } catch (err) {
+                  log.warn('watcher handler failed:', err)
+                }
+              }
             }, debounceMs)
           }
           w.on('add', notify).on('change', notify).on('unlink', notify)
@@ -388,7 +445,8 @@ export class PluginHost {
         registerProvider: (provider) => {
           this.summarizers.push(provider)
         },
-        pickActive: () => this.summarizers.find((p) => p.available()) ?? null
+        pickActive: () => this.summarizers.find((p) => p.available()) ?? null,
+        activeProviders: () => this.summarizers.filter((p) => p.available())
       },
       services: {
         provide: <T,>(name: string, service: T) => {

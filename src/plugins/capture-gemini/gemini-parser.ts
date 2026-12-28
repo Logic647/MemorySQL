@@ -66,7 +66,16 @@ export function findGeminiFiles(root: string): string[] {
     for (const e of entries) {
       const full = path.join(dir, e.name)
       if (e.isDirectory()) {
-        if (e.name === '.lock' || e.name === 'tmp_install') continue
+        // ~/.gemini/antigravity* 与 ~/.gemini/config 属于 Google Antigravity,避免混扫抢占采样名额
+        if (
+          e.name === '.lock' ||
+          e.name === 'tmp_install' ||
+          e.name === 'antigravity' ||
+          e.name === 'antigravity-cli' ||
+          e.name === 'config'
+        ) {
+          continue
+        }
         walk(full, depth + 1)
       } else if (e.isFile() && /\.json$/i.test(e.name)) {
         out.push(full)

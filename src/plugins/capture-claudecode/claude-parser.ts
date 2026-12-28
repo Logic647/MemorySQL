@@ -44,7 +44,7 @@ function contentToMessages(role: 'user' | 'assistant', content: unknown, ts?: nu
     return out
   }
   if (!Array.isArray(content)) return out
-  for (const part of content as Array<{ type?: string; text?: string; name?: string; input?: unknown }>) {
+  for (const part of content as Array<{ type?: string; text?: string; thinking?: string; name?: string; input?: unknown }>) {
     // 'text' = Claude 系;'input_text'/'output_text' = CodeBuddy ≥2.x(OpenAI Responses 风格)
     if (
       (part.type === 'text' || part.type === 'input_text' || part.type === 'output_text') &&
@@ -52,6 +52,9 @@ function contentToMessages(role: 'user' | 'assistant', content: unknown, ts?: nu
       part.text.trim()
     ) {
       out.push({ role, content: part.text, ts })
+    } else if (part.type === 'thinking' && typeof part.thinking === 'string' && part.thinking.trim()) {
+      // 扩展思考块:入库为 thinking(界面默认折叠;agent 读侧/摘要/FTS 跳过)
+      out.push({ role: 'thinking', content: part.thinking, ts })
     } else if (part.type === 'tool_use' && typeof part.name === 'string') {
       out.push({
         role: 'tool',

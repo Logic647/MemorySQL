@@ -394,13 +394,14 @@ describe('parseKimiContext', () => {
     'broken line'
   ].join('\n')
 
-  it('extracts user/assistant text and tool calls, skipping metadata roles', () => {
+  it('extracts user/assistant text, thinking and tool calls, skipping metadata roles', () => {
     const messages = parseKimiContext(sample)
-    expect(messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool'])
+    expect(messages.map((m) => m.role)).toEqual(['user', 'thinking', 'assistant', 'tool'])
     expect(messages[0].content).toBe('你好')
-    expect(messages[1].content).toBe('你好!')
-    expect(messages[2].toolName).toBe('run_cmd')
-    expect(messages[2].content).toContain('ls')
+    expect(messages[1].content).toBe('内心独白')
+    expect(messages[2].content).toBe('你好!')
+    expect(messages[3].toolName).toBe('run_cmd')
+    expect(messages[3].content).toContain('ls')
   })
 })
 

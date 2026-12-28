@@ -73,4 +73,15 @@ describe('MCP 协议层:主动调用的引导', () => {
       expect(prefixed, `${rel}: 声明了 ${declared} 个 memory_* 工具,但只有 ${prefixed} 个带【何时调用】`).toBe(declared)
     }
   })
+
+  it('写明子代理/辅助对话会话不在默认清单里但按编号读得到(清单里没有 ≠ 不存在)', () => {
+    expect(MEMORYSQL_INSTRUCTIONS).toContain('清单里没有 ≠ 不存在')
+    expect(MEMORYSQL_INSTRUCTIONS).toContain('memory_get_session({ id })')
+    // 两个工具自己的描述也要说,忽略 instructions 的客户端只看得到描述
+    const list = tools.find((t) => t.name === 'memory_list_sessions')!
+    const get = tools.find((t) => t.name === 'memory_get_session')!
+    expect(list.description).toContain('includeSubagents:true')
+    expect(list.description).toContain('清单里没有 ≠ 不存在')
+    expect(get.description).toContain('子代理/辅助对话会话')
+  })
 })

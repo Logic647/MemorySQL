@@ -34,6 +34,7 @@ export const BUILTIN_PLUGIN_IDS = [
   'capture-deveco',
   'capture-mimocode',
   'capture-copilot',
+  'capture-antigravity',
   'capture-watcher',
   'import-chat',
   'mcp-server',

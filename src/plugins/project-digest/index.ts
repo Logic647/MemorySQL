@@ -1,6 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
+import { redact } from '../../main/core/redact'
+import { isHarnessNoiseUserMessage } from '../../shared/harness-noise'
+import {
+  describeProjectMatch,
+  matchProjects,
+  type ProjectCandidate
+} from '../../shared/project-match'
 import { DIGEST_MIGRATIONS } from './migrations'
 import {
   buildDigestMd,
@@ -31,6 +38,15 @@ import {
  * 不可用 → 规则式本地总结(零外发)。手动触发(立即总结按钮 / --digest CLI)
  * 视为显式用户意图,不受开关拦截。
  */
+const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
+
+export function safeVaultFileStem(name: string): string {
+  const stem = name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 60).replace(/[. ]+$/, '') || 'project'
+  return WIN_RESERVED.test(stem) ? `_${stem}` : stem
+}
+
+const cleanups = new Set<() => void>()
+
 const plugin: MemorySQLPlugin = {
   manifest: {
     id: 'project-digest',
@@ -42,6 +58,16 @@ const plugin: MemorySQLPlugin = {
   init(ctx) {
     ctx.db.migrate(DIGEST_MIGRATIONS)
     const sqlite = ctx.db.sqlite
+    // 上次进程退出/崩溃遗留的 running 状态重置回 idle
+    sqlite.prepare("UPDATE project_digest_state SET status = 'idle' WHERE status = 'running'").run()
+    let stopped = false
+    const deviceId = (() => {
+      try {
+        return ctx.services.use<{ get(): string }>('device-id').get()
+      } catch {
+        return 'local'
+      }
+    })()
     const enabled = (): boolean => ctx.settings.get<boolean>('enabled', false)
     const quietMinutes = (): number => Math.max(1, Number(ctx.settings.get<number>('quietMinutes', 30)) || 30)
 
@@ -49,18 +75,19 @@ const plugin: MemorySQLPlugin = {
     const stmtProject = sqlite.prepare('SELECT id, name FROM projects WHERE id = ? AND deleted = 0')
     const stmtState = sqlite.prepare('SELECT * FROM project_digest_state WHERE project_id = ?')
     const stmtUpsertState = sqlite.prepare(`
-      INSERT INTO project_digest_state (project_id, status, last_digest_at, last_covered_ts, last_error, updated_at)
-      VALUES (@project_id, @status, @last_digest_at, @last_covered_ts, @last_error, @updated_at)
+      INSERT INTO project_digest_state (project_id, status, last_digest_at, last_covered_ts, last_covered_id, last_error, updated_at)
+      VALUES (@project_id, @status, @last_digest_at, @last_covered_ts, @last_covered_id, @last_error, @updated_at)
       ON CONFLICT(project_id) DO UPDATE SET
         status = excluded.status,
         last_digest_at = COALESCE(excluded.last_digest_at, project_digest_state.last_digest_at),
         last_covered_ts = COALESCE(excluded.last_covered_ts, project_digest_state.last_covered_ts),
+        last_covered_id = COALESCE(excluded.last_covered_id, project_digest_state.last_covered_id),
         last_error = excluded.last_error,
         updated_at = excluded.updated_at
     `)
     const stmtLatestDigest = sqlite.prepare(`
       SELECT * FROM project_digests WHERE project_id = ? AND deleted = 0
-      ORDER BY created_at DESC LIMIT 1
+      ORDER BY created_at DESC, id DESC LIMIT 1
     `)
     /** 该项目历史上已覆盖的会话总数(用于选详略档位:必须按累计规模,不能按本批)。 */
     const stmtCoveredCount = sqlite.prepare(`
@@ -72,7 +99,7 @@ const plugin: MemorySQLPlugin = {
         (project_id, period_start, period_end, summary, recent, per_session, todos, decisions, model, sessions_covered,
          created_at, updated_at, device_id)
       VALUES (@project_id, @period_start, @period_end, @summary, @recent, @per_session, @todos, @decisions, @model, @sessions_covered,
-              @created_at, @updated_at, 'local')
+              @created_at, @updated_at, @device_id)
     `)
     // 会话素材的公共 SELECT。两条时间约束:
     //   > coveredBefore  —— 只看上次总结之后的部分
@@ -83,79 +110,119 @@ const plugin: MemorySQLPlugin = {
       SELECT s.id, s.agent_type AS agentType, s.title, s.summary,
              s.message_count AS messageCount, s.tool_call_count AS toolCallCount,
              COALESCE(s.last_message_at, s.started_at) AS ts,
-             (SELECT m.content FROM session_messages m WHERE m.session_id = s.id AND m.role = 'user' ORDER BY m.seq LIMIT 1) AS firstUser,
-             (SELECT m.content FROM session_messages m WHERE m.session_id = s.id AND m.role = 'assistant' ORDER BY m.seq DESC LIMIT 1) AS lastAssistant
+             (SELECT m.content FROM session_messages m WHERE m.session_id = s.id AND m.role = 'user' AND m.deleted = 0 ORDER BY m.seq LIMIT 1) AS firstUser,
+             (SELECT m.content FROM session_messages m WHERE m.session_id = s.id AND m.role = 'assistant' AND m.deleted = 0 ORDER BY m.seq DESC LIMIT 1) AS lastAssistant
       FROM sessions s
       WHERE s.deleted = 0 AND s.project_id = ?
         -- 子代理会话不进总结素材:它们是父会话的内部过程,数量和体量都会
         -- 把真正的项目进展挤掉(真机 100 条 zcode 里 37 条是子代理)
         AND s.is_subagent = 0
         AND COALESCE(s.last_message_at, s.started_at) IS NOT NULL
-        AND COALESCE(s.last_message_at, s.started_at) > ?
+        -- 水位比较带 id 兜底:ts 是秒级,同一秒的多个会话不能因为 LIMIT 截断
+        -- 而永远落在水位之外(只写 > 会让它们既不进下一批、也不计「未覆盖」)
+        AND (COALESCE(s.last_message_at, s.started_at) > ?
+             OR (COALESCE(s.last_message_at, s.started_at) = ? AND s.id > ?))
         AND COALESCE(s.last_message_at, s.started_at) <= ?
     `
     const stmtSessions = sqlite.prepare(
-      `${SESSION_SELECT} ORDER BY ts ASC LIMIT ${DIGEST_MAX_SESSIONS_PER_RUN}`
+      `${SESSION_SELECT} ORDER BY ts ASC, s.id ASC LIMIT ${DIGEST_MAX_SESSIONS_PER_RUN}`
     )
     // 同一轮触发里已经消化过的会话不再回读(即使期间又追加了新消息)——
     // 多轮循环只负责「消化更多不同会话」,不追着活会话跑。
     const stmtSessionsExcluding = new Map<number, { all: (...params: unknown[]) => unknown[] }>()
+    // 首条 user 是 harness 注入(# Environment 等,见 shared/harness-noise.ts)时,
+    // 往后多看几条找真实输入;全噪声就留空 —— 「用户: # Environment…」比缺失更误导
+    const stmtFirstUserCandidates = sqlite.prepare(
+      'SELECT content FROM session_messages WHERE session_id = ? AND role = ? AND deleted = 0 ORDER BY seq LIMIT 12'
+    )
+    const fixFirstUser = (sessions: DigestSessionInput[]): void => {
+      for (const s of sessions) {
+        if (s.firstUser && !isHarnessNoiseUserMessage(s.firstUser)) continue
+        const cands = stmtFirstUserCandidates.all(s.id, 'user') as Array<{ content: string }>
+        const hit = cands.find((c) => !isHarnessNoiseUserMessage(c.content))
+        s.firstUser = hit?.content ?? null
+      }
+    }
     const loadSessions = (
       projectId: number,
       coveredBefore: number,
+      coveredBeforeId: number,
       cutoffSec: number,
       exclude: number[]
     ): DigestSessionInput[] => {
       if (exclude.length === 0) {
-        return stmtSessions.all(projectId, coveredBefore, cutoffSec) as DigestSessionInput[]
+        const rows = stmtSessions.all(projectId, coveredBefore, coveredBefore, coveredBeforeId, cutoffSec) as DigestSessionInput[]
+        fixFirstUser(rows)
+        return rows
       }
       let stmt = stmtSessionsExcluding.get(exclude.length)
       if (!stmt) {
         stmt = sqlite.prepare(
-          `${SESSION_SELECT} AND s.id NOT IN (${exclude.map(() => '?').join(',')}) ORDER BY ts ASC LIMIT ${DIGEST_MAX_SESSIONS_PER_RUN}`
+          `${SESSION_SELECT} AND s.id NOT IN (${exclude.map(() => '?').join(',')}) ORDER BY ts ASC, s.id ASC LIMIT ${DIGEST_MAX_SESSIONS_PER_RUN}`
         ) as unknown as { all: (...params: unknown[]) => unknown[] }
         stmtSessionsExcluding.set(exclude.length, stmt)
       }
-      return stmt.all(projectId, coveredBefore, cutoffSec, ...exclude) as DigestSessionInput[]
+      const rows = stmt.all(projectId, coveredBefore, coveredBefore, coveredBeforeId, cutoffSec, ...exclude) as DigestSessionInput[]
+      fixFirstUser(rows)
+      return rows
     }
-    const stmtPendingProgress = sqlite.prepare(`
-      SELECT content FROM memories
-      WHERE status = 'candidate' AND deleted = 0 AND source LIKE 'agent:mcp:log_progress%'
-        -- 只取本项目的收工汇报:未匹配项目的汇报是 scope=global,混进来会把
-        -- 别的项目/无主项目的进度写进本项目总结(与 devlog 同口径)
-        AND project_id = ?
-      ORDER BY updated_at DESC LIMIT 8
-    `)
-    const stmtInsertCandidate = sqlite.prepare(`
-      INSERT INTO memories (kind, content, source, updated_at, device_id, status, project_id, scope)
-      VALUES (?, ?, ?, ?, 'local', 'candidate', ?, 'project')
-    `)
+    const hasHandoffs = Boolean(
+      sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_handoffs'").get()
+    )
+    const hasMemTier = (sqlite.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).some(
+      (c) => c.name === 'tier'
+    )
+    const stmtPendingProgress = hasHandoffs
+      ? sqlite.prepare(`
+          SELECT ('[交接] 完成: ' || done
+                  || CASE WHEN next_steps IS NOT NULL AND next_steps != '' THEN ' | 下一步: ' || next_steps ELSE '' END
+                  || CASE WHEN blockers IS NOT NULL AND blockers != '' THEN ' | 问题: ' || blockers ELSE '' END) AS content
+          FROM project_handoffs
+          WHERE deleted = 0 AND project_id = ? AND created_at >= ?
+          ORDER BY created_at DESC, id DESC LIMIT 8
+        `)
+      : sqlite.prepare(`
+          SELECT content FROM memories
+          WHERE status = 'candidate' AND deleted = 0 AND source LIKE 'agent:mcp:log_progress%'
+            AND project_id = ?
+          ORDER BY updated_at DESC LIMIT 8
+        `)
+    const stmtInsertCandidate = hasMemTier
+      ? sqlite.prepare(`
+          INSERT INTO memories (kind, content, source, updated_at, device_id, status, tier, project_id, scope)
+          VALUES (?, ?, ?, ?, ?, 'active', 'recall', ?, 'project')
+        `)
+      : sqlite.prepare(`
+          INSERT INTO memories (kind, content, source, updated_at, device_id, status, project_id, scope)
+          VALUES (?, ?, ?, ?, ?, 'candidate', ?, 'project')
+        `)
     const stmtCandidateDup = sqlite.prepare(
-      `SELECT 1 FROM memories WHERE deleted = 0 AND source = ? AND content = ?`
+      `SELECT 1 FROM memories WHERE deleted = 0 AND status != 'retired' AND project_id = ? AND content = ?`
     )
     const stmtProjectsWithSessions = sqlite.prepare(`
       SELECT p.id FROM projects p
-      WHERE p.deleted = 0 AND EXISTS (SELECT 1 FROM sessions s WHERE s.deleted = 0 AND s.project_id = p.id)
+      WHERE p.deleted = 0 AND EXISTS (
+        SELECT 1 FROM sessions s WHERE s.deleted = 0 AND s.is_subagent = 0 AND s.project_id = p.id
+      )
     `)
     const stmtActiveProject = sqlite.prepare(`
       SELECT p.id, p.name FROM projects p
-      JOIN sessions s ON s.project_id = p.id AND s.deleted = 0
+      JOIN sessions s ON s.project_id = p.id AND s.deleted = 0 AND s.is_subagent = 0
       WHERE p.deleted = 0
       ORDER BY COALESCE(s.last_message_at, s.started_at) DESC LIMIT 1
     `)
-    // 名字优先、路径兜底 —— 与 core-schema 的 findProjectsByKeyword 同口径。
-    // 只用 name OR path 会把同目录下的无关项目一起并进来(实测关键词「桌面」
-    // 命中 24 个项目,它们只是都放在 H:\桌面\ 下)。
-    const stmtProjectsByName = sqlite.prepare(`
-      SELECT p.id, p.name FROM projects p
-      WHERE p.deleted = 0 AND p.name LIKE ?
-      ORDER BY p.updated_at DESC
-    `)
-    const stmtProjectsByPath = sqlite.prepare(`
-      SELECT p.id, p.name FROM projects p
-      WHERE p.deleted = 0 AND p.path LIKE ?
-      ORDER BY p.updated_at DESC
-    `)
+    // 项目解析口径与 core-schema 完全一致(shared/project-match.ts):
+    // 精确同名合并 → 路径段匹配 → 子串兜底只取最近活跃的一个。
+    // 2026-11-23 #574:子串曾把 new-chat 与 new-chat-7 合并,agent 因此串项目。
+    const stmtAllProjects = sqlite.prepare(
+      `SELECT p.id, p.name, p.path,
+              MAX(p.updated_at, COALESCE((
+                SELECT MAX(COALESCE(s.last_message_at, s.started_at) * 1000)
+                FROM sessions s
+                WHERE s.project_id = p.id AND s.deleted = 0 AND s.is_subagent = 0
+              ), 0)) AS activity
+         FROM projects p WHERE p.deleted = 0`
+    )
 
     // ---- llm-refine(懒取:summarizer-llm 被停用时消化成规则模式,不炸) ---
     interface RefineService {
@@ -173,29 +240,42 @@ const plugin: MemorySQLPlugin = {
 
     // ---- 运行核心 ----------------------------------------------------------
     const running = new Set<number>()
+    const queued = new Map<number, boolean>()
     const notify = (projectId: number): void => {
       ctx.events.emit('digest:changed', { projectId })
     }
 
     const setState = (
       projectId: number,
-      patch: { status: string; last_digest_at?: number | null; last_covered_ts?: number | null; last_error?: string | null }
+      patch: {
+        status: string
+        last_digest_at?: number | null
+        last_covered_ts?: number | null
+        last_covered_id?: number | null
+        last_error?: string | null
+      }
     ): void => {
+      if (!sqlite.open) return
       stmtUpsertState.run({
         project_id: projectId,
         status: patch.status,
         last_digest_at: patch.last_digest_at ?? null,
         last_covered_ts: patch.last_covered_ts ?? null,
+        last_covered_id: patch.last_covered_id ?? null,
         last_error: patch.last_error ?? null,
         updated_at: Date.now()
       })
     }
 
     const writeVaultMd = (projectName: string, result: DigestResult, meta: Parameters<typeof buildDigestMd>[1]): void => {
-      const safe = projectName.replace(/[\\/:*?"<>|\n\r]/g, '_').slice(0, 60) || 'project'
-      const dir = path.join(ctx.env.vaultDir, 'digest')
-      fs.mkdirSync(dir, { recursive: true })
-      fs.writeFileSync(path.join(dir, `${safe}.md`), buildDigestMd(result, meta), 'utf-8')
+      try {
+        const safe = safeVaultFileStem(projectName)
+        const dir = path.join(ctx.env.vaultDir, 'digest')
+        fs.mkdirSync(dir, { recursive: true })
+        fs.writeFileSync(path.join(dir, `${safe}.md`), buildDigestMd(result, meta), 'utf-8')
+      } catch (err) {
+        ctx.log.warn('failed to write digest vault markdown:', err)
+      }
     }
 
     const runDigest = async (
@@ -220,17 +300,21 @@ const plugin: MemorySQLPlugin = {
         let llmBroken = false
         let rounds = 0
         let lastDigestId = 0
+        let lastCreatedAt =
+          (stmtLatestDigest.get(projectId) as { created_at?: number } | undefined)?.created_at ?? 0
         let recentCarry = ''
         const processed = new Set<number>()
         // 自动总结只消化「安静了至少 quietMinutes」的会话;手动触发给 2 分钟宽限,
         // 避免把用户正在说话的那一场也总结进去(它也还会继续变)。
         const cutoffSec = digestCutoffSec({ manual: opts.manual, quietMinutes: quietMinutes() })
         for (; rounds < DIGEST_MAX_ROUNDS_PER_TRIGGER; rounds++) {
+          if (stopped || !sqlite.open) break
           const state = stmtState.get(projectId) as
-            | { last_digest_at: number | null; last_covered_ts: number | null }
+            | { last_digest_at: number | null; last_covered_ts: number | null; last_covered_id: number | null }
             | undefined
           const coveredBefore = state?.last_covered_ts ?? 0
-          const sessions = loadSessions(projectId, coveredBefore, cutoffSec, [...processed])
+          const coveredBeforeId = state?.last_covered_id ?? 0
+          const sessions = loadSessions(projectId, coveredBefore, coveredBeforeId, cutoffSec, [...processed])
           if (sessions.length === 0) break
           for (const s of sessions) processed.add(s.id)
           const prevRow = stmtLatestDigest.get(projectId) as
@@ -276,16 +360,22 @@ const plugin: MemorySQLPlugin = {
               llmError = `LLM 调用失败: ${String(err instanceof Error ? err.message : err)}`
             }
           }
+          if (stopped || !sqlite.open) break
           if (!result) {
+            const progressRows = hasHandoffs
+              ? (stmtPendingProgress.all(projectId, Date.now() - 7 * 86_400_000) as Array<{ content: string }>)
+              : (stmtPendingProgress.all(projectId) as Array<{ content: string }>)
             result = buildRulesDigest(
               project.name,
               sessions,
               prev,
-              (stmtPendingProgress.all(projectId) as Array<{ content: string }>).map((r) => r.content)
+              progressRows.map((r) => r.content),
+              llmBroken ? 'fallback' : 'unconfigured'
             )
           }
 
-          const now = Date.now()
+          const now = Math.max(Date.now(), lastCreatedAt + 1)
+          lastCreatedAt = now
           const periodStart = coveredBefore > 0 ? coveredBefore : sessions[0].ts
           const periodEnd = sessions[sessions.length - 1].ts
           // 一次触发可能连续消化多轮;最新一行应保留最近几轮的「最近进展」,
@@ -306,30 +396,35 @@ const plugin: MemorySQLPlugin = {
             model,
             sessions_covered: sessions.length,
             created_at: now,
-            updated_at: now
+            updated_at: now,
+            device_id: deviceId
           })
           lastDigestId = Number(inserted.lastInsertRowid)
-          // 候选记忆:同源同内容去重后进入现有「候选 → 用户确认」链路
+          // 总结附带的经验条目直接进入 L2 按需经验库(tier='recall',可搜但不抢核心首屏)
           const source = `project-digest:${projectId}`
           for (const c of result.candidates) {
-            const content = c.content.trim()
-            if (!content || stmtCandidateDup.get(source, content)) continue
-            const kind = ['fact', 'preference', 'decision'].includes(c.kind) ? c.kind : 'fact'
-            stmtInsertCandidate.run(kind, content.slice(0, 1000), source, now, projectId)
+            const content = redact(c.content.trim().slice(0, 1000))
+            if (!content || stmtCandidateDup.get(projectId, content)) continue
+            const kind = ['fact', 'preference', 'decision', 'pitfall'].includes(c.kind) ? c.kind : 'fact'
+            stmtInsertCandidate.run(kind, content, source, now, deviceId, projectId)
           }
           // 每轮推进水位(而非只在整个触发结束):中途失败/退出也已消化完的部分不重复处理
           setState(projectId, {
             status: 'idle',
             last_digest_at: now,
             last_covered_ts: periodEnd,
+            // 与 ts 一起记批末的会话 id:同秒的其余会话下一轮靠它继续被选中
+            last_covered_id: sessions[sessions.length - 1].id,
             last_error: llmError
           })
-          writeVaultMd(project.name, result, {
+          // 文件要与库里的行一致:recent 是**累积**的、覆盖条数是本触发累计,
+          // 只传最后一轮的 result 会让 vault 里的「最近进展」只剩最后 20 条。
+          writeVaultMd(project.name, { ...result, recent: recentCarry }, {
             projectName: project.name,
             periodStart,
             periodEnd,
             model,
-            sessionsCovered: sessions.length,
+            sessionsCovered: coveredTotal + sessions.length,
             generatedAt: new Date(now)
           })
           coveredTotal += sessions.length
@@ -370,43 +465,97 @@ const plugin: MemorySQLPlugin = {
       }
     }
 
-    // 串行队列:一次只总结一个项目,防并发把 LLM 配额和库写打满
+    // 串行队列:一次只总结一个项目,防并发把 LLM 配额和库写打满;
+    // queued 防止连续点击把同一项目重复排进队列。
     let chain: Promise<unknown> = Promise.resolve()
-    const enqueue = (projectId: number, opts: { manual?: boolean } = {}): void => {
-      chain = chain.then(() => runDigest(projectId, opts)).catch(() => {})
+    const enqueue = (projectId: number, opts: { manual?: boolean } = {}): boolean => {
+      if (stopped || running.has(projectId)) return false
+      if (queued.has(projectId)) {
+        if (opts.manual) queued.set(projectId, true)
+        return false
+      }
+      queued.set(projectId, opts.manual === true)
+      chain = chain
+        .then(async () => {
+          const manual = queued.get(projectId) ?? false
+          queued.delete(projectId)
+          if (stopped || !sqlite.open) return
+          await runDigest(projectId, { manual })
+        })
+        .catch(() => {})
+      return true
     }
 
     // ---- 自动触发:安静期防抖(监听常挂,开火时才检查开关 —— 开关即时生效) --
+    /**
+     * 安静期的起算点是**会话最后一条消息**,不是入库事件时刻。
+     *
+     * 2026-11-23 实测:13:20/13:31 就安静下来的会话,批量入库到 13:41 才落地,
+     * 按「入库时刻 + quietMinutes」排的闹钟在 15:42 才响 —— 恰好用户 15:43
+     * 重新开口,观感就是「刚开始说话 / 刚入库就总结」。另外定时器会被同项目
+     * 任何一次入库事件重置,子代理会话也在其中,实际触发时刻完全不可预测。
+     *
+     * 现在:按「项目内非子代理会话的最后活动 + quietMinutes」定点;到点再查一次,
+     * 期间用户又开口就顺延 —— 总结只会在项目真正安静满 quietMinutes 后跑。
+     */
+    const stmtProjectLastActivity = sqlite.prepare(
+      `SELECT MAX(COALESCE(last_message_at, started_at)) AS t FROM sessions
+        WHERE deleted = 0 AND project_id = ? AND is_subagent = 0`
+    )
+    const projectLastActivity = (projectId: number): number | null =>
+      (stmtProjectLastActivity.get(projectId) as { t: number | null } | undefined)?.t ?? null
+
     const quietTimers = new Map<number, NodeJS.Timeout>()
+    const scheduleAfterQuiet = (projectId: number): void => {
+      if (stopped || !sqlite.open) return
+      const prev = quietTimers.get(projectId)
+      if (prev) clearTimeout(prev)
+      quietTimers.delete(projectId)
+      const last = projectLastActivity(projectId)
+      if (last == null) return // 没有可总结的会话
+      const now = Date.now()
+      // 已安静满期 → 5 秒后跑(合并同一批入库事件);否则等到「最后消息 + 安静期」
+      const fireAt = Math.max(last * 1000 + quietMinutes() * 60_000, now + 5_000)
+      const t = setTimeout(() => {
+        quietTimers.delete(projectId)
+        if (stopped || !sqlite.open || !enabled()) return
+        // 到点复核:等待期间又聊起来了,把闹钟顺延到新的安静期,不在用户说话时插队
+        const latest = projectLastActivity(projectId)
+        if (latest != null && latest * 1000 + quietMinutes() * 60_000 > Date.now()) {
+          scheduleAfterQuiet(projectId)
+          return
+        }
+        enqueue(projectId)
+      }, fireAt - now)
+      t.unref?.()
+      quietTimers.set(projectId, t)
+    }
+
     ctx.events.on('ingest:result', (...args: unknown[]) => {
-      if (!enabled()) return
+      // 无头命令与 GUI 并存时不排定时总结(见 PluginContext.headless)
+      if (ctx.headless || !enabled()) return
       const sessionIds = (args[0] as number[] | undefined) ?? []
       if (sessionIds.length === 0) return
       const ph = sessionIds.map(() => '?').join(',')
+      // 子代理会话是父会话的内部过程:不该单独给项目排总结(也不该重置闹钟)
       const ids = (
         sqlite
           .prepare(
-            `SELECT DISTINCT project_id FROM sessions WHERE id IN (${ph}) AND project_id IS NOT NULL`
+            `SELECT DISTINCT project_id FROM sessions
+              WHERE id IN (${ph}) AND project_id IS NOT NULL AND is_subagent = 0`
           )
           .all(...sessionIds) as Array<{ project_id: number }>
       ).map((r) => r.project_id)
-      for (const pid of ids) {
-        const prev = quietTimers.get(pid)
-        if (prev) clearTimeout(prev)
-        const t = setTimeout(() => {
-          quietTimers.delete(pid)
-          if (enabled()) enqueue(pid)
-        }, quietMinutes() * 60_000)
-        t.unref?.()
-        quietTimers.set(pid, t)
-      }
+      for (const pid of ids) scheduleAfterQuiet(pid)
     })
 
     // 启动补跑:应用常关着会错过安静期;3 分钟后把「有未覆盖会话且 >24h 没总结」的补上。
     // 只数「已安静 quietMinutes 的会话」——刚开的对话不算未覆盖,否则一启动就把
     // 用户正在聊的会话拉进总结。
-    const catchup = setTimeout(() => {
-      if (!enabled()) return
+    let catchupTimer: NodeJS.Timeout | null = setTimeout(() => {
+      catchupTimer = null
+      // 无头命令跑得再久(--digest 要等 LLM)也不在第二个进程里补跑
+      if (stopped || !sqlite.open || ctx.headless || !enabled()) return
       const now = Date.now()
       const cutoffSec = digestCutoffSec({ quietMinutes: quietMinutes(), now })
       for (const { id } of stmtProjectsWithSessions.all() as Array<{ id: number }>) {
@@ -422,22 +571,38 @@ const plugin: MemorySQLPlugin = {
             .get(id, cutoffSec) as { n: number }
         ).n
         if (hot > 0) continue
-        const state = stmtState.get(id) as { last_digest_at: number | null; last_covered_ts: number | null } | undefined
+        const state = stmtState.get(id) as
+          | { last_digest_at: number | null; last_covered_ts: number | null; last_covered_id: number | null }
+          | undefined
+        const coveredBefore = state?.last_covered_ts ?? 0
+        const coveredBeforeId = state?.last_covered_id ?? 0
         const uncovered = (
           sqlite
             .prepare(
               `SELECT COUNT(*) AS n FROM sessions WHERE deleted = 0 AND project_id = ?
                  AND is_subagent = 0
                  AND COALESCE(last_message_at, started_at) IS NOT NULL
-                 AND COALESCE(last_message_at, started_at) > ?
+                 AND (COALESCE(last_message_at, started_at) > ?
+                      OR (COALESCE(last_message_at, started_at) = ? AND id > ?))
                  AND COALESCE(last_message_at, started_at) <= ?`
             )
-            .get(id, state?.last_covered_ts ?? 0, cutoffSec) as { n: number }
+            .get(id, coveredBefore, coveredBefore, coveredBeforeId, cutoffSec) as { n: number }
         ).n
         if (shouldRunCatchup(state, uncovered, now)) enqueue(id)
       }
     }, 3 * 60_000)
-    catchup.unref?.()
+    catchupTimer.unref?.()
+
+    cleanups.add(() => {
+      stopped = true
+      queued.clear()
+      if (catchupTimer) {
+        clearTimeout(catchupTimer)
+        catchupTimer = null
+      }
+      for (const t of quietTimers.values()) clearTimeout(t)
+      quietTimers.clear()
+    })
 
     // ---- IPC ----------------------------------------------------------------
     ctx.ipc.handle('status', () => {
@@ -450,7 +615,9 @@ const plugin: MemorySQLPlugin = {
                      WHERE s.deleted = 0 AND s.project_id = p.id
                        AND s.is_subagent = 0
                        AND COALESCE(s.last_message_at, s.started_at) IS NOT NULL
-                       AND COALESCE(s.last_message_at, s.started_at) > COALESCE(st.last_covered_ts, 0)) AS uncovered
+                       AND (COALESCE(s.last_message_at, s.started_at) > COALESCE(st.last_covered_ts, 0)
+                            OR (COALESCE(s.last_message_at, s.started_at) = COALESCE(st.last_covered_ts, 0)
+                                AND s.id > COALESCE(st.last_covered_id, 0)))) AS uncovered
              FROM projects p
              LEFT JOIN project_digest_state st ON st.project_id = p.id
              WHERE p.deleted = 0 AND EXISTS (SELECT 1 FROM sessions s WHERE s.deleted = 0 AND s.project_id = p.id)`
@@ -501,50 +668,61 @@ const plugin: MemorySQLPlugin = {
     ctx.ipc.handle('runNow', (payload) => {
       const projectId = Number(((payload ?? {}) as { projectId?: number }).projectId)
       if (!Number.isFinite(projectId) || projectId <= 0) throw new Error('runNow requires {projectId}')
-      const busy = running.has(projectId)
-      if (!busy) enqueue(projectId, { manual: true })
-      return { ok: true, queued: !busy }
+      const didQueue = enqueue(projectId, { manual: true })
+      return { ok: true, queued: didQueue }
     })
 
-    // CLI(--digest)与批量场景:显式用户意图,绕过总开关;阻塞跑完(CLI 要等结果)
+    // CLI(--digest)与批量场景:显式用户意图,绕过总开关;经串行队列阻塞跑完(CLI 要等结果)
     ctx.ipc.handle('runAll', async () => {
-      const results: Record<string, { ok: boolean; message: string }> = {}
-      for (const { id } of stmtProjectsWithSessions.all() as Array<{ id: number }>) {
-        results[String(id)] = await runDigest(id, { manual: true })
-      }
-      return results
+      const task = chain.then(async () => {
+        const results: Record<string, { ok: boolean; message: string }> = {}
+        if (stopped || !sqlite.open) return results
+        for (const { id } of stmtProjectsWithSessions.all() as Array<{ id: number }>) {
+          if (stopped || !sqlite.open) break
+          queued.delete(id)
+          results[String(id)] = await runDigest(id, { manual: true })
+        }
+        return results
+      })
+      chain = task.then(
+        () => {},
+        () => {}
+      )
+      return task
     })
 
     // UI「立即总结全部项目」:入队后台串行跑,立即返回入队数(进度走 push:digest)
     ctx.ipc.handle('queueAll', () => {
       if (!enabled()) return { ok: false as const, message: '项目总结未开启' }
       const cutoff = digestCutoffSec({ manual: true, quietMinutes: quietMinutes() })
-      let queued = 0
+      let queuedCount = 0
       for (const row of sqlite
         .prepare(
           `SELECT p.id FROM projects p
              LEFT JOIN project_digest_state st ON st.project_id = p.id
             WHERE p.deleted = 0
-              AND EXISTS (SELECT 1 FROM sessions s WHERE s.deleted = 0 AND s.project_id = p.id
+              AND EXISTS (SELECT 1 FROM sessions s WHERE s.deleted = 0 AND s.is_subagent = 0 AND s.project_id = p.id
                             AND COALESCE(s.last_message_at, s.started_at) IS NOT NULL
-                            AND COALESCE(s.last_message_at, s.started_at) > COALESCE(st.last_covered_ts, 0)
+                            AND (COALESCE(s.last_message_at, s.started_at) > COALESCE(st.last_covered_ts, 0)
+                                 OR (COALESCE(s.last_message_at, s.started_at) = COALESCE(st.last_covered_ts, 0)
+                                     AND s.id > COALESCE(st.last_covered_id, 0)))
                             AND COALESCE(s.last_message_at, s.started_at) <= ?)`
         )
         .all(cutoff) as Array<{ id: number }>) {
-        if (!running.has(row.id)) {
-          enqueue(row.id, { manual: true })
-          queued++
+        if (enqueue(row.id, { manual: true })) {
+          queuedCount++
         }
       }
-      return { ok: true as const, queued }
+      return { ok: true as const, queued: queuedCount }
     })
 
     // ---- MCP:agent 读这一份代替翻大量会话 ----------------------------------
     ctx.mcp.registerTool({
       name: 'memory_get_project_digest',
       description:
-        '【何时调用】接手一个项目的第一件事(成本远低于逐个翻会话);用户问"这个项目最近在做什么/还有什么没做完"时也用它。\n' +
-        '返回项目滚动总结:项目总览 + 最近进展(详细)+ 待办 + 决策,带覆盖时间范围;需要细节再配合 memory_list_sessions / memory_get_session。',
+        '【何时调用】接手一个项目的第一件事(成本远低于逐个翻会话);用户问"这个项目最近在做什么/还有什么没做完"时也用它。比 memory_get_context 更省 token —— 只要结论不要会话清单就调这个。\n' +
+        '返回项目滚动总结:项目总览 + 最近进展(详细)+ 待办 + 决策,带覆盖时间范围;需要细节再配合 memory_list_sessions / memory_get_session。\n' +
+        '返回顶部/尾部带「项目解析」行:说明关键词按精确名、路径还是子串命中;子串兜底会列出未纳入的候选,不确定项目时先看这行。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -556,17 +734,13 @@ const plugin: MemorySQLPlugin = {
           return '项目总结功能未开启。请用户在 MemorySQL 设置 → 智能引擎 → 项目总结 中开启后重试;当前可先调用 memory_get_project_brief 获取规则汇编的交接简报。'
         }
         const keyword = typeof args.project === 'string' ? args.project.trim() : ''
-        // 同名项目(换机/斜杠/src 子目录)必须合并后再找总结,否则会读到另一份
-        // 路径下更旧(或另一项目)的总结 —— 与 memory_get_context 的口径不一致。
-        // 名字优先、路径兜底:只用 name OR path 会把同目录下的无关项目一起并进来。
-        const matched = keyword
-          ? ((): Array<{ id: number; name: string }> => {
-              const like = `%${keyword}%`
-              const byName = stmtProjectsByName.all(like) as Array<{ id: number; name: string }>
-              if (byName.length > 0) return byName
-              return stmtProjectsByPath.all(like) as Array<{ id: number; name: string }>
-            })()
-          : []
+        // 与 memory_get_context 同一解析口径(shared/project-match.ts):
+        // 精确同名合并(换机多份登记)→ 路径段匹配 → 子串兜底只取最近活跃的一个
+        const match =
+          keyword !== ''
+            ? matchProjects(stmtAllProjects.all() as ProjectCandidate[], keyword)
+            : null
+        const matched = (match?.rows ?? []) as Array<{ id: number; name: string; path: string | null }>
         const project = keyword
           ? matched[0]
           : (stmtActiveProject.get() as { id: number; name: string } | undefined)
@@ -578,7 +752,7 @@ const plugin: MemorySQLPlugin = {
                 .prepare(
                   `SELECT * FROM project_digests
                    WHERE project_id IN (${ids.map(() => '?').join(',')}) AND deleted = 0
-                   ORDER BY created_at DESC LIMIT 1`
+                   ORDER BY created_at DESC, id DESC LIMIT 1`
                 )
                 .get(...ids)
             : stmtLatestDigest.get(project.id)
@@ -598,7 +772,7 @@ const plugin: MemorySQLPlugin = {
         if (!d) {
           return `项目「${project.name}」还没有总结 —— 等待自动总结,或让用户在该项目上点「立即总结」。可先调用 memory_get_project_brief。`
         }
-        return buildDigestMcpText(
+        const text = buildDigestMcpText(
           {
             summary: d.summary,
             recent: d.recent ?? '',
@@ -616,8 +790,16 @@ const plugin: MemorySQLPlugin = {
             generatedAt: new Date()
           }
         )
+        // 解析口径不是"精确单个"时自报家门,避免 agent 把别的项目的总结当成当前的
+        const note = match ? describeProjectMatch(match, keyword) : null
+        return note ? `${text}\n\n${note}` : text
       }
     })
+  },
+
+  stop() {
+    for (const fn of cleanups) fn()
+    cleanups.clear()
   }
 }
 

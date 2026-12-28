@@ -41,6 +41,7 @@ export const PLUGIN_GROUPS: PluginGroup[] = [
       'capture-deveco',
       'capture-mimocode',
       'capture-copilot',
+      'capture-antigravity',
       'capture-watcher',
       'import-chat'
     ]

@@ -34,11 +34,25 @@ export interface CaptureSpec {
    * late-created stores and twin roots are picked up. */
   watchPaths?: string[] | ((sourceRoot: string) => string[])
   /**
+   * 解析器版本号:解析逻辑有实质变更(修的正是「读得少/读错」)时 +1。
+   *
+   * 为什么需要它:增量扫描只重读 `time_updated > watermark` 的会话,而「旧解析器
+   * 只读到了一半」的会话内容没再变过,靠增量永远等不到重读 —— 用户升级应用后
+   * 那些会话仍是残缺的。升版号后本插件会强制全量重扫一次(成功后落盘),把
+   * 已入库的残缺会话补齐。只加不降;改了读法就要 +1。
+   */
+  parserVersion?: number
+  /**
    * incremental watcher config; omit for file-less adapters.
    * `rescan: true` re-runs collect() on any matching change (SQLite stores)
-   * instead of parsing a single file.
+   * instead of parsing a single file; a RegExp rescans only for matching paths
+   * (e.g. hybrid JSONL + SQLite metadata stores) while routing others to parseFile.
    */
-  watch?: { match: RegExp; parseFile?: (file: string) => RawSession[]; rescan?: boolean }
+  watch?: {
+    match: RegExp
+    parseFile?: (file: string) => RawSession[]
+    rescan?: boolean | RegExp
+  }
 }
 
 export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
@@ -87,12 +101,11 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
       // a configured root from another machine/install (or a since-moved dir)
       // must not wedge the adapter into "未检测到" — fall back to the default
       const configured = ctx.settings.get<string | undefined>('sourceRoot', undefined)
-      const sourceRoot = configured && fs.existsSync(configured) ? configured : spec.defaultRoot
+      let sourceRoot = configured && fs.existsSync(configured) ? configured : spec.defaultRoot
       if (sourceRoot !== configured) ctx.settings.set('sourceRoot', sourceRoot)
-      const exists = spec.sourceExists
-        ? spec.sourceExists(sourceRoot)
-        : fs.existsSync(sourceRoot)
-      lastStatus = { ...lastStatus, sourceRoot, available: exists }
+      const checkExists = (root: string): boolean =>
+        spec.sourceExists ? spec.sourceExists(root) : fs.existsSync(root)
+      lastStatus = { ...lastStatus, sourceRoot, available: checkExists(sourceRoot) }
 
       /**
        * collect (incrementally once a watermark exists) + the watermark this run covers.
@@ -105,7 +118,9 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
       const collectWithWatermark = (): { sessions: RawSession[]; next: number | null; full: boolean } => {
         const watermark = spec.collectSince ? Number(ctx.settings.get('scanWatermark', 0)) || 0 : 0
         const backfilled = ctx.settings.get<boolean>('fullScanDone', false)
-        if (spec.collectSince && watermark > 0 && backfilled) {
+        // 解析器升版 → 这一次必须全量:残缺会话的 time_updated 不会再变,增量等不到它
+        const parserStale = (spec.parserVersion ?? 0) > (Number(ctx.settings.get('parserVersion', 0)) || 0)
+        if (spec.collectSince && watermark > 0 && backfilled && !parserStale) {
           const r = spec.collectSince(sourceRoot, watermark)
           return { sessions: r.sessions, next: r.watermark, full: false }
         }
@@ -114,6 +129,12 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
         let maxEnded = 0
         for (const s of sessions) if ((s.endedAt ?? 0) > maxEnded) maxEnded = s.endedAt ?? 0
         return { sessions, next: maxEnded > 0 ? maxEnded * 1000 : null, full: true }
+      }
+
+      /** 入库成功后记录「这次全量读完了」与解析器版本 —— 失败则不记,下次重来 */
+      const markParserVersion = (): void => {
+        if (spec.parserVersion !== undefined) ctx.settings.set('parserVersion', spec.parserVersion)
+        if (!ctx.settings.get<boolean>('fullScanDone', false)) ctx.settings.set('fullScanDone', true)
       }
 
       /** 入库成功后才推进水位(失败则下次重读);秒级时间戳*1000 只会低估、不会漏读 */
@@ -128,13 +149,17 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
           const { sessions, next, full } = collectWithWatermark()
           const res = await ctx.services.use<IngestService>('ingest').ingestSessions(sessions)
           commitWatermark(next)
-          // 完整读过一遍才允许进入纯增量模式(见 collectWithWatermark 注释)
-          if (full && !ctx.settings.get<boolean>('fullScanDone', false)) {
-            ctx.settings.set('fullScanDone', true)
-          }
+          // 完整读过一遍才允许进入纯增量模式(见 collectWithWatermark 注释)。
+          // 但「全量」只说明这次没走水位 —— 源读不出内容(库被锁/布局不认识时
+          // 解析器返回 [] 而不抛错)时读到 0 条,此时落版本号会把升版回填的
+          // 一次性窗口白白消耗掉:残缺会话的 time_updated 不会再变,增量永远
+          // 等不到它。读到会话才落盘,否则下次扫描继续全量重试。
+          if (full && sessions.length > 0) markParserVersion()
+          const exists = checkExists(sourceRoot)
           lastStatus = {
             ...lastStatus,
-            available: true,
+            sourceRoot,
+            available: exists || sessions.length > 0,
             sessionsFound: res.scanned,
             sessionsImported: res.imported + res.updated,
             sessionsNew: res.imported,
@@ -150,7 +175,17 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
           )
           return lastStatus
         } catch (err) {
-          lastStatus = { ...lastStatus, lastError: String(err) }
+          // 库文件在但打不开也走这里(agent-db-parser 只把「不存在」当空结果):
+          // 不能只记 lastError,健康度必须转 suspect/failing,否则用户以为在捕获
+          const n = lastStatus.consecutiveFailures + 1
+          lastStatus = {
+            ...lastStatus,
+            lastError: String(err),
+            health: healthFrom(n, lastStatus.lastSuccessAt !== null),
+            consecutiveFailures: n,
+            lastFailureAt: Date.now(),
+            lastFailureDetail: failureDetail(err, sourceRoot)
+          }
           ctx.log.error('scan failed:', err)
           return lastStatus
         }
@@ -165,6 +200,8 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
         const abs = path.resolve(raw)
         if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error('目录不存在')
         ctx.settings.set('sourceRoot', abs)
+        sourceRoot = abs
+        lastStatus = { ...lastStatus, sourceRoot: abs, available: checkExists(abs) }
         return { sourceRoot: abs }
       })
 
@@ -183,22 +220,28 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
             return
           }
           const dirs = resolved && resolved.length > 0 ? resolved : [sourceRoot]
-          const rescan = watchSpec.rescan === true
+          const shouldRescan = (changed: string): boolean =>
+            watchSpec.rescan instanceof RegExp
+              ? watchSpec.rescan.test(changed)
+              : watchSpec.rescan === true
           // rescan plugins re-parse the whole store, so a single burst of
-          // events (db + -wal + -shm in one debounce window) must not run the
+          // events (db + -wal in one debounce window) must not run the
           // parse N times back-to-back. Coalesce into one run plus at most one
           // follow-up for events that landed while it was running.
           let rescanInFlight = false
           let rescanQueued = false
 
-          const runIncremental = async (changed: string): Promise<void> => {
+          const runIncremental = async (changed: string, rescan: boolean): Promise<void> => {
             try {
               let sessions: RawSession[]
               let next: number | null = null
+              let full = false
               if (rescan) {
                 const r = collectWithWatermark()
                 sessions = r.sessions
                 next = r.next
+                // 解析器刚升版时这里也会走全量,别让每一次文件变化都全量重读
+                full = r.full
               } else if (watchSpec.parseFile) {
                 sessions = watchSpec.parseFile(changed).filter(Boolean)
               } else {
@@ -207,6 +250,7 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
               if (sessions.length === 0) return
               const res = await ctx.services.use<IngestService>('ingest').ingestSessions(sessions)
               commitWatermark(next)
+              if (full && sessions.length > 0) markParserVersion()
               if (res.imported + res.updated > 0) {
                 ctx.log.info(`incremental import from ${path.basename(changed)}`)
               }
@@ -218,6 +262,13 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
                 lastSuccessAt: Date.now()
               }
             } catch (err) {
+              // 文件已被上游删除/原子替换(chokidar 在 rename 覆盖时也会发
+              // unlink)→ 这不是「格式变了」。过去它照样计入 consecutiveFailures,
+              // 连续 3 次就升级成「格式可能已变更」告警,把维护者引向错误方向。
+              if (!rescan && !fs.existsSync(changed)) {
+                ctx.log.info(`watched file disappeared (rotation/cleanup): ${path.basename(changed)}`)
+                return
+              }
               // 增量失败必须落到状态里:过去这里只写日志,导致上游改格式后
               // 每条新会话都解析失败,而 UI 始终显示「N 条会话 / M 扫描」——
               // 静默失效的根因。
@@ -234,6 +285,7 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
           }
 
           const kick = (changed: string): void => {
+            const rescan = shouldRescan(changed)
             if (rescan) {
               if (rescanInFlight) {
                 rescanQueued = true
@@ -241,7 +293,7 @@ export function createCapturePlugin(spec: CaptureSpec): MemorySQLPlugin {
               }
               rescanInFlight = true
             }
-            void runIncremental(changed).finally(() => {
+            void runIncremental(changed, rescan).finally(() => {
               if (!rescan) return
               rescanInFlight = false
               if (rescanQueued) {

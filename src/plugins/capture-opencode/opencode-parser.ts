@@ -20,11 +20,13 @@ function readJsonFiles(root: string, dir: string): Array<{ file: string; data: R
     const full = withinRoot(root, path.join(dir, name), 'opencode 文件')
     let st: fs.Stats
     try {
-      st = fs.statSync(full)
+      // lstat 不跟随符号链接:存储目录里一个指向根外的 * .json 链接
+      // 会把根外文件读进来(stat 是跟随语义)
+      st = fs.lstatSync(full)
     } catch {
       continue
     }
-    if (!st.isFile() || !name.endsWith('.json')) continue
+    if (st.isSymbolicLink() || !st.isFile() || !name.endsWith('.json')) continue
     try {
       const data = JSON.parse(fs.readFileSync(full, 'utf-8')) as Record<string, unknown>
       if (data && typeof data === 'object') out.push({ file: name, data })

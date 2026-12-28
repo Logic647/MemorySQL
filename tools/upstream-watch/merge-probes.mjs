@@ -18,9 +18,11 @@
  * checkedAt / ledgerHash 取**有结果的上报里**最新的那份:
  *   - 空 results 的上报不参与代表权,只存档 —— 否则一次失败的探测(报了空数组)
  *     会把面板时间顶成"刚刚",底下却是旧数据,又是"看起来有结论其实缺失"一族
- *   - 指纹契约是"探针 vs 服务器用同一套台账";两源分歧时原始两份都留在
- *     state.probeSources,合并视图取较新者的指纹
+ *   - 指纹契约是"所有活跃探针源 vs 服务器都用同一套台账":mergeProbes 返回较新源的
+ *     ledgerHash 供单槽兼容,但 server.mjs 的 ledgerAgreement() 会遍历全部非空
+ *     probeSources(computeSourcesAgreement),任一活跃源与服务端不一致即报 mismatch
  */
+import { compareFingerprints } from './fingerprint.mjs'
 
 const VERDICT_PRIORITY = {
   drift: 0,
@@ -66,4 +68,36 @@ export function mergeProbes(sources) {
 
   if (!byAgent.size) return null
   return { checkedAt: newestAt, ledgerHash: newestHash, results: [...byAgent.values()] }
+}
+
+/**
+ * 跨多源校验台账契约一致性:只要**任意一个非空探针源**上报的 ledgerHash 与服务端不一致,
+ * 合并后的黑盒视图就混入了异源契约算出的结论,必须报 mismatch(不能被更新的另一源盖过去)。
+ * 空 results 的上报与 mergeProbes 一样不参与判定。
+ *
+ * @param {string|null} serverHash
+ * @param {Record<string, {ledgerHash?: string|null, results?: unknown[]}>} probeSources
+ * @param {string|null} [fallbackProbeHash]
+ */
+export function computeSourcesAgreement(serverHash, probeSources, fallbackProbeHash = null) {
+  const s = typeof serverHash === 'string' && serverHash ? serverHash : null
+  const active = Object.entries(probeSources ?? {}).filter(
+    ([, p]) => p && Array.isArray(p.results) && p.results.length > 0
+  )
+  if (active.length === 0) {
+    return compareFingerprints(s, fallbackProbeHash)
+  }
+  if (!s) {
+    const anyHash = active.map(([, p]) => p.ledgerHash).find((h) => typeof h === 'string' && h) ?? null
+    return { state: 'unknown', server: null, probe: anyHash }
+  }
+  const bad = active.find(([, p]) => typeof p.ledgerHash === 'string' && p.ledgerHash && p.ledgerHash !== s)
+  if (bad) {
+    return { state: 'mismatch', server: s, probe: bad[1].ledgerHash }
+  }
+  const allMatched = active.every(([, p]) => typeof p.ledgerHash === 'string' && p.ledgerHash === s)
+  if (!allMatched) {
+    return { state: 'unknown', server: s, probe: null }
+  }
+  return { state: 'match', server: s, probe: s }
 }

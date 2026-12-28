@@ -191,8 +191,12 @@ describe('MCP: 子代理会话不占列表位置', () => {
     const { db, call } = build()
     const out = await call('memory_list_sessions', {})
     expect(out).toContain('正常会话')
-    expect(out).not.toContain('子代理会话')
+    // 子会话的行不在,但藏了多少要说出来(用户看得到它们的编号,agent 得对得上)。
+    // 种子标题「子代理会话」与注记的措辞撞车,所以按行里的编号判断
+    expect(out).not.toContain('#2 ')
+    expect(out).not.toContain('#3 ')
     expect(out).not.toContain('另一个子代理')
+    expect(out).toContain('另有 2 个符合条件的子代理会话')
     db.close()
   })
 

@@ -126,14 +126,106 @@ describe('memory_list_sessions', () => {
     expect(merged).not.toContain('#21')
     // 命中多个时必须明说合并了哪几个,否则 agent 会以为"就这些"
     // (名字叫 MemorySQL 的共 3 个:种子项目 1 + 新机 2 + 斜杠变体 4)
-    expect(merged).toContain('命中 3 个同名/同路径项目')
-    expect(merged).toContain('#2 H:\\桌面\\MemorySQL')
+    expect(merged).toContain('3 个同名项目')
+    expect(merged).toContain('#2 MemorySQL(H:\\桌面\\MemorySQL)')
+  })
+
+  /**
+   * 2026-11-23 真机会话 #574:`new-chat` 用子串命中把 6 月的 `new-chat-7`
+   * 也并了进来,agent 在回答里写出「结构性发现:两个同名项目被合并」。
+   * 子串兜底只取最近活跃的一个,并把其它候选列出来。
+   */
+  it('子串兜底不把 new-chat-7 并进 new-chat', async () => {
+    db.prepare(
+      `INSERT INTO projects (id, path, name, updated_at, device_id) VALUES (60, 'H:\\桌面\\temp\\new-chat', 'new-chat', 60, 'local')`
+    ).run()
+    db.prepare(
+      `INSERT INTO projects (id, path, name, updated_at, device_id) VALUES (8, 'C:\\Users\\Logic\\Documents\\Codex\\2026-06-03\\new-chat-7', 'new-chat-7', 8, 'local')`
+    ).run()
+    const ins = db.prepare(
+      `INSERT INTO sessions (id, agent_type, external_id, project_id, started_at, title, summary, content_hash, message_count, tool_call_count, updated_at, device_id)
+       VALUES (?, 'mimocode', ?, ?, strftime('%s','now'), ?, '', ?, 1, 0, strftime('%s','now'), 'local')`
+    )
+    ins.run(574, 'm1', 60, '当前工作区会话', 'hm1')
+    ins.run(68, 'c1', 8, '六月的空壳项目会话', 'hm2')
+
+    const scoped = await call('memory_list_sessions', { project: 'new-chat', limit: 100 })
+    expect(scoped).toContain('#574')
+    expect(scoped, 'new-chat-7 是另一个项目,不该被并入').not.toContain('#68')
+    // 名字精确命中就不必啰嗦候选;没有同名项目时的子串才会列候选
+    expect(scoped).not.toContain('项目解析')
+  })
+
+  it('没有同名项目时才退回子串,并列出未纳入的候选', async () => {
+    db.prepare(
+      `INSERT INTO projects (id, path, name, updated_at, device_id) VALUES (60, 'H:\\桌面\\temp\\new-chat', 'new-chat', 60, 'local')`
+    ).run()
+    db.prepare(
+      `INSERT INTO projects (id, path, name, updated_at, device_id) VALUES (8, 'C:\\Users\\Logic\\Documents\\Codex\\2026-06-03\\new-chat-7', 'new-chat-7', 8, 'local')`
+    ).run()
+    db.prepare(
+      `INSERT INTO sessions (id, agent_type, external_id, project_id, started_at, title, summary, content_hash, message_count, tool_call_count, updated_at, device_id)
+       VALUES (574, 'mimocode', 'm1', 60, strftime('%s','now'), '当前工作区会话', '', 'hm1', 1, 0, strftime('%s','now'), 'local')`
+    ).run()
+    const scoped = await call('memory_list_sessions', { project: 'new-ch', limit: 100 })
+    expect(scoped).toContain('按**子串**')
+    expect(scoped).toContain('未纳入')
+    expect(scoped).toContain('#8')
   })
 
   it('名字没命中时才退回路径匹配', async () => {
     // 只有路径含关键词、没有任何项目叫这个名字 → 仍然能找到(路径兜底)
     const byPath = await call('memory_list_sessions', { project: 'code/MemorySQL', limit: 100 })
     expect(byPath).toContain('#10')
+  })
+
+  /**
+   * 折叠的子代理会话:用户在界面上看得到它的编号,拿编号让 agent 查时 ——
+   * 清单里没有,但 memory_get_session 读得到。清单必须把「藏了多少」说出来,
+   * 否则 agent 对不上编号就回「没有这个会话」(2026-12-05 本机真事,辅助对话 #583)。
+   */
+  it('子代理会话默认不列,但清单注明还有几个、按编号可读;详情标出父会话', async () => {
+    db.prepare(
+      `INSERT INTO sessions (id, agent_type, external_id, project_id, started_at, title, content_hash, message_count, tool_call_count, updated_at, device_id, is_subagent, parent_session_id)
+       VALUES (13, 'zcode', 'z-sub', 1, strftime('%s','now'), 'Selection side chat', 'h-sub', 1, 0, strftime('%s','now'), 'local', 1, 10)`
+    ).run()
+    db.prepare(`INSERT INTO session_messages (session_id, seq, role, content) VALUES (13, 0, 'user', '辅助对话里说的')`).run()
+
+    const list = await call('memory_list_sessions', { project: 'MemorySQL' })
+    expect(list).not.toContain('#13 ')
+    expect(list).toContain('另有 1 个符合条件的子代理会话')
+    expect(list).toContain('memory_get_session({id})')
+    // 传了 includeSubagents 就都列出来,不必再注记
+    const withSub = await call('memory_list_sessions', { project: 'MemorySQL', includeSubagents: true })
+    expect(withSub).toContain('#13 ')
+    expect(withSub).not.toContain('另有')
+    // 「藏了多少」走同一套过滤:hermes 名下没有子代理
+    expect(await call('memory_list_sessions', { agent: 'hermes' })).not.toContain('另有')
+
+    // 读得到,并在抬头里说明它是谁的子会话、为什么清单里没有
+    const one = await call('memory_get_session', { id: 13 })
+    expect(one).toContain('Selection side chat')
+    expect(one).toContain('- 类型: 子代理会话(父会话 #10)')
+    expect(one).toContain('辅助对话里说的')
+    // 普通会话不带这一行
+    expect(await call('memory_get_session', { id: 10 })).not.toContain('子代理会话')
+  })
+
+  it('只有子代理会话符合条件时不说「没有会话」;真没有时文案不变', async () => {
+    expect(await call('memory_list_sessions', { agent: 'zcode' })).toBe('没有符合条件的会话。')
+    db.prepare(
+      `INSERT INTO sessions (id, agent_type, external_id, started_at, title, content_hash, message_count, tool_call_count, updated_at, device_id, is_subagent, parent_session_id)
+       VALUES (13, 'zcode', 'z-sub', strftime('%s','now'), '子任务', 'h-sub', 1, 0, strftime('%s','now'), 'local', 1, 10)`
+    ).run()
+    const onlySub = await call('memory_list_sessions', { agent: 'zcode' })
+    expect(onlySub).toContain('没有符合条件的普通会话')
+    expect(onlySub).toContain('另有 1 个')
+  })
+
+  it('未找到时说明编号从哪来:别的工具里的会话 id 不是这个编号', async () => {
+    const out = await call('memory_get_session', { id: 999999 })
+    expect(out).toContain('未找到会话 #999999')
+    expect(out).toContain('memory_list_sessions')
   })
 })
 
@@ -357,6 +449,21 @@ describe('memory_get_session full mode', () => {
     // 保留的窗口是连续的最新一段,不是零散抽样
     expect(out).toContain('MSG-58-')
   })
+
+  // 思考过程(role:'thinking')不返回给 agent:agent 读会话的口径与之前一致
+  it('不返回 thinking 消息(思考过程只给界面折叠展示)', async () => {
+    db.prepare(
+      `INSERT INTO session_messages (session_id, seq, role, content, ts)
+       VALUES (10, 5, 'thinking', 'THINKING_ONLY_IN_UI_MARKER', strftime('%s','now'))`
+    ).run()
+    const out = await call('memory_get_session', { id: 10 })
+    expect(out).not.toContain('THINKING_ONLY_IN_UI_MARKER')
+    // 正文照常返回,tail 模式也不被 thinking 占掉名额
+    expect(out).toContain('memories_fts 触发器就位')
+    const tailed = await call('memory_get_session', { id: 10, tail: 1 })
+    expect(tailed).toContain('memories_fts 触发器就位')
+    expect(tailed).not.toContain('THINKING_ONLY_IN_UI_MARKER')
+  })
 })
 
 describe('memory_search filters', () => {
@@ -413,42 +520,117 @@ describe('memory_write attribution + dedup', () => {
     })
     expect(out).toContain('已写入记忆')
     const row = db
-      .prepare(`SELECT agent_type, project_id, tags, scope FROM memories WHERE content = '偏好中文注释'`)
-      .get() as { agent_type: string | null; project_id: number | null; tags: string | null; scope: string }
+      .prepare(`SELECT agent_type, project_id, tags, scope, locked FROM memories WHERE content = '偏好中文注释'`)
+      .get() as { agent_type: string | null; project_id: number | null; tags: string | null; scope: string; locked: number }
     expect(row.agent_type).toBe('codex')
     expect(row.project_id).toBe(1)
     expect(JSON.parse(row.tags ?? '[]')).toEqual(['风格', '注释'])
+    // 经 MCP 明确写下的结论默认锁定:auto-curator 只能改未锁定的行
+    expect(row.locked).toBe(1)
 
-    const dup = await call('memory_write', { kind: 'fact', content: '偏好中文注释' })
+    const dup = await call('memory_write', { kind: 'fact', content: '偏好中文注释', project: 'MemorySQL' })
     expect(dup).toContain('已存在相同内容的记忆')
     expect(
-      (db.prepare(`SELECT COUNT(*) n FROM memories WHERE content = '偏好中文注释'`).get() as { n: number }).n
+      (
+        db
+          .prepare(`SELECT COUNT(*) n FROM memories WHERE content = '偏好中文注释' AND project_id = 1 AND status = 'active'`)
+          .get() as { n: number }
+      ).n
     ).toBe(1)
+
+    // 已归档(retired)的同内容行不再阻塞重新写入
+    db.prepare(`UPDATE memories SET status = 'retired' WHERE content = '偏好中文注释'`).run()
+    const rewrite = await call('memory_write', { kind: 'preference', content: '偏好中文注释', project: 'MemorySQL' })
+    expect(rewrite).toContain('已写入记忆')
+  })
+})
+
+/**
+ * magpie 插件评审 #1403 must-fix 3 的桌面端版本:显式传了 project 却匹配不上时不得
+ * 静默兜底 —— 以前 memory_write 会把它写成**全局**记忆,get_context / brief 会回退到
+ * **最近活跃的另一个项目**(调用方以为拿到的就是自己要的项目)。
+ */
+describe('project 未匹配时不静默兜底', () => {
+  const ghost = '不存在的项目xyz'
+
+  it('memory_write:project 匹配不上 → 报错,不写成全局;显式 scope=global 才落全局', async () => {
+    const out = await call('memory_write', { kind: 'fact', content: '拼错项目的记忆', project: ghost })
+    expect(out).toContain('写入失败')
+    expect(out).toContain('未找到项目')
+    expect(
+      db.prepare(`SELECT COUNT(*) n FROM memories WHERE content = '拼错项目的记忆'`).get()
+    ).toEqual({ n: 0 })
+
+    const explicit = await call('memory_write', {
+      kind: 'fact',
+      content: '明确要写全局的记忆',
+      project: ghost,
+      scope: 'global'
+    })
+    expect(explicit).toContain('已写入记忆')
+    expect(explicit).toContain('scope=global')
+  })
+
+  it('memory_get_context:project 匹配不上 → 只有全局记忆 + 说明,不回退到最近活跃项目', async () => {
+    const ctx = await call('memory_get_context', { project: ghost })
+    expect(ctx).toContain(`未找到与「${ghost}」匹配的项目`)
+    expect(ctx).toContain('全局记忆内容示例部署流程')
+    // 种子数据里 MemorySQL 是最近活跃的项目,以前会被当成「你要的项目」整包端出来
+    expect(ctx).not.toContain('## 项目: MemorySQL')
+    expect(ctx).not.toContain('#10')
+    expect(ctx).not.toContain('实现 FTS 触发器')
+  })
+
+  it('memory_get_project_brief:project 匹配不上 → 同样不回退,不端别的项目的会话', async () => {
+    const brief = await call('memory_get_project_brief', { project: ghost })
+    expect(brief).toContain(`未找到与「${ghost}」匹配的项目`)
+    expect(brief).toContain('全局记忆内容示例部署流程')
+    expect(brief).not.toContain('# 项目交接简报: MemorySQL')
+    expect(brief).not.toContain('#10')
+    expect(brief).not.toContain('上一棒进行到哪')
+  })
+
+  it('没传 project 时仍落到最近活跃项目(原有行为不变)', async () => {
+    const ctx = await call('memory_get_context', {})
+    expect(ctx).toContain('## 项目: MemorySQL')
   })
 })
 
 describe('memory_log_progress + brief', () => {
-  it('writes a candidate progress memory linked to the project', async () => {
+  it('writes a L0 handoff card linked to the project', async () => {
     const out = await call('memory_log_progress', {
       project: 'MemorySQL',
-      done: '矩阵 v2 六工具落地',
+      done: '矩阵 v3 九工具落地',
       next: '下一步写交接简报测试',
-      issues: 'LLM 冲突检测未做',
+      issues: 'LLM 冲突检测待验收',
+      files: ['src/plugins/core-schema/mcp-tools.ts'],
       agent: 'codex'
     })
-    expect(out).toContain('已记录收工进度')
+    expect(out).toContain('已记录工作台交接')
     const row = db
-      .prepare(`SELECT status, project_id, agent_type FROM memories WHERE source LIKE 'agent:mcp:log_progress%'`)
-      .get() as { status: string; project_id: number | null; agent_type: string | null }
-    expect(row.status).toBe('candidate')
+      .prepare(`SELECT project_id, agent_type, done, next_steps, blockers, touched_files FROM project_handoffs WHERE deleted = 0`)
+      .get() as {
+        project_id: number | null
+        agent_type: string | null
+        done: string
+        next_steps: string | null
+        blockers: string | null
+        touched_files: string | null
+      }
     expect(row.project_id).toBe(1)
     expect(row.agent_type).toBe('codex')
+    expect(row.done).toContain('矩阵 v3 九工具落地')
+    expect(row.next_steps).toContain('交接简报测试')
+    expect(row.blockers).toContain('LLM 冲突检测')
+    expect(JSON.parse(row.touched_files ?? '[]')).toContain('src/plugins/core-schema/mcp-tools.ts')
   })
 
-  it('brief assembles sessions, tail, memories and pending progress', async () => {
+  it('brief assembles handoff card, memories, sessions and tail', async () => {
     await call('memory_log_progress', { project: 'MemorySQL', done: '写了一半的功能' })
     const brief = await call('memory_get_project_brief', { project: 'MemorySQL' })
     expect(brief).toContain('# 项目交接简报: MemorySQL')
+    expect(brief).toContain('## 当前工作台交接')
+    expect(brief).toContain('写了一半的功能')
     expect(brief).toContain('## 全局记忆')
     expect(brief).toContain('## 项目记忆: MemorySQL')
     expect(brief).toContain('全局记忆内容示例部署流程')
@@ -456,128 +638,19 @@ describe('memory_log_progress + brief', () => {
     expect(brief).toContain('#10')
     expect(brief).toContain('上一棒进行到哪')
     expect(brief).toContain('memories_fts 触发器就位')
-    expect(brief).toContain('待确认进度')
-    expect(brief).toContain('写了一半的功能')
   })
 })
 
-describe('cwd project resolution', () => {
-  it('matches a subdirectory cwd to the longest project root', async () => {
-    // 第二项目更活跃:不带 cwd 时 active 会选它 —— 用它证明 cwd 真的生效
-    db.prepare(
-      `INSERT INTO projects (id, path, name, updated_at, device_id) VALUES (2, 'G:/work/Other', 'Other', 2, 'local')`
-    ).run()
-    db.prepare(
-      `INSERT INTO sessions (id, agent_type, external_id, project_id, started_at, last_message_at, title, summary, content_hash, message_count, tool_call_count, updated_at, device_id)
-       VALUES (30, 'codex', 'o1', 2, strftime('%s','now'), strftime('%s','now'), '别的项目最近会话', '', 'h30', 1, 0, strftime('%s','now'), 'local')`
-    ).run()
-
-    const byCwd = await call('memory_get_context', { cwd: 'F:/code/MemorySQL/src/plugins' })
-    expect(byCwd).toContain('## 项目: MemorySQL')
-    expect(byCwd).not.toContain('## 项目: Other')
-
-    // cwd 未知时回退到关键词,行为与旧版一致
-    const fallback = await call('memory_get_context', { cwd: 'Z:/nowhere', project: 'MemorySQL' })
-    expect(fallback).toContain('## 项目: MemorySQL')
-  })
-})
-
-describe('memory_list_projects', () => {
-  it('lists projects with session counts and last activity', async () => {
-    const out = await call('memory_list_projects', {})
-    expect(out).toContain('# 项目列表')
-    expect(out).toContain('#1 MemorySQL')
-    expect(out).toContain('2 个会话')
-    expect(out).toContain('F:/code/MemorySQL')
-  })
-})
-
-describe('memory_stats', () => {
-  it('reports counts in one call', async () => {
-    const s = JSON.parse(await call('memory_stats', {})) as {
-      sessions: number
-      projects: number
-      memories: number
-      messages: number
-    }
-    expect(s.sessions).toBe(3)
-    expect(s.projects).toBe(1)
-    expect(s.memories).toBe(3)
-    expect(s.messages).toBe(3)
-  })
-})
-
-describe('memory_import_session', () => {
-  it('imports, appends, and refuses to shrink a richer source capture', async () => {
-    const first = JSON.parse(
-      await call('memory_import_session', {
-        agent: 'magpie',
-        externalId: 'mag-sess-1',
-        cwd: 'F:/code/MemorySQL',
-        messages: [
-          { role: 'user', content: '第一轮问题' },
-          { role: 'assistant', content: '第一轮回答' }
-        ]
-      })
-    ) as { id: number; outcome: string; messages: number }
-    expect(first.outcome).toBe('imported')
-    expect(first.id).toBeGreaterThan(0)
-
-    const row = db
-      .prepare('SELECT title, cwd, message_count, project_id, raw_path FROM sessions WHERE id = ?')
-      .get(first.id) as {
-      title: string
-      cwd: string
-      message_count: number
-      project_id: number
-      raw_path: string
-    }
-    expect(row.title).toBe('第一轮问题')
-    expect(row.cwd).toBe('F:/code/MemorySQL')
-    expect(row.message_count).toBe(2)
-    // cwd 命中已登记项目,不新建项目
-    expect(row.project_id).toBe(1)
-    expect(row.raw_path).toBe('magpie-gateway:magpie')
-
-    const second = JSON.parse(
-      await call('memory_import_session', {
-        agent: 'magpie',
-        externalId: 'mag-sess-1',
-        messages: [
-          { role: 'user', content: '第一轮问题' },
-          { role: 'assistant', content: '第一轮回答' },
-          { role: 'user', content: '第二轮问题' }
-        ]
-      })
-    ) as { outcome: string }
-    expect(second.outcome).toBe('updated')
-    expect(
-      (db.prepare('SELECT message_count AS n FROM sessions WHERE id = ?').get(first.id) as { n: number }).n
-    ).toBe(3)
-
-    // 客户端只发了当前轮：不能把网关自己写的历史截短
-    const shorter = await call('memory_import_session', {
-      agent: 'magpie',
-      externalId: 'mag-sess-1',
-      messages: [{ role: 'user', content: '只有一条' }]
-    })
-    expect(shorter).toContain('跳过')
-    expect(
-      (db.prepare('SELECT message_count AS n FROM sessions WHERE id = ?').get(first.id) as { n: number }).n
-    ).toBe(3)
-
-    // 源文件捕获到了更完整的一份:网关的短副本不能再把它截短
-    db.prepare(
-      `UPDATE sessions SET message_count = 9, raw_path = 'C:/transcripts/x.jsonl' WHERE id = ?`
-    ).run(first.id)
-    const third = await call('memory_import_session', {
-      agent: 'magpie',
-      externalId: 'mag-sess-1',
-      messages: [{ role: 'user', content: '只有一条' }]
-    })
-    expect(third).toContain('更完整')
-    expect(
-      (db.prepare('SELECT message_count AS n FROM sessions WHERE id = ?').get(first.id) as { n: number }).n
-    ).toBe(9)
+describe('memory_search 参数校验', () => {
+  /**
+   * 2026-11-23 测试报告 P3-8:传错参数名(agent 用 q 而不是 query)时旧实现返回
+   * 「未找到与""相关的记录」,agent 会以为库里没数据。必须报参数错误。
+   */
+  it('缺 query / 空 query → 参数错误;传 q 时点名正确参数名', async () => {
+    expect(await call('memory_search', {})).toContain('参数错误')
+    expect(await call('memory_search', { query: '   ' })).toContain('参数错误')
+    const withQ = await call('memory_search', { q: 'SQLite' })
+    expect(withQ).toContain('参数错误')
+    expect(withQ).toContain('不是 q')
   })
 })

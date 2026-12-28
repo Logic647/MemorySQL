@@ -27,8 +27,15 @@ export type AgentType =
   | 'deveco'
   | 'mimocode'
   | 'copilot'
+  | 'antigravity'
   | (string & {})
-export type MessageRole = 'user' | 'assistant' | 'tool' | 'system'
+/**
+ * 会话消息角色。
+ * `thinking` = 模型的思考/推理过程(适配器从源里单独抓出、原文可含敏感内容):
+ * **只给界面展示**(会话详情默认折叠);MCP 给 agent 读会话、搜索索引、摘要/总结
+ * 素材一律跳过它 —— 保持 agent 调用口径不变(见 core-schema 读侧过滤)。
+ */
+export type MessageRole = 'user' | 'assistant' | 'tool' | 'system' | 'thinking'
 
 /** Normalized message produced by capture adapters. */
 export interface RawMessage {
@@ -102,6 +109,11 @@ export interface MessageRow {
   content: string
   ts: number | null
   toolName: string | null
+  /**
+   * harness 注入的「非用户输入」(系统上下文/运行时提醒/后台事件),读侧标注、
+   * 库内不清洗 —— 详情页降权展示,真实用户输入不被淹没。见 shared/harness-noise.ts
+   */
+  system?: boolean
 }
 
 export interface SearchHit {

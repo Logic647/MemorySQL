@@ -32,8 +32,9 @@ function dbInDir(dir: string, hint: string): string | null {
   return db ? path.join(dir, db) : null
 }
 
-export function findMimocodeDb(): string | null {
-  for (const root of mimocodeRoots()) {
+export function findMimocodeDb(customRoot?: string): string | null {
+  const roots = customRoot ? [customRoot, ...mimocodeRoots()] : mimocodeRoots()
+  for (const root of new Set(roots)) {
     const db = dbInDir(root, 'mimo')
     if (db) return db
   }
@@ -41,7 +42,7 @@ export function findMimocodeDb(): string | null {
 }
 
 export function collectMimocode(root?: string, since?: number) {
-  const db = (root ? dbInDir(root, 'mimo') : null) ?? findMimocodeDb()
+  const db = findMimocodeDb(root)
   if (!db) return []
   return parseAgentSqliteSessions(db, 'mimocode', undefined, since && since > 0 ? { since } : undefined)
 }
@@ -50,6 +51,8 @@ export default createCapturePlugin({
   id: 'capture-mimocode',
   name: 'Capture: MiMo Code',
   agentType: 'mimocode',
+  // 同 capture-opencode:共用 agent-db-parser,布局探测改了就要让已入库的残缺会话重读一次
+  parserVersion: 2,
   defaultRoot: mimocodeRoots()[0],
   collect: (root) => collectMimocode(root),
   collectSince: (root, sinceMs) => {
@@ -58,7 +61,14 @@ export default createCapturePlugin({
     for (const s of sessions) if ((s.endedAt ?? 0) > maxEnded) maxEnded = s.endedAt ?? 0
     return { sessions, watermark: maxEnded > 0 ? maxEnded * 1000 : null }
   },
-  sourceExists: (root) => dbInDir(root, 'mimo') !== null || findMimocodeDb() !== null,
+  sourceExists: (root) => findMimocodeDb(root) !== null,
+  watchPaths: (sourceRoot) => {
+    const db = findMimocodeDb(sourceRoot)
+    if (db) return [path.dirname(db)]
+    return [...new Set([sourceRoot, ...mimocodeRoots()].filter(Boolean))].filter((d) =>
+      fs.existsSync(d)
+    )
+  },
   watch: {
     match: /\.db(-wal)?$/i,
     rescan: true

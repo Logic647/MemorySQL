@@ -32,13 +32,21 @@ export default function SpotlightView(): React.JSX.Element {
       setHits([])
       return
     }
+    let cancelled = false
     const t = setTimeout(() => {
       void api
         .search(q)
-        .then((h) => setHits(h.slice(0, 10)))
-        .catch(() => setHits([]))
+        .then((h) => {
+          if (!cancelled) setHits(h.slice(0, 10))
+        })
+        .catch(() => {
+          if (!cancelled) setHits([])
+        })
     }, 200)
-    return () => clearTimeout(t)
+    return () => {
+      cancelled = true
+      clearTimeout(t)
+    }
   }, [q])
 
   const open = useCallback((h: SearchHit | undefined): void => {

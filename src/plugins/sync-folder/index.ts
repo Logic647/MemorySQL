@@ -1,6 +1,5 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import crypto from 'node:crypto'
 import type { MemorySQLPlugin } from '../../main/core/plugin-host'
 import { listWithin, withinRoot } from '../../main/core/safe-path'
 import { mergeBundle, type SyncBundle } from './sync-merge'
@@ -12,20 +11,34 @@ import { mergeBundle, type SyncBundle } from './sync-merge'
  * Pull: merges every other device's bundles not yet imported (ledger-capped).
  * MVP semantics: union by natural key + LWW — deletions do not propagate.
  */
+function bundleOrderKey(file: string): [number, number | string] {
+  const m = /^bundle-(\d+)\.json$/.exec(file)
+  return m ? [0, Number(m[1])] : [1, file]
+}
+
+/** 按时间/可排序前缀比较同步包文件名(bundle-<epoch>.json 按数值排,避免位数差异乱序) */
+export function compareBundleFiles(a: string, b: string): number {
+  const [ka, va] = bundleOrderKey(a)
+  const [kb, vb] = bundleOrderKey(b)
+  if (ka !== kb) return ka - kb
+  if (typeof va === 'number' && typeof vb === 'number') return va - vb
+  return String(va) < String(vb) ? -1 : String(va) > String(vb) ? 1 : 0
+}
+
 const plugin: MemorySQLPlugin = {
   manifest: {
     id: 'sync-folder',
     name: 'Sync: Folder (incremental)',
-    version: '0.1.0'
+    version: '0.1.0',
+    // 设备身份与库写入都依赖 core-schema 的服务;显式声明依赖也保证初始化顺序
+    requires: ['core-schema']
   },
 
   init(ctx) {
-    // stable per-install device identity
-    let deviceId = ctx.settings.get('deviceId', '')
-    if (!deviceId) {
-      deviceId = `dev-${crypto.randomBytes(4).toString('hex')}`
-      ctx.settings.set('deviceId', deviceId)
-    }
+    // 设备身份由 core-schema 统一生成并共享(业务表的 device_id 与同步目录
+    // 必须是同一个 id;过去两边各生成一个,devices 表里会出现两个身份)
+    const deviceId = ctx.services.use<{ get(): string }>('device-id').get()
+    if (ctx.settings.get('deviceId', '') !== deviceId) ctx.settings.set('deviceId', deviceId)
     ctx.db.sqlite
       .prepare('INSERT OR IGNORE INTO devices (id, name, created_at) VALUES (?, ?, ?)')
       .run(deviceId, process.env.COMPUTERNAME ?? 'unknown', Date.now())
@@ -65,9 +78,11 @@ const plugin: MemorySQLPlugin = {
       // ---- push ---------------------------------------------------------
       const sessions = ctx.db.sqlite
         .prepare(
-          `SELECT agent_type, external_id, cwd, started_at, ended_at, title, summary,
-                  content_hash, message_count, tool_call_count, updated_at
-           FROM sessions WHERE updated_at > ? AND deleted = 0`
+          `SELECT s.agent_type, s.external_id, s.cwd, s.started_at, s.ended_at, s.title, s.summary,
+                  s.content_hash, s.message_count, s.tool_call_count, s.updated_at,
+                  s.is_subagent, s.parent_external_id, p.path AS project_path
+             FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
+            WHERE s.updated_at > ? AND s.deleted = 0`
         )
         .all(since) as SyncBundle['sessions']
       const sessionIds = new Map(
@@ -82,7 +97,7 @@ const plugin: MemorySQLPlugin = {
       )
       const messages: SyncBundle['messages'] = []
       const msgStmt = ctx.db.sqlite.prepare(
-        'SELECT seq, role, content, ts, tool_name FROM session_messages WHERE session_id = ? ORDER BY seq'
+        'SELECT seq, role, content, ts, tool_name, meta FROM session_messages WHERE session_id = ? AND deleted = 0 ORDER BY seq'
       )
       for (const s of sessions) {
         const id = sessionIds.get(`${s.agent_type}\u0000${s.external_id}`)
@@ -94,19 +109,46 @@ const plugin: MemorySQLPlugin = {
             role: m.role as string,
             content: m.content as string,
             ts: (m.ts as number | null) ?? null,
-            tool_name: (m.tool_name as string | null) ?? null
+            tool_name: (m.tool_name as string | null) ?? null,
+            meta: (m.meta as string | null) ?? null
           })
         }
       }
+      const hasMemV11 = (
+        ctx.db.sqlite.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>
+      ).some((c) => c.name === 'memory_uid')
+      const hasHandoffs = Boolean(
+        ctx.db.sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_handoffs'").get()
+      )
+      // 记忆导出包含 deleted = 1 墓碑(updated_at > since),让跨设备删除能够安全传播且防旧包复活
       const memories = ctx.db.sqlite
         .prepare(
-          `SELECT m.kind, m.content, m.source, m.status, m.locked, m.scope, m.agent_type,
-                  p.path AS project_path, p.name AS project_name, m.updated_at, m.device_id
-             FROM memories m
-             LEFT JOIN projects p ON p.id = m.project_id
-            WHERE m.updated_at > ? AND m.deleted = 0`
+          hasMemV11
+            ? `SELECT m.memory_uid, m.kind, m.content, m.source, m.status, m.locked, m.scope,
+                      m.tier, m.topic_key, m.deleted, m.agent_type,
+                      p.path AS project_path, p.name AS project_name, m.updated_at, m.device_id
+                 FROM memories m
+                 LEFT JOIN projects p ON p.id = m.project_id
+                WHERE m.updated_at > ?`
+            : `SELECT m.kind, m.content, m.source, m.status, m.locked, m.scope, m.deleted, m.agent_type,
+                      p.path AS project_path, p.name AS project_name, m.updated_at, m.device_id
+                 FROM memories m
+                 LEFT JOIN projects p ON p.id = m.project_id
+                WHERE m.updated_at > ?`
         )
         .all(since) as SyncBundle['memories']
+      const handoffs = hasHandoffs
+        ? (ctx.db.sqlite
+            .prepare(
+              `SELECT h.handoff_uid, p.path AS project_path, p.name AS project_name,
+                      h.project_hint, h.done, h.next_steps, h.blockers, h.touched_files,
+                      h.agent_type, h.source, h.created_at, h.updated_at, h.device_id, h.deleted
+                 FROM project_handoffs h
+                 LEFT JOIN projects p ON p.id = h.project_id
+                WHERE h.updated_at > ?`
+            )
+            .all(since) as NonNullable<SyncBundle['handoffs']>)
+        : []
       const projects = ctx.db.sqlite
         .prepare(
           `SELECT path, name, tech_stack, updated_at FROM projects WHERE updated_at > ? AND deleted = 0`
@@ -120,6 +162,7 @@ const plugin: MemorySQLPlugin = {
         sessions,
         messages,
         memories,
+        handoffs,
         projects
       }
       const bundleName = `bundle-${Date.now()}.json`
@@ -132,6 +175,9 @@ const plugin: MemorySQLPlugin = {
       // ---- pull ---------------------------------------------------------
       const imported: string[] = ctx.settings.get('importedFiles', [])
       const importedSet = new Set(imported)
+      const rawFloor = ctx.settings.get<Record<string, string>>('peerFloor', {})
+      const peerFloor: Record<string, string> =
+        rawFloor && typeof rawFloor === 'object' && !Array.isArray(rawFloor) ? { ...rawFloor } : {}
       const report = {
         filesPulled: 0,
         sessionsAdded: 0,
@@ -144,9 +190,11 @@ const plugin: MemorySQLPlugin = {
         for (const deviceDir of listWithin(root, root)) {
           if (!deviceDir.isDirectory() || deviceDir.name === deviceId) continue
           const absDir = withinRoot(root, path.join(root, deviceDir.name), '同步设备目录')
-          for (const file of fs.readdirSync(absDir).filter((f) => f.endsWith('.json')).sort()) {
+          const floor = peerFloor[deviceDir.name]
+          for (const file of fs.readdirSync(absDir).filter((f) => f.endsWith('.json')).sort(compareBundleFiles)) {
             const marker = `${deviceDir.name}/${file}`
             if (importedSet.has(marker)) continue
+            if (floor && compareBundleFiles(file, floor) <= 0) continue
             try {
               const bundlePath = withinRoot(absDir, path.join(absDir, file), '同步包文件')
               const remote = JSON.parse(fs.readFileSync(bundlePath, 'utf-8')) as SyncBundle
@@ -164,10 +212,33 @@ const plugin: MemorySQLPlugin = {
           }
         }
       }
-      // cap the ledger
-      const ledger = [...importedSet]
-      // rolling ledger: keep the most recent 2000 so old bundles never replay
+      // cap the ledger without triggering a re-read conveyor belt:
+      // sort markers chronologically before slicing, and record the highest
+      // evicted bundle filename per peer in `sync-folder:peerFloor` so files
+      // <= peerFloor[peer] are skipped permanently without re-reading disk.
+      const fileOf = (marker: string): string => {
+        const idx = marker.indexOf('/')
+        return idx >= 0 ? marker.slice(idx + 1) : marker
+      }
+      const peerOf = (marker: string): string => {
+        const idx = marker.indexOf('/')
+        return idx >= 0 ? marker.slice(0, idx) : ''
+      }
+      const ledger = [...importedSet].sort(
+        (a, b) => compareBundleFiles(fileOf(a), fileOf(b)) || a.localeCompare(b)
+      )
+      if (ledger.length > 2000) {
+        const evicted = ledger.slice(0, ledger.length - 2000)
+        for (const m of evicted) {
+          const peer = peerOf(m)
+          const file = fileOf(m)
+          if (peer && file && (!peerFloor[peer] || compareBundleFiles(file, peerFloor[peer]) > 0)) {
+            peerFloor[peer] = file
+          }
+        }
+      }
       ctx.settings.set('importedFiles', ledger.slice(-2000))
+      ctx.settings.set('peerFloor', peerFloor)
 
       ctx.settings.set('lastSyncAt', Date.now())
       if (report.sessionsAdded + report.sessionsUpdated + report.memoriesAdded > 0) {

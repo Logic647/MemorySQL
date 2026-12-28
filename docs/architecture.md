@@ -43,6 +43,14 @@
   - `watcher`:chokidar 封装(路径白名单:被监测的 agent 数据目录)
   - `summarizer`:注册摘要 provider;`events`:全局事件总线;`settings`:读写设置;`log`
 - 生命周期:`load → init → start → stop → unload`,宿主按依赖顺序启停
+  - `init` 只注册 IPC/服务/事件;watcher、HTTP 监听等常驻资源放 `start`。GUI 在窗口创建后才 `startAll`;
+    **无头一次性命令**(`--scan/--sync/--digest/--reindex…`)只 `initAll`、从不 `start` —— 它们故意绕过单实例锁,
+    会与托盘里的 GUI 实例并存。所以 `PluginContext.headless` 为 true 时,**事件驱动的后台任务**(定时项目总结、
+    记忆整理这类会调 LLM/写库的)必须跳过,否则两个进程各跑一遍;显式命令路径(`runAll`/`syncNow`/`scanNow`)不受影响。
+  - 结构化 LLM 任务(项目总结/记忆整理/冲突检测)统一走 `llm-refine`:回包被 token 上限截断
+    (`finish_reason=length` / `stop_reason=max_tokens`)时先自动翻倍提额重试(起始预算→2x→4x,最多 2 次、封顶 32768;
+    `summarizer-llm:jsonMaxTokens` 或任务默认值作起始),仍截断才抛 `LlmTruncatedError`,调用方按失败处理、不推进成功时间;
+    只有合法的空结果才算「没有需要变更」。
 - 内置插件与未来社区插件走同一加载协议;API 未稳定前不承诺外部兼容
 
 ## 4. 数据模型(SQLite,FTS5 全文检索)
@@ -51,7 +59,8 @@
 sessions        id PK · external_id · agent_type · project_id? · cwd
                 · started_at · ended_at? · title · summary
                 · raw_path? · content_hash(去重) · updated_at · device_id · deleted
-session_messages id PK · session_id FK · seq · role · content · ts? · meta(JSON)
+session_messages id PK · session_id FK · seq · role · content · ts? · tool_name? · meta(JSON)
+                · updated_at · device_id · deleted(v10 起,与其余业务表一致)
 memories        id PK · kind(fact|preference|persona|decision) · content
                 · source_session_id? · confidence · status(candidate|active|retired)
                 · agent_type? · tags? · project_id? · scope(global|project)
@@ -67,7 +76,8 @@ devices         id PK · name · created_at
 FTS: sessions_fts(title, summary) · messages_fts(content)  — contentless + 外部 rowid 映射
 ```
 
-- 所有业务表带 `updated_at / device_id / deleted`(tombstone),为 sync-folder 增量同步预留;会话原始数据 append-only 天然免冲突,记忆 LWW 合并
+- 所有业务表带 `updated_at / device_id / deleted`(tombstone),为 sync-folder 增量同步预留;会话原始数据 append-only 天然免冲突,记忆 LWW 合并。`device_id` 由 core-schema 统一生成(优先沿用 `devices` 表已有身份)并通过 `device-id` 服务共享给 sync-folder,不再恒为 `'local'`
+- **消息角色 `role`**:`user | assistant | tool | system | thinking`。`thinking` = 模型思考/推理过程(适配器从源里单独抓出,原文可含敏感内容):**只给会话详情界面折叠展示**;MCP 给 agent 读会话(`memory_get_session`/`get_context` 的 renderTail)、`memory_search`、`messages_fts` 索引、摘要素材一律跳过它 —— agent 调用口径不变。会话统计 `message_count` 按 `session_messages` 行数含 `thinking`(与详情页 total 一致)。新增 `thinking` 行属于解析器升版(`parserVersion: 2`),首次重扫依靠 `hashSession(s,{ignoreThinking:true})` 复用旧标题/摘要、不重调 LLM
 - DB 文件:`<dataDir>/memory.db`;数据目录自包含(vault/ + memory.db + settings.json)→ 整夹拷贝即迁移
 - **时间单位(混用,勿误判为时间戳损坏)**:`sessions.started_at / ended_at` 与 `session_messages.ts` 存 **Unix 秒**(写侧各 parser `Math.floor(t/1000)`,如 `_lib/agent-db-parser.ts` 的 `epoch()`;读侧 `App.tsx fmtTime` 统一 `new Date(ts*1000)`);各表 `updated_at` 存 **毫秒**。直查库时按秒解读 `started_at`,否则全显示 1970
 

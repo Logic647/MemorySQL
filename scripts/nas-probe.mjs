@@ -31,7 +31,8 @@ import { fileURLToPath } from 'node:url'
 import { ledgerFingerprint } from '../tools/upstream-watch/fingerprint.mjs'
 import { shouldRetryUpload, uploadBackoffMs } from '../tools/upstream-watch/retry.mjs'
 import { applyFreshness, scanLatestMtime } from '../tools/upstream-watch/nas-freshness.mjs'
-import { NAS_AGENTS } from './nas-targets.mjs'
+import { NAS_AGENTS, decideUpgrade, normalizeVersion, shouldRunSession } from './nas-targets.mjs'
+import { runStep } from './nas-run-step.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.join(HERE, '..')
@@ -64,21 +65,6 @@ function log(...a) {
 }
 
 // 看守表在 scripts/nas-targets.mjs(与面板共用一份,避免两边漂移)。
-
-
-function runStep(cmd, timeoutMs) {
-  try {
-    const out = execFileSync(cmd[0], cmd.slice(1), {
-      encoding: 'utf-8',
-      timeout: timeoutMs,
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
-    return { ok: true, out }
-  } catch (e) {
-    // 超时/非零退出/命令不存在都到这;只留第一行,报告里够定位即可
-    return { ok: false, out: String(e?.message ?? e).split('\n')[0].slice(0, 200) }
-  }
-}
 
 function firstLine(s) {
   return String(s ?? '').split('\n')[0].trim().slice(0, 80)
@@ -115,73 +101,137 @@ function dataRootsFromLedger() {
 }
 
 /**
- * 步骤一:逐家「探测版本 → 升级 → 逼会话」。
- * 版本没变就不跑会话(省额度、省时间);版本变了才跑 —— 新会话的目的就是
- * 让新版本写下它的格式。单家任何失败都不中断其他家,失败进 sponsored[id] 的
- * error 字段,由 applyFreshness 把对应的 🟢 降级成 🟠(宁可黄也不假绿)。
+ * 步骤一:逐家「探测版本 → 问上游有没有新版 → 升级 → 逼会话」。
+ * 升级与否由 decideUpgrade 决定(nas-targets.mjs):npm 类先 `npm view` 比远端,
+ * 二进制安装器类按周期强制重装。跑不跑会话由 shouldRunSession 决定:本轮装过,
+ * 或当前版本还没有自己的数据。单家任何失败都不中断其他家,失败进 sponsored[id]
+ * 的 error 字段,由 applyFreshness 把对应的 🟢 降级成 🟠(宁可黄也不假绿)。
+ *
+ * ⚠ 版本水位**逐家落盘**,不等整轮结束:一轮可能跑一小时以上(omp 的 300MB
+ * 安装器 NAS 实测 40 分钟),中途被单元超时/人工 stop 打断时,已跑完的几家不能
+ * 白跑 —— 不落盘的话 versions.json 还是旧的,第二天安装器类又判「距上次升级
+ * 满 7 天」再强制重装,天天如此,上报永远走不到最后一步。dry-run 不写盘。
  */
 function updateAndSession(ledgerRoots, nasState) {
   const sponsored = {}
   for (const a of NAS_AGENTS) {
     if (!ledgerRoots[a.id]) continue
-    const fact = { version: null, updatedAt: null, dataAt: null, versionError: null, sessionError: null, sessionRan: false }
+    const fact = processAgent(a, ledgerRoots[a.id], nasState.versions?.[a.id])
     sponsored[a.id] = fact
-
-    const v1 = runStep(a.versionCmd, 20_000)
-    let version = v1.ok ? firstLine(v1.out) : null
-    const prev = nasState.versions?.[a.id]
-
-    if (skipUpdate) {
-      // 调试路径:沿用持久化的版本元数据,不升级不跑会话
-      fact.version = version ?? prev?.version ?? null
-      fact.updatedAt = prev?.updatedAt ?? null
-      fact.dataAt = scanLatestMtime(ledgerRoots[a.id], HOME)
-      continue
-    }
-
-    // 版本探测失败不直接放弃:可能 CLI 坏了/被卸了,试着装回来
-    if (!v1.ok) {
-      const fix = runStep(a.updateCmd, 300_000)
-      const v2 = runStep(a.versionCmd, 20_000)
-      if (v2.ok) {
-        version = firstLine(v2.out)
-        log(`${a.id}: 版本探测失败后重装恢复 → ${version}`)
-      } else {
-        fact.versionError = v1.out
-        log(`⚠ ${a.id}: 版本探测失败(${v1.out}),重装也未恢复(${fix.out})`)
-        fact.dataAt = scanLatestMtime(ledgerRoots[a.id], HOME)
-        continue
+    nasState.versions ??= {}
+    // 版本探测失败且重装也没恢复时 fact 里是 null/null —— 不能把上一轮的水位
+    // 覆盖掉:decideUpgrade 的 prevUpdatedAt 变 null 后 ageDays=Infinity,
+    // 安装器类下一轮就判「满 7 天」强制重装(omp 一次 300MB / 40 分钟)。
+    const prev = nasState.versions[a.id]
+    if (fact.version != null || fact.updatedAt != null) {
+      nasState.versions[a.id] = {
+        version: fact.version ?? prev?.version ?? null,
+        updatedAt: fact.updatedAt ?? prev?.updatedAt ?? null
       }
     }
-
-    const changed = !prev || (version && version !== prev.version)
-    if (changed) {
-      const upd = runStep(a.updateCmd, 300_000)
-      if (!upd.ok) {
-        fact.versionError = `升级失败: ${upd.out}`
-        log(`⚠ ${a.id}: 升级失败(${upd.out})`)
-        fact.dataAt = scanLatestMtime(ledgerRoots[a.id], HOME)
-        continue
-      }
-      const v2 = runStep(a.versionCmd, 20_000)
-      fact.version = v2.ok ? firstLine(v2.out) : version
-      fact.updatedAt = new Date().toISOString()
-      fact.sessionRan = true
-      log(`${a.id}: ${prev?.version ?? '(首次)'} → ${fact.version},跑最小会话逼新格式…`)
-      const sess = runStep(a.sessionCmd, 180_000)
-      if (!sess.ok) {
-        fact.sessionError = sess.out
-        log(`⚠ ${a.id}: 最小会话失败(${sess.out})—— 若是登录过期,需人工重新登录`)
-      }
-    } else {
-      fact.version = version
-      fact.updatedAt = prev.updatedAt ?? null
-      fact.sessionRan = false
-      log(`${a.id}: 版本未变(${version}),跳过升级与会话`)
-    }
-    fact.dataAt = scanLatestMtime(ledgerRoots[a.id], HOME)
+    if (!dryRun) saveNasState({ ...nasState, lastError: null })
   }
   return sponsored
+}
+
+/**
+ * 单家处理。返回运行时事实(applyFreshness / 报告 / 面板的输入),任何失败都不抛。
+ */
+function processAgent(a, root, prev) {
+  const fact = { version: null, updatedAt: null, dataAt: null, versionError: null, sessionError: null, sessionRan: false }
+  const timeout = a.updateTimeoutMs ?? 300_000
+  const runSession = (why) => {
+    fact.sessionRan = true
+    log(`${a.id}: ${why},跑最小会话逼新格式…`)
+    const sess = runStep(a.sessionCmd, 180_000, a.sessionEnv ?? null)
+    if (!sess.ok) {
+      fact.sessionError = sess.out
+      log(`⚠ ${a.id}: 最小会话失败(${sess.out})—— 若是登录过期,需人工重新登录`)
+    }
+  }
+
+  const v1 = runStep(a.versionCmd, 20_000)
+  let version = v1.ok ? firstLine(v1.out) : null
+
+  if (skipUpdate) {
+    // 调试路径:沿用持久化的版本元数据,不升级不跑会话
+    fact.version = version ?? prev?.version ?? null
+    fact.updatedAt = prev?.updatedAt ?? null
+    fact.dataAt = scanLatestMtime(root, HOME)
+    return fact
+  }
+
+  // 本轮跑过 updateCmd 的时刻(重装恢复 / 升级);没跑过就是 null
+  let installedAt = null
+
+  // 版本探测失败不直接放弃:可能 CLI 坏了/被卸了,试着装回来
+  if (!v1.ok) {
+    const fix = runStep(a.updateCmd, timeout)
+    const v2 = runStep(a.versionCmd, 20_000)
+    if (v2.ok) {
+      version = firstLine(v2.out)
+      installedAt = new Date().toISOString()
+      log(`${a.id}: 版本探测失败后重装恢复 → ${version}`)
+    } else {
+      fact.versionError = v1.out
+      log(`⚠ ${a.id}: 版本探测失败(${v1.out}),重装也未恢复(${fix.out})`)
+      fact.dataAt = scanLatestMtime(root, HOME)
+      return fact
+    }
+  }
+
+  // 先问上游再决定装不装(decideUpgrade)。旧实现只比较「当前版本 vs 上次
+  // 记录」—— 可探针自己从不升级,当前版本永远不变,等于从不升级:11-22 到
+  // 12-05 这 11 家一次没升过,「0 漂移」验的全是旧格式。
+  let remote = null
+  if (a.latestCmd) {
+    const r = runStep(a.latestCmd, 60_000)
+    if (r.ok) remote = firstLine(r.out)
+    else log(`⚠ ${a.id}: 远端版本探测失败(${r.out}),退回按周期强制升级`)
+  }
+  const { upgrade, reason } = decideUpgrade({
+    current: version,
+    remote,
+    // 重装恢复也算本轮升过:安装器类不能再按旧水位强制重装第二遍(omp 一遍 40 分钟)
+    prevUpdatedAt: installedAt ?? prev?.updatedAt,
+    forceUpgradeDays: a.forceUpgradeDays
+  })
+
+  fact.version = version
+  if (upgrade) {
+    const upd = runStep(a.updateCmd, timeout)
+    if (!upd.ok) {
+      // 装的还是旧版本:水位不动,明天接着试(安装器类按周期、npm 类按远端版本)
+      fact.updatedAt = prev?.updatedAt ?? null
+      fact.versionError = `升级失败: ${upd.out}`
+      log(`⚠ ${a.id}: 升级失败(${upd.out})`)
+      fact.dataAt = scanLatestMtime(root, HOME)
+      return fact
+    }
+    const v2 = runStep(a.versionCmd, 20_000)
+    fact.version = v2.ok ? firstLine(v2.out) : version
+    installedAt = new Date().toISOString()
+  }
+
+  const dataBefore = scanLatestMtime(root, HOME)
+  // 重装恢复之前装的是什么版本无从得知,拿上次记录的比
+  const before = v1.ok ? version : prev?.version
+  const versionChanged = normalizeVersion(fact.version) !== normalizeVersion(before)
+  const installed = Boolean(installedAt)
+  if (shouldRunSession({ installed, versionChanged, dataAt: dataBefore, updatedAt: prev?.updatedAt })) {
+    // 版本没变还跑会话只有两种原因,日志里要分清(数据新不新与「装过」无关)
+    const why = versionChanged
+      ? `${before ?? '?'} → ${fact.version}(${v1.ok ? reason : '重装恢复'})`
+      : installed
+        ? `重装后仍是 ${fact.version}(版本没变)`
+        : `仍是 ${fact.version},但数据早于该版本的更新时间`
+    runSession(why)
+  } else {
+    log(`${a.id}: 已是最新(${fact.version},${reason}),跳过升级与会话`)
+  }
+  fact.updatedAt = installedAt ?? prev?.updatedAt ?? null
+  fact.dataAt = fact.sessionRan ? scanLatestMtime(root, HOME) : dataBefore
+  return fact
 }
 
 /** 跑黑盒检查,拿 JSON。子进程而非 import,与 dev 探针同款(工具与生产代码解耦) */
@@ -275,6 +325,52 @@ function renderReport(data, sponsored, downgraded) {
   return { day, text: L.join('\n') }
 }
 
+/**
+ * 上传云端前的隐私清洗:剥掉本机 home 目录、绝对路径与会话 UUID/rollout 文件名,
+ * 且不传本地 `source` 路径字段(与 dev 探针对齐)。
+ */
+export function scrubNasText(text, homeDir = HOME) {
+  let t = String(text ?? '')
+  if (homeDir) {
+    const parts = homeDir.replace(/[\\/]+$/, '').split(/[\\/]+/).filter(Boolean)
+    if (parts.length > 0) {
+      const escParts = parts.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      const prefix = homeDir.startsWith('/') ? '\\/' : ''
+      const homeRe = new RegExp(prefix + escParts.join('[\\\\/]+'), 'gi')
+      t = t.replace(homeRe, '~')
+    }
+  }
+  t = t.replace(/\/(?:home|Users)\/[^/\s"'`|,;():]+/g, '~')
+  t = t.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`|,;():]+/gi, '~')
+  t = t.replace(
+    /[A-Za-z]:[\\/](?:[^\\/"'`|,;:\r\n]+[\\/])*[^\\/\s"'`|,;():\r\n]+(?: +[A-Za-z0-9._-]+)*/g,
+    '<path>'
+  )
+  t = t.replace(/rollout-[0-9T:-]+-[0-9a-f-]{8,}(\.[A-Za-z0-9._-]+)?/gi, '<session>$1')
+  t = t.replace(
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[A-Za-z0-9._-]+)?/gi,
+    '<uuid>$1'
+  )
+  return t
+}
+
+export function scrubNasProbePayload(data, homeDir = HOME) {
+  const scrubbed = (data?.results ?? []).slice(0, 64).map((r) => ({
+    id: r.id,
+    verdict: r.verdict,
+    version: r.version ?? null,
+    dataAt: r.dataAt ?? null,
+    ...(r.detail != null ? { detail: scrubNasText(r.detail, homeDir).slice(0, 240) } : {}),
+    ...(Array.isArray(r.missingTables) ? { missingTables: r.missingTables } : {}),
+    ...(r.missingColumns && typeof r.missingColumns === 'object' ? { missingColumns: r.missingColumns } : {}),
+    ...(Array.isArray(r.hits) ? { hits: r.hits.slice(0, 10) } : {})
+  }))
+  return {
+    checkedAt: data?.checkedAt ?? new Date().toISOString(),
+    results: scrubbed
+  }
+}
+
 async function report(data) {
   if (!endpoint) {
     log('未设 PROBE_ENDPOINT,跳过云端上报')
@@ -290,8 +386,9 @@ async function report(data) {
     } catch (e) {
       log(`读不到台账,契约指纹留空: ${e?.message ?? e}`)
     }
-    // source:'nas' —— 云端按 agent 合并两源(dev/nas),谁也不能整体覆盖谁
-    const payload = { ...data, ledgerHash: hash, source: 'nas' }
+    // source:'nas' —— 云端按 agent 合并两源(dev/nas),谁也不能整体覆盖谁;
+    // 上传前剥掉本机路径与会话文件名
+    const payload = { ...scrubNasProbePayload(data), ledgerHash: hash, source: 'nas' }
 
     // 同 dev 探针:链路抖动按「重试是正常路径」处理
     const MAX_ATTEMPTS = 4
@@ -345,83 +442,92 @@ async function report(data) {
 
 // ── 主流程 ───────────────────────────────────────────────────────────────────
 
-// 台账/检查器跟随 main:NAS 的契约判定必须与看板服务端同源,否则指纹校验
-// 会报「契约不一致」。github 的 git 链路抖动是常态(见 DEPLOY.md),重试 3 次;
-// 全部失败用本地版本继续 —— 检查不能因链路问题整体罢工,报告里可见。
-for (let i = 1; i <= 3; i++) {
-  const pull = runStep(['git', '-C', REPO, 'pull', '--ff-only'], 120_000)
-  if (pull.ok) {
-    log(`git pull: ${firstLine(pull.out) || '已是最新'}`)
-    break
+async function main() {
+  // 台账/检查器跟随 main:NAS 的契约判定必须与看板服务端同源,否则指纹校验
+  // 会报「契约不一致」。github 的 git 链路抖动是常态(见 DEPLOY.md),重试 3 次;
+  // 全部失败用本地版本继续 —— 检查不能因链路问题整体罢工,报告里可见。
+  for (let i = 1; i <= 3; i++) {
+    const pull = runStep(['git', '-C', REPO, 'pull', '--ff-only'], 120_000)
+    if (pull.ok) {
+      log(`git pull: ${firstLine(pull.out) || '已是最新'}`)
+      break
+    }
+    log(`⚠ git pull 第 ${i}/3 次失败(${pull.out})${i < 3 ? ',6s 后重试' : ' —— 用本地版本继续'}`)
+    if (i < 3) await new Promise((r) => setTimeout(r, 6_000))
   }
-  log(`⚠ git pull 第 ${i}/3 次失败(${pull.out})${i < 3 ? ',6s 后重试' : ' —— 用本地版本继续'}`)
-  if (i < 3) await new Promise((r) => setTimeout(r, 6_000))
-}
 
-const nasState = loadNasState()
-const ledgerRoots = dataRootsFromLedger()
-const sponsored = updateAndSession(ledgerRoots, nasState)
-nasState.versions = Object.fromEntries(
-  Object.entries(sponsored).map(([id, s]) => [id, { version: s.version, updatedAt: s.updatedAt }])
-)
-nasState.lastRunAt = new Date().toISOString()
-
-const blackbox = runBlackbox()
-const { results, downgraded } = applyFreshness(blackbox.results, sponsored)
-const data = { ...blackbox, results }
-
-/**
- * lastRun:面板(scripts/nas-panel.mjs)的唯一数据源 —— 每轮结束把「这轮发生了
- * 什么」压成结构化摘要落盘。没有它,面板只能解析 markdown 报告或 SSH 翻日志。
- * 登录态信号 = sessionOk:本轮跑了最小会话(版本变了)记本轮成败;没跑(版本
- * 未变)沿用上轮值 —— 没跑会话就没有新信号,不能把「没测」写成「通过」。
- * upload 由 report() 回填(上报发生在写盘之后)。
- */
-const prevAgents = nasState.lastRun?.agents ?? {}
-nasState.lastRun = {
-  at: nasState.lastRunAt,
-  agents: Object.fromEntries(
-    Object.entries(sponsored).map(([id, s]) => {
-      const ran = s.sessionRan === true
-      return [
-        id,
-        {
-          version: s.version,
-          verdict: results.find((r) => r.id === id)?.verdict ?? null,
-          sessionOk: ran ? !s.sessionError : (prevAgents[id]?.sessionOk ?? null),
-          sessionAt: ran ? nasState.lastRunAt : (prevAgents[id]?.sessionAt ?? null),
-          sessionError: ran && s.sessionError ? s.sessionError : null,
-          dataAt: s.dataAt ?? null
-        }
-      ]
-    })
+  const nasState = loadNasState()
+  const ledgerRoots = dataRootsFromLedger()
+  const sponsored = updateAndSession(ledgerRoots, nasState)
+  // versions 已在 updateAndSession 里逐家写入,这里只清掉已不在看守表/台账里的旧条目
+  nasState.versions = Object.fromEntries(
+    Object.entries(nasState.versions ?? {}).filter(([id]) => id in sponsored)
   )
+  nasState.lastRunAt = new Date().toISOString()
+
+  const blackbox = runBlackbox()
+  const { results, downgraded } = applyFreshness(blackbox.results, sponsored)
+  const data = { ...blackbox, results }
+
+  /**
+   * lastRun:面板(scripts/nas-panel.mjs)的唯一数据源 —— 每轮结束把「这轮发生了
+   * 什么」压成结构化摘要落盘。没有它,面板只能解析 markdown 报告或 SSH 翻日志。
+   * 登录态信号 = sessionOk:本轮跑了最小会话(版本变了)记本轮成败;没跑(版本
+   * 未变)沿用上轮值 —— 没跑会话就没有新信号,不能把「没测」写成「通过」。
+   * upload 由 report() 回填(上报发生在写盘之后)。
+   */
+  const prevAgents = nasState.lastRun?.agents ?? {}
+  nasState.lastRun = {
+    at: nasState.lastRunAt,
+    agents: Object.fromEntries(
+      Object.entries(sponsored).map(([id, s]) => {
+        const ran = s.sessionRan === true
+        return [
+          id,
+          {
+            version: s.version,
+            verdict: results.find((r) => r.id === id)?.verdict ?? null,
+            sessionOk: ran ? !s.sessionError : (prevAgents[id]?.sessionOk ?? null),
+            sessionAt: ran ? nasState.lastRunAt : (prevAgents[id]?.sessionAt ?? null),
+            sessionError: ran && s.sessionError ? s.sessionError : null,
+            dataAt: s.dataAt ?? null
+          }
+        ]
+      })
+    )
+  }
+
+  if (!dryRun) saveNasState({ ...nasState, lastError: null })
+
+  const rep = renderReport(data, sponsored, downgraded)
+  if (dryRun) {
+    console.log('\n--- (dry-run,未写盘未上报) ---')
+    console.log(rep.text)
+  } else {
+    fs.mkdirSync(REPORTS, { recursive: true })
+    const file = path.join(REPORTS, `${rep.day}.md`)
+    fs.writeFileSync(file, rep.text, 'utf-8')
+    log(`报告已写入 ${file}`)
+    // 上报结果回填 lastRun 并再落一次盘 —— 面板要能显示「上报到云端成没成」
+    const upload = await report(data)
+    const st = loadNasState()
+    st.lastRun = nasState.lastRun
+    st.lastRun.upload = { at: new Date().toISOString(), ok: upload.ok, error: upload.error ?? null }
+    saveNasState({ ...st, lastError: null })
+  }
+
+  const drift = results.filter((r) => r.verdict === 'drift')
+  const stale = results.filter((r) => r.verdict === 'stale')
+  log(
+    `完成:🔴 ${drift.length} 漂移 · 🟠 ${stale.length} 数据过期` +
+      (drift.length ? ` —— 需适配发版` : '') +
+      (stale.length ? ` —— 过期家需人工检查登录态` : '')
+  )
+  process.exit(drift.length ? 1 : 0)
 }
 
-if (!dryRun) saveNasState({ ...nasState, lastError: null })
-
-const rep = renderReport(data, sponsored, downgraded)
-if (dryRun) {
-  console.log('\n--- (dry-run,未写盘未上报) ---')
-  console.log(rep.text)
-} else {
-  fs.mkdirSync(REPORTS, { recursive: true })
-  const file = path.join(REPORTS, `${rep.day}.md`)
-  fs.writeFileSync(file, rep.text, 'utf-8')
-  log(`报告已写入 ${file}`)
-  // 上报结果回填 lastRun 并再落一次盘 —— 面板要能显示「上报到云端成没成」
-  const upload = await report(data)
-  const st = loadNasState()
-  st.lastRun = nasState.lastRun
-  st.lastRun.upload = { at: new Date().toISOString(), ok: upload.ok, error: upload.error ?? null }
-  saveNasState({ ...st, lastError: null })
+const invokedDirectly =
+  process.argv[1] != null && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (invokedDirectly) {
+  await main()
 }
-
-const drift = results.filter((r) => r.verdict === 'drift')
-const stale = results.filter((r) => r.verdict === 'stale')
-log(
-  `完成:🔴 ${drift.length} 漂移 · 🟠 ${stale.length} 数据过期` +
-    (drift.length ? ` —— 需适配发版` : '') +
-    (stale.length ? ` —— 过期家需人工检查登录态` : '')
-)
-process.exit(drift.length ? 1 : 0)

@@ -47,7 +47,9 @@ html:not([data-theme]) body { background: transparent; }
 /* ---------- rail (icon nav) ---------- */
 .rail {
   width: var(--msql-rail-w); flex-shrink: 0; display: flex; flex-direction: column;
-  align-items: center; padding: 10px 0; gap: 6px;
+  align-items: center;
+  padding: max(10px, min(env(titlebar-area-x, 0px), var(--msql-topbar-h))) 0 10px;
+  gap: 6px;
   background: var(--msql-glass-strong);
   backdrop-filter: blur(var(--msql-blur-strong)) saturate(1.35);
   border-right: 1px solid var(--msql-glass-border);
@@ -85,7 +87,10 @@ html:not([data-theme]) body { background: transparent; }
 /* ---------- topbar ---------- */
 .topbar {
   height: var(--msql-topbar-h); flex-shrink: 0; display: flex; align-items: center; gap: 10px;
-  padding: 0 var(--msql-sp-4);
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-left: max(var(--msql-sp-4), calc(env(titlebar-area-x, 0px) - var(--msql-rail-w) + var(--msql-sp-3)));
+  padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 16px);
   background: var(--msql-glass);
   backdrop-filter: blur(var(--msql-blur)) saturate(1.3);
   border-bottom: 1px solid var(--msql-glass-border);
@@ -95,7 +100,7 @@ html:not([data-theme]) body { background: transparent; }
 .brand { font-family: var(--msql-font-mono); font-weight: 600; font-size: var(--msql-fs-lg); white-space: nowrap; }
 .brand-mark { color: var(--msql-accent); }
 .search {
-  flex: 1; max-width: 560px; padding: 7px 14px; font-size: var(--msql-fs-md);
+  flex: 1; min-width: 120px; max-width: 560px; padding: 7px 14px; font-size: var(--msql-fs-md);
   color: var(--msql-fg); background: var(--msql-input-bg);
   border: 1px solid var(--msql-glass-border); border-radius: var(--msql-radius-md); outline: none;
   transition: border-color var(--msql-t-med), box-shadow var(--msql-t-med);
@@ -196,9 +201,14 @@ html:not([data-theme]) body { background: transparent; }
 .btn-accent:hover { background: color-mix(in srgb, var(--msql-accent) 22%, transparent); box-shadow: 0 0 14px var(--msql-accent-glow); }
 .btn-ghost { background: transparent; border-color: transparent; color: var(--msql-fg-muted); }
 .btn-small { padding: 3px 10px; font-size: var(--msql-fs-sm); }
-.link { background: none; border: none; color: var(--msql-accent-fg-dim); cursor: pointer; font-size: var(--msql-fs-sm); padding: 0; }
-.link:hover { text-decoration: underline; }
-.link.danger { color: var(--msql-danger); }
+.link, button.link {
+  appearance: none; background: none; border: none; box-shadow: none;
+  color: var(--msql-accent-fg-dim); cursor: pointer;
+  font-family: inherit; font-size: var(--msql-fs-sm); line-height: inherit;
+  padding: 0; margin: 0; display: inline;
+}
+.link:hover, button.link:hover { text-decoration: underline; }
+.link.danger, button.link.danger { color: var(--msql-danger); }
 
 .chip {
   padding: 5px 16px; border-radius: 999px; font-size: var(--msql-fs-sm); cursor: pointer;
@@ -214,13 +224,15 @@ html:not([data-theme]) body { background: transparent; }
 
 .field { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
 .field > span { font-size: var(--msql-fs-sm); color: var(--msql-fg-muted); }
+.grow { flex: 1; min-width: 0; }
+.grow-sm { width: 180px; }
 .field input, .field select, .field textarea, input.grow, input.grow-sm {
   padding: 6px 10px; border-radius: var(--msql-radius-sm); font-size: var(--msql-fs-md);
   border: 1px solid var(--msql-glass-border); background: var(--msql-input-bg-soft);
   color: var(--msql-fg); outline: none; font-family: inherit;
   transition: border-color var(--msql-t-med), box-shadow var(--msql-t-med);
 }
-.field input:focus, .field select:focus, .field textarea:focus, input.grow:focus {
+.field input:focus, .field select:focus, .field textarea:focus, input.grow:focus, input.grow-sm:focus {
   border-color: var(--msql-accent); box-shadow: 0 0 0 3px var(--msql-accent-soft);
 }
 .field-row { display: flex; gap: 8px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
@@ -248,6 +260,7 @@ html:not([data-theme]) body { background: transparent; }
   border-color: color-mix(in srgb, var(--msql-accent) 50%, transparent);
 }
 .switch input:checked + .slider::before { transform: translateX(15px); background: var(--msql-accent); }
+.switch input:disabled + .slider { opacity: 0.45; cursor: not-allowed; }
 
 /* ---------- session list ---------- */
 .session-list { flex: 1; overflow-y: auto; min-height: 0; padding-bottom: var(--msql-sp-4); }
@@ -405,8 +418,29 @@ select option { background: var(--msql-bg-solid); color: var(--msql-fg); }
 .load-earlier:hover { color: var(--msql-accent-fg-dim); }
 .msg { border-radius: var(--msql-radius-md); padding: var(--msql-sp-3); border: 1px solid var(--msql-glass-border); background: var(--msql-glass-soft); box-shadow: var(--msql-card-shadow); }
 .msg-user { border-left: 2px solid var(--msql-accent); }
+/* harness 注入的系统文本(user 角色,读侧标注):降权+限高,真实用户输入不再被淹没 */
+.msg-system { opacity: 0.55; }
+.msg-system .msg-content { font-size: var(--msql-fs-sm); color: var(--msql-fg-dim); max-height: 96px; overflow: auto; }
 .msg-assistant { border-left: 2px solid var(--msql-success); }
 .msg-tool { border-left: 2px solid var(--msql-warning); background: var(--msql-tool-bg); }
+/* 思考过程:模型推理原文(默认折叠在过程组里,展开后才显示) */
+.msg-thinking { border-left: 2px solid var(--msql-agent-hermes); background: var(--msql-surface-subtle); }
+.msg-thinking .msg-role { color: var(--msql-agent-hermes); }
+.msg-thinking .msg-content { font-size: var(--msql-fs-sm); color: var(--msql-fg-muted); }
+/* 过程折叠组:连续的思考 / 工具调用 / 系统注入合并成一个可展开卡片 */
+.process-group { border: 1px solid var(--msql-glass-border); border-radius: var(--msql-radius-md); background: var(--msql-surface-faint); overflow: hidden; }
+.process-head {
+  display: flex; align-items: center; gap: var(--msql-sp-2); width: 100%;
+  padding: var(--msql-sp-2) var(--msql-sp-3); border: none; background: transparent;
+  color: var(--msql-fg-muted); cursor: pointer; text-align: left;
+  font-family: inherit; font-size: var(--msql-fs-sm);
+}
+.process-head:hover { background: var(--msql-hover); color: var(--msql-fg); }
+.process-caret { font-family: var(--msql-font-mono); color: var(--msql-fg-dim); flex-shrink: 0; }
+.process-title { flex: 1; min-width: 0; }
+.process-ts { font-family: var(--msql-font-mono); font-size: var(--msql-fs-xs); color: var(--msql-fg-dim); white-space: nowrap; }
+.process-hint { font-size: var(--msql-fs-xs); color: var(--msql-accent-fg-dim); flex-shrink: 0; }
+.process-body { display: flex; flex-direction: column; gap: var(--msql-sp-2); padding: 0 var(--msql-sp-2) var(--msql-sp-2); }
 .msg-role { font-family: var(--msql-font-mono); font-size: var(--msql-fs-xs); color: var(--msql-fg-dim); margin-bottom: 6px; }
 .msg-ts { margin-left: 8px; }
 .msg-content { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: var(--msql-fs-md); line-height: 1.65; font-family: inherit; }
@@ -414,14 +448,14 @@ select option { background: var(--msql-bg-solid); color: var(--msql-fg); }
 /* ---------- badges ---------- */
 .badge {
   font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 7px; border-radius: 999px;
-  border: 1px solid; flex-shrink: 0; letter-spacing: 0.02em;
+  border: 1px solid var(--msql-glass-border-strong); flex-shrink: 0; letter-spacing: 0.02em;
+  color: var(--msql-fg-muted); background: var(--msql-surface-subtle);
 }
 .badge-codex { color: var(--msql-agent-codex); border-color: color-mix(in srgb, var(--msql-agent-codex) 40%, transparent); background: color-mix(in srgb, var(--msql-agent-codex) 8%, transparent); }
 .badge-zcode { color: var(--msql-agent-zcode); border-color: color-mix(in srgb, var(--msql-agent-zcode) 40%, transparent); background: color-mix(in srgb, var(--msql-agent-zcode) 8%, transparent); }
 .badge-hermes { color: var(--msql-agent-hermes); border-color: color-mix(in srgb, var(--msql-agent-hermes) 40%, transparent); background: color-mix(in srgb, var(--msql-agent-hermes) 8%, transparent); }
-.badge-cursor, .badge-gemini, .badge-claudecode, .badge-opencode,
-.badge-qwencode, .badge-kimicli, .badge-codebuddy, .badge-workbuddy, .badge-qoder,
-.badge-dsh { color: var(--msql-fg-muted); border-color: var(--msql-glass-border-strong); background: var(--msql-surface-subtle); }
+.badge-claudecode { color: var(--msql-warning); border-color: color-mix(in srgb, var(--msql-warning) 36%, transparent); background: color-mix(in srgb, var(--msql-warning) 8%, transparent); }
+.badge-antigravity { color: var(--msql-accent-fg); border-color: color-mix(in srgb, var(--msql-accent) 36%, transparent); background: color-mix(in srgb, var(--msql-accent) 10%, transparent); }
 
 /* ---------- search hits ---------- */
 .hit {
@@ -479,12 +513,118 @@ select option { background: var(--msql-bg-solid); color: var(--msql-fg); }
 }
 .mem-project-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
 
+/* ---------- 分层记忆标签 / L0 交接卡 / 整理记录抽屉 ---------- */
+.mem-toolbar-tabs {
+  display: flex; align-items: center; gap: 6px; padding: 0 18px 10px; flex-wrap: wrap;
+}
+.tier-tab {
+  padding: 4px 10px; border-radius: 999px; font-size: var(--msql-fs-xs); cursor: pointer;
+  background: var(--msql-surface-subtle); color: var(--msql-fg-muted);
+  border: 1px solid var(--msql-glass-border);
+  transition: all var(--msql-t-fast) var(--msql-ease);
+}
+.tier-tab:hover { color: var(--msql-fg); border-color: var(--msql-glass-border-strong); }
+.tier-tab.active {
+  background: var(--msql-accent-soft); color: var(--msql-accent-fg);
+  border-color: color-mix(in srgb, var(--msql-accent) 40%, transparent);
+  font-weight: 600;
+}
+.tier-pill {
+  font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--msql-glass-border);
+}
+.tier-pill.core {
+  color: var(--msql-success);
+  background: color-mix(in srgb, var(--msql-success) 10%, transparent);
+  border-color: color-mix(in srgb, var(--msql-success) 35%, transparent);
+}
+.tier-pill.recall {
+  color: var(--msql-fg-muted);
+  background: var(--msql-surface-subtle);
+}
+.topic-tag {
+  font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 6px; border-radius: 4px;
+  color: var(--msql-accent-fg-dim);
+  background: color-mix(in srgb, var(--msql-accent) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--msql-accent) 22%, transparent);
+}
+.superseded-tag {
+  font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 6px; border-radius: 4px;
+  color: var(--msql-warning-fg);
+  background: color-mix(in srgb, var(--msql-warning) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--msql-warning) 30%, transparent);
+}
+.mem-edit input[type='text'] {
+  padding: 5px 9px; border-radius: var(--msql-radius-sm); background: var(--msql-input-bg-soft);
+  border: 1px solid var(--msql-glass-border); color: var(--msql-fg); font-family: inherit; font-size: var(--msql-fs-sm);
+}
+
+/* L0 工作台交接卡 */
+.handoff-section {
+  margin: 0 18px 12px; padding: 10px 12px; border-radius: var(--msql-radius-md);
+  background: color-mix(in srgb, var(--msql-accent) 5%, var(--msql-glass-soft));
+  border: 1px solid color-mix(in srgb, var(--msql-accent) 24%, var(--msql-glass-border));
+}
+.handoff-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;
+}
+.handoff-title {
+  font-size: var(--msql-fs-sm); font-weight: 600; color: var(--msql-accent-fg);
+}
+.handoff-sub { font-size: var(--msql-fs-xs); color: var(--msql-fg-dim); }
+.handoff-list { display: flex; flex-direction: column; gap: 8px; }
+.handoff-card {
+  padding: 9px 11px; border-radius: var(--msql-radius-sm);
+  background: var(--msql-glass-soft); border: 1px solid var(--msql-glass-border);
+}
+.handoff-card.stale { opacity: 0.65; }
+.handoff-card-top {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;
+  font-size: var(--msql-fs-xs); color: var(--msql-fg-dim);
+}
+.handoff-badge {
+  font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 6px; border-radius: 999px;
+}
+.handoff-badge.fresh {
+  color: var(--msql-success);
+  background: color-mix(in srgb, var(--msql-success) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--msql-success) 32%, transparent);
+}
+.handoff-badge.stale {
+  color: var(--msql-fg-dim);
+  background: var(--msql-surface-subtle);
+  border: 1px solid var(--msql-glass-border);
+}
+.handoff-field { font-size: var(--msql-fs-sm); line-height: 1.55; margin: 3px 0; color: var(--msql-fg); white-space: pre-wrap; }
+.handoff-field strong { color: var(--msql-fg-muted); font-weight: 600; margin-right: 4px; }
+.handoff-files { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
+.handoff-file {
+  font-family: var(--msql-font-mono); font-size: 11px; padding: 1px 6px; border-radius: 4px;
+  background: var(--msql-input-bg); color: var(--msql-fg-muted);
+  border: 1px solid var(--msql-glass-border);
+}
+
+/* 整理记录（可撤销）面板 */
+.batch-panel {
+  margin: 0 18px 12px; padding: 10px 12px; border-radius: var(--msql-radius-md);
+  background: var(--msql-glass-soft); border: 1px solid var(--msql-glass-border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.batch-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 7px 9px; border-radius: var(--msql-radius-sm);
+  background: var(--msql-surface-subtle); border: 1px solid var(--msql-border-faint);
+  font-size: var(--msql-fs-xs); color: var(--msql-fg-muted);
+}
+.batch-row.reverted { opacity: 0.55; }
+.batch-stats { font-family: var(--msql-font-mono); color: var(--msql-fg); }
+
 /* (笔记与知识图谱已下线 —— 相关的 notes-* / graph-* 样式随之移除) */
 
 /* ---------- settings ---------- */
 .settings-pane { flex: 1; display: flex; flex-direction: row; min-width: 0; }
 
-.settings-body { padding: 0 18px var(--msql-sp-6); max-width: 860px; }
+.settings-body { padding: var(--msql-sp-4) 18px var(--msql-sp-6); max-width: 860px; }
 section { margin-bottom: var(--msql-sp-5); }
 section h3 { font-size: var(--msql-fs-lg); margin: 0 0 4px; font-weight: 600; }
 .plugin-row { padding: 8px 0; border-bottom: 1px solid var(--msql-glass-border); }
@@ -508,6 +648,24 @@ section h3 { font-size: var(--msql-fs-lg); margin: 0 0 4px; font-weight: 600; }
   color: var(--msql-accent-fg);
   background: color-mix(in srgb, var(--msql-accent) 12%, transparent);
   border-bottom: 1px solid color-mix(in srgb, var(--msql-accent) 28%, transparent);
+}
+
+/* 「有 agent 比 MemorySQL 先启动」:那之前打开的会话里没有 memorysql 工具。
+   是提醒不是报错,用 warning 色;文案较长,文本段可换行、按钮不跟着拉伸 */
+.mcp-early-banner {
+  color: var(--msql-warning-fg);
+  background: color-mix(in srgb, var(--msql-warning) 12%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--msql-warning) 28%, transparent);
+}
+.mcp-early-text { flex: 1; min-width: 0; line-height: 1.45; }
+.mcp-early-hint {
+  padding: 8px 12px;
+  font-size: var(--msql-fs-sm);
+  line-height: 1.55;
+  color: var(--msql-warning-fg);
+  background: color-mix(in srgb, var(--msql-warning) 12%, transparent);
+  border-left: 2px solid var(--msql-warning);
+  border-radius: 6px;
 }
 
 /* agent capture rows */

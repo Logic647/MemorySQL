@@ -125,7 +125,8 @@ export function parseGrokSessionDir(dir: string): RawSession | null {
     }
   }
   for (const m of messages) if (typeof m.content === 'string' && !m.content.trim()) m.content = ''
-  if (!messages.some((m) => m.content.trim())) return null
+  const cleanMessages = messages.filter((m) => m.content.length > 0)
+  if (cleanMessages.length === 0) return null
   const id = summary.info?.id?.trim() || path.basename(dir)
   const kind = summary.session_kind?.trim() ?? ''
   const isSubagent = kind.toLowerCase().startsWith('subagent')
@@ -138,8 +139,9 @@ export function parseGrokSessionDir(dir: string): RawSession | null {
     startedAt: startedAt ?? secondsOf(summary.created_at),
     endedAt: endedAt ?? secondsOf(summary.created_at),
     title,
-    messages,
+    messages: cleanMessages,
     rawPath: path.join(dir, 'updates.jsonl'),
-    ...(isSubagent && parent && parent !== id ? { isSubagent: true, parentExternalId: parent } : {})
+    ...(isSubagent ? { isSubagent: true } : {}),
+    ...(isSubagent && parent && parent !== id ? { parentExternalId: parent } : {})
   }
 }

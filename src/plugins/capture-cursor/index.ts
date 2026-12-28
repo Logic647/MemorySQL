@@ -12,13 +12,20 @@ export default createCapturePlugin({
   defaultRoot: os.homedir(),
   sourceExists: (home) => findCursorDbs(home, userDataDir('roaming')).length > 0,
   collect: (home) => {
+    const dbs = findCursorDbs(home, userDataDir('roaming'))
     const sessions = []
-    for (const dbPath of findCursorDbs(home, userDataDir('roaming'))) {
+    let openedAny = false
+    let firstError: unknown = null
+    for (const dbPath of dbs) {
       try {
         sessions.push(...parseCursorDb(dbPath))
-      } catch {
-        /* skip unreadable dbs */
+        openedAny = true
+      } catch (err) {
+        if (firstError === null) firstError = err
       }
+    }
+    if (dbs.length > 0 && !openedAny && firstError !== null) {
+      throw firstError
     }
     return sessions
   }

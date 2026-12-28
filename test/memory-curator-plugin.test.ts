@@ -4,6 +4,7 @@ import { CORE_MIGRATIONS } from '../src/plugins/core-schema/migrations'
 import { DIGEST_MIGRATIONS } from '../src/plugins/project-digest/migrations'
 import { CURATOR_MIGRATIONS } from '../src/plugins/memory-curator/migrations'
 import curatorPlugin from '../src/plugins/memory-curator/index'
+import { LlmTruncatedError } from '../src/plugins/summarizer-llm/index'
 import { EventBus } from '../src/main/core/event-bus'
 import type { PluginContext } from '../src/main/core/plugin-host'
 
@@ -53,9 +54,10 @@ const refine = {
   }
 }
 
-function initPlugin(): void {
+function initPlugin(extra: { headless?: boolean } = {}): void {
   const ctx = {
     id: 'memory-curator',
+    headless: extra.headless,
     log: { info: () => {}, warn: () => {}, error: () => {} },
     db: { migrate: () => {}, sqlite: db },
     settings: {
@@ -160,11 +162,15 @@ describe('memory-curator plugin', () => {
     const added = projectRows.find((r) => r.content === '新项目事实')
     expect(added?.source).toBe('llm-curator:project:1')
     expect(added?.status).toBe('active')
-    // 规则提炼候选被自动整理接管;收工汇报候选保留(仍是总结素材)
+    // 自动整理不再静默 retire 未被 LLM 指定的候选/历史条目;所有变更写入可撤销批次
     const distilled = projectRows.find((r) => r.content === '规则提炼的旧候选')
-    expect(distilled?.status).toBe('retired')
+    expect(distilled?.status).toBe('candidate')
     const progress = projectRows.find((r) => r.content === '收工汇报候选')
     expect(progress?.status).toBe('candidate')
+    const batches = (await handlers.get('batches')!({ projectId: 1 })) as Array<{ id: number; added: number; updated: number }>
+    expect(batches.length).toBeGreaterThanOrEqual(1)
+    expect(batches[0].added).toBe(1)
+    expect(batches[0].updated).toBe(1)
     // 状态表记录 digest id,重复事件不会再次调用
     const state = db.prepare(`SELECT * FROM memory_curation_state WHERE project_id = 1`).get() as Record<string, unknown>
     expect(state.last_digest_id).toBe(1)
@@ -260,5 +266,74 @@ describe('memory-curator plugin', () => {
     const projectCalls = refineCalls.filter((c) => (c.opts?.system ?? '').includes('项目记忆整理器'))
     expect(projectCalls).toHaveLength(2)
     expect(projectCalls[1].opts?.system).toContain('上一次输出无法解析')
+  })
+
+  /**
+   * magpie 插件 issue #2616 的桌面端版本:LLM 输出被 token 上限截断。
+   * 以前「含 `"project":` 但解析不了」的回包按**无变更**记成功 —— 水位推进、旧候选被
+   * retire,模型本来要做的变更全丢,而且下一轮不会重试。
+   */
+  it('半截 JSON(含 "project": 但解析不了)不再当作无变更:重问后记失败,不推进水位,不停用候选', async () => {
+    refineImpl = async (_prompt, opts) => {
+      if ((opts?.system ?? '').includes('项目记忆整理器')) {
+        return '{"project": [{"op": "add", "kind": "fact", "content": "被截断的'
+      }
+      return JSON.stringify({ global: [] })
+    }
+    events.emit('digest:completed', { projectId: 1, digestId: 1 })
+    await wait(500)
+
+    const projectCalls = refineCalls.filter((c) => (c.opts?.system ?? '').includes('项目记忆整理器'))
+    // 第一次解析不了 → 严格提示重问一次 → 仍然不行 → 记失败
+    expect(projectCalls).toHaveLength(2)
+    const state = db
+      .prepare(`SELECT last_error, last_digest_id FROM memory_curation_state WHERE project_id = 1`)
+      .get() as { last_error: string | null; last_digest_id: number | null }
+    expect(state.last_error).toContain('无法解析')
+    expect(state.last_digest_id).toBeNull()
+    // 候选必须原样保留 —— 以前这条路径会把它们 retire 掉
+    const distilled = db.prepare(`SELECT status FROM memories WHERE content = '规则提炼的旧候选'`).get() as {
+      status: string
+    }
+    expect(distilled.status).toBe('candidate')
+  })
+
+  it('llm-refine 报截断:curator 自身不重试(提额重试在 llm-refine 内完成),记为失败且不动候选', async () => {
+    refineImpl = async (_prompt, opts) => {
+      if ((opts?.system ?? '').includes('项目记忆整理器')) throw new LlmTruncatedError(5000)
+      return JSON.stringify({ global: [] })
+    }
+    events.emit('digest:completed', { projectId: 1, digestId: 1 })
+    // 若被当成网络抖动,1.5s 后会重试 —— 等过那个点再数
+    await wait(2200)
+
+    const projectCalls = refineCalls.filter((c) => (c.opts?.system ?? '').includes('项目记忆整理器'))
+    expect(projectCalls).toHaveLength(1)
+    const state = db
+      .prepare(`SELECT last_error, last_digest_id FROM memory_curation_state WHERE project_id = 1`)
+      .get() as { last_error: string | null; last_digest_id: number | null }
+    expect(state.last_error).toContain('截断')
+    expect(state.last_digest_id).toBeNull()
+    const distilled = db.prepare(`SELECT status FROM memories WHERE content = '规则提炼的旧候选'`).get() as {
+      status: string
+    }
+    expect(distilled.status).toBe('candidate')
+  })
+
+  /**
+   * 无头命令(--digest)与 GUI 实例并存:总结在无头进程里跑完后,不能在这个进程里接着
+   * 整理 —— GUI 那边会由自己的 digest:completed 触发。两个进程各整理一遍是 magpie
+   * 插件 issue #2617 的同一类问题。
+   */
+  it('ctx.headless(无头命令进程):digest:completed 不触发整理', async () => {
+    events = new EventBus()
+    initPlugin({ headless: true })
+    events.emit('digest:completed', { projectId: 1, digestId: 1 })
+    await wait(300)
+    expect(refineCalls).toHaveLength(0)
+    const state = db.prepare(`SELECT COUNT(*) n FROM memory_curation_state WHERE project_id = 1`).get() as {
+      n: number
+    }
+    expect(state.n).toBe(0)
   })
 })

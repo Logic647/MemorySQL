@@ -4,569 +4,1293 @@
 
 ---
 
-## 2026-12-26 · magpie 插件 0.9.3：与应用双向记忆同步（记忆 + L0 交接卡）
+## 2026-12-26 · v0.8.2 发版(会话详情折叠思考/工具调用 + 捕获模型思考 + 截断自动提额 + 应用↔插件双向记忆同步)
 
-- **背景**：应用库与插件内置库默认隔离，此前仅有只读「从应用导入会话」（0.8.0）；新增默认关闭、可在记忆页开启的双向记忆同步。
-- **Schema v6**：`memories` 增 `memory_uid`/`device_id`，`project_handoffs` 增 `handoff_uid`/`device_id`；唯一索引 + 启动自愈回填 + `AFTER INSERT` 触发器自动补 UID；FTS 更新触发器收窄到 `content, topic_key` 避免 uid 赋值触发无谓重建/递归。
-- **插件模块 `lib/backend/app-memory-sync.mjs`**：`exportPluginChanges`（墓碑/状态归一/项目路径/设备 ID 兜底）、`mergeFromApp`（LWW + 同毫秒 deviceId 破平 + 墓碑保护 + 内容认领 uid + 项目路径解析/建档 + 交接卡）、`exchangeWithApp`（POST 应用 `/memory-sync`，60s 重叠游标）、配置存 `meta`（`app_sync_enabled/last_at/last_result/last_error`、`plugin_device_id`）。
-- **embedded / service / UI**：开启即同步、本地写入/整理/撤销 1.5s 防抖推、60s 后台拉、应用不可用保留配置重试；`ui.appSyncStatus/setAppSync/runAppSync`；`service.mjs` 增 `/api/app/sync{,/config,/run}`；记忆页新增折叠区「与应用双向同步记忆」（开关/状态/上次同步计数/立即同步）。
-- **验证**：`node --test` **95 项（94 pass / 1 skip / 0 fail）**；magpie 自带 Bun 1.4.5 **93 pass / 1 skip**；与桌面端应用 `exchangeMemorySync` 临时 HTTP 联调双向通过（记忆/交接卡拉入、插件写入/归档回写、应用修改拉回）。
-- **待办**：桌面应用重编译重启后真机点击验收；社区仓库 PR（0.9.3，上游 `packages/memorysql` 需同步本分支改动）。
-
----
-
-## 2026-12-20 · magpie 插件 0.9.0：同步上游 0.8.5 基线 + 对齐应用 v0.8.0 三层认知记忆架构
-
-- **同步社区上游 0.8.5 基线**：先将 `magpie-community/plugins` 的 `0.8.3`–`0.8.5` 变更合回 `magpie-plugin/`（`pagePort: 0` 临时端口测试、跳过 `pi-desktop` 的 `plugin-complete:*`、严格 JSON 校验 + `reasoningEffort`/`jsonMaxTokens`、SQLite `txImmediate` 并发安全、多宿主 `distill.json` 合并写回与调度/任务租约），版本号升至 **`0.9.0`**。
-- **Schema v5 + 确定性产出物（零外部依赖）**：
-  - 新增 `lib/backend/artifacts.mjs`：零 LLM 提取 `role='tool'` 消息里的文件读写路径（`session_artifacts`）、`normalizeTopicKey`、`splitQueryTokens`、`parseLegacyProgress`。
-  - `schema.mjs` 升至 v5（仍保持 `hasColumn` / `IF NOT EXISTS` 启动自愈）：`memories` 新增 `tier`/`topic_key`/`superseded_by`；新建 `project_handoffs` 与 `session_artifacts`；`memories_fts` 补索引 `topic_key`。v4→v5 无损迁移将历史 `agent:mcp:log_progress` 候选迁入 `project_handoffs` 并归档原行，同时按规则回填 `tier='core'`（保留 `llm-distill` 候选兼容）。
-- **三层认知记忆（L0/L1/L2）与 11 个工具**：
-  - **L0 工作台交接**：`memorysql_log_progress` 改为写入 `project_handoffs`（7 天 TTL、支持 `files[]`）；无新交接卡或新会话更新时，`memorysql_get_context` 确定性回退到最近会话快照 + 触达文件。
-  - **L1 核心约束 + L2 按需经验**：`kind` 补齐 `pitfall`（踩坑与规程）；`memorysql_write` 支持 `tier` / `topic_key` 自动替代链 / `supersedes_id`、仅对 `active` 去重、保护用户手写锁定记忆；新增第 11 个工具 **`memorysql_manage`**（`update`/`archive`/`restore`/`pin`/`unpin`，`readOnly: true` 隐藏写工具）。
-  - **检索与翻页升级**：`memorysql_get_context` 新增 `task` 参数按需召回 L2 经验、触达文件与会话；`memorysql_search` 支持多词分词 + 2 字短词词级 LIKE 回退、`topic_key` 匹配、记忆保底槽位及 `session_artifacts` 检索（JSON `kind:'artifact'`）；`memorysql_get_session` 展示触达文件并支持 `before_seq` 向前翻页。
-  - **LLM、映射与同步**：`lib/llm.mjs` 剥除 `<think>`/`<thinking>` 块并在 `reasoning_effort` 返回 400/422 时自动无该参数重试一次；`lib/agent-map.mjs` 补充 Google Antigravity (`antigravity`/`agy`)；`lib/backend/app-sync.mjs` 兼容桌面应用 v10+ `session_messages.deleted = 0` 过滤；`service.mjs` 修复 `stopService()` 取消启动中 server 避免句柄泄漏。
-- **Web UI 与页面 API**：记忆页新增可折叠 L0 交接卡面板（`/api/handoffs` CRUD）、五段式状态/层级分段（全部有效 / 常驻核心 / 按需经验 / 待确认 / 已归档）、`pitfall` + `tier` + `topicKey` 编辑与一键升为核心/移回经验（`POST /api/memories/tier`），保持零内联脚本与原无 `frame-ancestors` CSP。
-- **验证与社区规范核对**：
-  - 隔离临时 `HOME` 跑 `node --test magpie-plugin/test/*.test.mjs`：**85 项测试，84 pass / 0 fail / 1 skip（Windows POSIX 文件权限），753ms**（含新增 `test/memory-v3.test.mjs`、v4→v5 迁移、`<think>`+降级、v10+ app-sync、v0.9.0 页面 API 测试）；31 个 `.mjs`/`.js` 语法检查 0 错。
-  - 对照 `magpie-community/plugins` 规范核验：`magpie.summary.en` = 205B / `zh` = 253B（均 ≤ 300B 单行）、`undeclaredPortProblems` = 0（端口 3517 不变）、`page/icon.png` 随 `page/index.html` 打包、`index.mjs` 仅导出 `default`、`npm pack --dry-run` 打包 24 文件含 `artifacts.mjs` 且排除 `test/`、版本号 `0.8.5 → 0.9.0` 满足 `bumped.mjs`。本机未安装 Bun，Bun 1.4.2 实测留待社区 PR CI 覆盖；提交社区 PR 时需同步更新社区仓库 `registry.json` 与根 `README.md` 的工具数与功能摘要。
+- **GitHub Release**:https://github.com/Logic647/MemorySQL/releases/tag/v0.8.2 (tag `5c1b531`,**20 资产**,mac 双架构 `latest-mac.yml` 合并后 811B、`VERIFY OK`)。
+- **内容**(三条):①会话详情折叠「思考过程 + 工具调用 + 系统注入」,适配器捕获各 agent 思考过程为 `role:'thinking'`(MCP/搜索/摘要读侧不变;`parserVersion` 升 2 首次重扫补齐历史);②结构化任务(记忆整理/项目总结/冲突检测)输出被 token 上限截断时自动翻倍提额重试(最多 2 次、封顶 32768);③应用侧与 magpie 插件(0.9.3,社区 PR #3027)双向同步记忆/工作台交接卡(`POST /memory-sync`,默认关)。发版说明 `docs/releases/v0.8.2-notes.md` 只写用户可感知变化。
+- **CI**:main run `51961207335` **6/6 全绿**;tag run `51961991802` **6/6 全绿**(四平台 `native-runtime-*.zip` 自动补挂);`scripts/publish-release.mjs` 校验 20 项资产后转正(`draft=false, assets=20`)。注:推送期间另一会话补了文档提交 `5c1b531`(插件版本号定为 0.9.3),tag 打在该 commit 上。
+- **收尾验收**:`website/releases.json` 已重生成至 0.8.2;6 个面向用户资产已下载到 `out/downloads`(本次直连单连接仅 ~300KB/s,改 `out/tmp/parallel-download.mjs` 分片多连接 ~2-3MB/s、逐项用 release API `digest` 校 SHA256 全过);`out/tmp/push-downloads.mjs 0.8.2` scp 到 ECS `/var/www/msql-downloads/`(`/health` `dlCachedFiles: 36`);重启 `msql-website`(无 `--update-env`,清 `/updates` 5 分钟缓存)后公网 `/updates/latest.yml|latest-linux.yml|latest-mac.yml` 均返回 **0.8.2** 且 url 为 GitHub 绝对地址;`/api/download` `source: live, version: 0.8.2`;`HEAD /dl?file=MemorySQL-Setup-0.8.2.exe` 200,`Content-Length: 104432598` 且 `Accept-Ranges: bytes`;winget 升版 PR [#518093](https://github.com/microsoft/winget-pkgs/pull/518093) 已提交(校验中);ECS `/root/MemorySQL` 已同步至最新 main。
+- 验证:`typecheck` 0、vitest **1009 passed / 7 skipped**(96 文件,3 文件按环境 skip)、`npm run build` 通过。
 
 ---
 
-## 2026-12-13 · magpie 插件 0.8.2：项目页撑满 + 应用导入移到记忆页 + agent 使用指引
+## 2026-12-26 · 结构化任务截断自动提额重试(修复记忆整理偶发被 5000 上限截断失败)
 
-- **项目页底部空白**：`#view-projects` 改 flex 撑满视口（body 改 flex 列 +
-  `layout` 用 `grid-template-rows: minmax(0,1fr)`），项目列表与详情区从
-  `max-height: 44vh/52vh` 改为 `flex:1 + overflow:auto`，`pre.result` 不再限高；
-  1400×1000 无头实测 `layout` 高 821px、`detailBody` 725px，底部不再留空白。
-  短屏保底 `layout min-height:320px`；移动端（≤760px）维持原来的滚动高度。
-- **应用导入搬家**：原先挂在「项目 → 会话」标签顶部，会把会话列表挤得很臃肿。
-  现在改为记忆页的独立折叠区（`#appImportPanel`，默认收起，标题行显示开关状态与
-  应用库路径）；展开后是开关 / 应用数据目录 / 刷新 / 导入所选 / 应用会话清单。
-  记忆页没有「当前项目」概念，列表默认跨全部项目（最多 50 场）；项目页会话标签
-  不再渲染导入区，空态提示改为「到记忆页导入」。
-- **给 agent 的使用指引**：记忆页新增「给 agent 的使用指引」折叠区，
-  `ui/app.js` 的 `GUIDE_PROMPT` 是一段可直接复制的系统提示词（何时 `get_context` /
-  `search` / `write` / `log_progress`，以及「只写确信结论」「项目规则优先写
-  AGENTS.md」等边界）。复制先试 `navigator.clipboard`，沙箱 iframe 被拒时退回
-  选中 + `execCommand('copy')`，仍失败就把整段选中并提示 Ctrl+C。
-- **指引文案收窄（同日）**：按用户要求只保留「需要查阅记忆时主动调用」——
-  `get_context` / `search` / `get_project_brief` / `get_project_digest` /
-  `list_sessions` / `get_session` 的调用时机，删掉写记忆、收工汇报与边界段。
-- **会话改名（同日）**：项目 → 会话每行加「改名」，内联输入 + 保存/取消
-  （回车保存、Esc 取消）。后端新增 `ui.renameSession` 与
-  `POST /api/sessions/rename`：只改插件库 `sessions.title`（FTS 触发器同步搜索），
-  空标题/超过 200 字符拒绝，不改各 agent 自己的存储；成功提示用绿色 `notice ok`。
-- **测试**：`service.test` 增加断言（两个折叠区都在记忆页 HTML 里、应用导入默认
-  `hidden`）；`embedded.test` 新增「会话重命名」用例（空标题/超长/不存在拒绝、
-  列表与 FTS 搜索同步、旧标题搜不到）；`service-memory.test` 增加 rename API 断言；
-  无头 Edge 走通改名编辑/保存与复制回退，无页面异常。
-- 版本 0.8.2（PR #2419 的 0.8.1 尚未合并，本次并入同一支线；按用户要求先本机
-  验收，再推 PR）。
+- **现象**:设置 → 项目记忆偶发出现 `上次失败: LLM 输出被 token 上限(5000)截断,已按失败处理(结果不完整)…`(如 MemorySQL / Study-extra 两个项目同时红)。根因是结构化任务(记忆整理 / 项目总结 / 冲突检测)的默认输出预算是 5000/3500/3200~8000;推理型模型把预算花在「思考」上,偶尔正文只写了一半 → 被截断。之前 `llm-refine` 直接抛 `LlmTruncatedError`,项目只好记失败等下一轮。
+- **修复(`summarizer-llm` 的 `llm-refine`)**:截断时**自动把输出预算翻倍重试** —— 起始预算(`jsonMaxTokens` 显式值,否则任务默认)→ 2x → 4x,最多重试 2 次、封顶 32768;任一成功即返回正文,不再报错。全部仍截断才抛 `LlmTruncatedError(maxTokens, retries)`(消息注明「已自动提额重试 N 次仍未完成」);提额后的请求若被服务端拒绝(400,模型硬上限更低)只记 warn 并抛出截断错误(保留指导文案),不暴露裸 HTTP 400;普通网络/超时错误口径不变。记忆整理层(curator)不变:仍不自行重试截断。
+- **界面**:设置页提示更新为「截断自动翻倍提额重试(最多 2 次,封顶 32768)」;`上次失败` 的 span 加 `title`,悬停可看完整错误(仍只截前 80 字显示)。
+- **验证**:`typecheck` 0;vitest **1009 passed / 7 skipped**(96 文件;`test/llm-truncation.test.ts` 改为断言 5000→10000→20000 重试链 + 新增「提额后成功」「封顶 32768」「服务端 400 回退截断错误」3 条);`npm run build` 通过。未发版、未提交。
 
 ---
 
-## 2026-12-12 · magpie 插件 0.8.1：实机插件页打不开 —— CSP `frame-ancestors 'none'`
+## 2026-12-26 · 会话详情折叠「思考过程 + 工具调用」+ 捕获模型思考(未发版)
 
-- **现象**：装进 magpie 后插件页打不开（服务本身正常，`/api/status` 200）。
-- **根因**：服务页 CSP 带了 `frame-ancestors 'none'`，而 magpie 的插件页是
-  sandbox iframe，带路页 `location.replace` 到本服务后浏览器直接拒绝框架。
-  复现（无头 Edge 加载一个 iframe）：
-  `Framing 'http://127.0.0.1:3517/' violates ... "frame-ancestors 'none'". The request has been blocked.`
-- **修复**：去掉 `frame-ancestors` 指令；token（每次启动随机）、Host/Origin 校验、
-  `connect-src 'self'` 都不变。新增回归测试：服务页 CSP 不含 `frame-ancestors`。
-- **版本**：0.8.0 已合并进社区仓库，这次按规则升到 **0.8.1** 走新 PR。
-- 验证：Node / Bun 62 pass + 1 skip；修复后 iframe 不再出现 CSP 拦截日志。
+- **需求**:详情页里 70%+ 是工具调用(本机真库 tool 73k 条 / 52MB,assistant 只有 4.7MB),真正的人机对话被淹没;且适配器此前把模型思考/推理内容直接丢弃(zcode db 里 19,370 条 reasoning / 58.8MB),用户无法按需回看。
+- **数据模型**:`MessageRole` 增加 `thinking`(无 schema 变更,`role TEXT`)。口径:**thinking 只给界面折叠展示**;读侧保持 agent 口径不变 —— `mcp-tools` 的 `memory_get_session`(total + 4 条查询)与 `memory_get_context` 的 `renderTail` 全部 `role <> 'thinking'`;`search.ts` 的 FTS/LIKE 消息检索过滤;`ingest` 不把 thinking 写进 `messages_fts`;摘要器输入过滤 thinking。`message_count` 含 thinking(与 `session_messages` 行数/详情页 total 一致)。
+- **适配器捕获**:`agent-db-parser`(zcode/opencode/mimocode/deveco;`type:'reasoning'` 的 `text`)→ thinking 消息排在同条 assistant/tool 前;`capture-zcode` rollout `response.reasoningText`;`capture-claudecode`(含 codebuddy/qoder 共用)的 `thinking` block;`capture-codex` 的 `response_item type=reasoning`(summary/content);`capture-antigravity` 的 `step.thinking`;`capture-dsh` reasoning 块;`capture-goose` thinking 块;`capture-qwencode` `thought:true` part(此前会混进正文);`capture-kimicli` ThinkPart;`capture-cline`/`capture-droid`/`capture-minimax`/`_lib/pi-jsonl` 的 thinking 块。**parserVersion 升 2**(zcode 常量 + 工厂 spec:opencode/mimocode/deveco/antigravity/claudecode/codebuddy/qoder/cline/droid/dsh/goose/kimicli/minimax/omo/omp/pi/qwencode;codex 无水位本就每轮全量)→ 首次扫描全量重读、补历史思考。**防重摘要**:`hashSession(s,{ignoreThinking:true})` —— 旧库 `content_hash` 等于「去掉 thinking 的消息序列」哈希时沿用旧标题/摘要,不因补思考触发全量 LLM 重摘要。
+- **界面(`App.tsx` + 新纯函数 `renderer/src/message-groups.ts`)**:连续的过程类消息(`role==='thinking'`、`role==='tool'`、以及读侧标 `system` 的 harness 注入 user 消息)归并成一个**默认收起**的折叠组(`groupTimeline`/`describeProcess`),组头显示 `思考 N 段 · 工具调用 N 次(Bash ×3 · Read ×2) · 系统注入 N 条` + 起止时间 + 展开/收起;展开后按原顺序渲染原消息卡片(思考段带 `💭 思考过程` 标签与新 `.msg-thinking` 样式;工具/系统注入沿用原样式)。详情页头部在存在过程组时加「展开全部过程/收起全部过程」按钮;切换会话重置展开态,同会话刷新/加载更早保留。样式全部走 token(`.process-group/.process-head/.process-body`、`.msg-thinking`),不写字面颜色。
+- **测试**:`test/message-groups.test.ts`(分组/汇总/边界 5 条)、`test/thinking-messages.test.ts`(入库不索引不喂摘要 + 升版重扫复用旧摘要 + 5 个适配器捕获 7 条)、`mcp-tools`(不返回 thinking + tail 不被占位)、`search`(FTS 与 LIKE 均不命中 thinking);旧断言(agent-db-parser/antigravity/dsh/kimi/goose 原先断言「thinking 不进时间线」)改为断言 `role:'thinking'`。验证:`typecheck` 0;vitest **1006 passed / 7 skipped**(96 文件,3 文件按环境 skip);`npm run build` 通过;真实 `~/.zcode/cli/db/db.sqlite` 只读解析 156 会话 / 17,848 条 thinking(1.77s),内存库全量 ingest 7.7s、二次扫描 156 全 skipped(FTS 行 66,796,0 条 thinking)。
+- **注意**:解析器升版后**首次启动**会全量重扫把历史思考补进库(消息既存行重写、`message_count` 增大、库体积约 +60~70MB);同时会话列表的 `msg` 计数会随之变大(与详情页 total 一致)。未发版、未提交。
 
 ---
 
-## 2026-12-12 · magpie 插件 0.8.0：CI 修复（Bun 1.4.2 / 端口 3517）
+## 2026-12-26 · 应用 ↔ magpie 插件双向记忆同步（插件 0.9.3，未发版）
 
-- **Bun 1.4.2**：magpie 自带的 bun 打开读写库必须带 `{create:true}`，传 `{}` 会报
-  `SQLITE_MISUSE: flags must include SQLITE_OPEN_READONLY or SQLITE_OPEN_READWRITE`。
-  `sqlite.mjs` 按驱动分支传参（Bun 读写 `{create:true}`、只读 `{readonly:true}`；
-  Node 读写 `{}`、只读 `{readOnly:true}`）。
-- **端口**：社区 registry 里 `magpie-council-plugin` 已占 3493 → 默认页面端口改
-  **3517**（`service.mjs` / `page/boot.js` / `package.json` / README / 设计文档）；
-  `scripts/check.mjs` 通过，`listed.mjs` 未再报端口冲突。
-- **测试隔离**：`smoke.test.mjs` 的 `globalThis.fetch` 替换移进 try/finally ——
-  `bun test` 单进程跑所有文件，之前它失败会把后面的 `service.test` 带红。
-- **非阻塞项**：应用库快照副本 `chmod 0600`（`copyFileSync` 会保留源 mode）；
-  `detectedAgents` 补 macOS `~/Library/Caches/magpie/agents-state.json`。
-- 验证：Bun 1.4.5 / Node 均 **62 pass + 1 skip**；`check.mjs` ✓。
+- **背景**：桌面应用库（`%APPDATA%/memorysql/data/memory.db`）与 magpie 插件内置库（`~/.config/magpie/memorysql/memory.db`）此前只支持「应用库只读导入会话」，记忆与 L0 交接卡互不相通。新增显式可选（默认关）的双向记忆同步，让两边长期保持同一份三层记忆与工作台交接卡，同时保持「两套 SQLite 各自由自己的进程写」。
+- **协议**：插件主动向运行中的 MemorySQL 应用本地 MCP HTTP 端点 `POST /memory-sync` 发请求（`version:1`，`device`、`since`、`memories`、`handoffs`）；应用先按同一套规则并入插件推来的变更，再回给插件应用侧 `updated_at > since` 的变更（含墓碑）。对端只按 `memory_uid` / `handoff_uid` 对齐，不传本地数字 id；`updated_at` 毫秒后写胜出、同毫秒按 `deviceId` 字典序破平；`deleted=1` 墓碑传播且本地墓碑不被较旧活跃行复活；内容+范围+项目相同的旧行认领远端 uid 防空库首次同步重复；项目按规范化路径（Windows 反斜杠/大小写等价）在目标库解析/建档；状态对外归一 `active`/`archived`（应用 `retired`，插件 `archived`/`superseded`）；`why` 仅插件本地不跨端，`superseded_by` 本地引用不跨端；`ref` 字段含 kind/content/scope/projectPath/projectName/tier/topicKey/locked/tags/confidence/status/agentType/source/时间戳/deviceId。
+- **桌面端**：新增 `src/plugins/core-schema/memory-sync.ts`（`mergeIntoApp` / `exportFromApp` / `exchangeMemorySync`，坏载荷抛 `MemorySyncError`）；`mcp-server` 新增 `POST /memory-sync` 路由（32MB 上限、沿用 Host/Origin 校验，成功合并后广播 `memories:changed` / `sessions:changed`，错误 400/500），`/health` 带 `memorySync:1`。**应用进程写自己的库**，插件不直写应用库；`app 后端` 仍只读视图。
+- **插件端（magpiebranch，版本 0.9.3）**：`schema.mjs` v6 自愈加 `memories.memory_uid/device_id`、`project_handoffs.handoff_uid/device_id` + 唯一索引 + 回填 + 插入触发器补 uid，FTS 更新触发器收窄到 `content/topic_key`；新增 `lib/backend/app-memory-sync.mjs`（导出/合并/LWW/墓碑/项目/设备 ID/`exchangeWithApp`/60s 重叠游标）；`embedded.mjs` 接入配置（`meta`：`app_sync_enabled`/`app_sync_last_at`/`app_sync_last_result`/`app_sync_last_error`/`plugin_device_id`）、开启立即同步、本地写入/整理/撤销后 1.5s 防抖推、60s 后台拉、应用不可用保留配置重试；`ui` 暴露 `appSyncStatus/setAppSync/runAppSync`，`service.mjs` 增 `/api/app/sync`、`/api/app/sync/config`、`/api/app/sync/run`；记忆页新增可折叠「与应用双向同步记忆」区（开关/状态/上次同步计数/立即同步）。README、设计文档同步。
+- **验证**：桌面端 `typecheck` 0；`vitest` **992 passed / 7 skipped**（94 文件，新增 `test/memory-sync.test.ts` 7 条 + `test/memory-sync-http.test.ts` 1 条）；插件 `node --test` **95 项（94 pass / 1 skip）**、magpie 自带 Bun 1.4.5 `bun test` **93 pass / 1 skip**（新增 schema v6/导出/合并/HTTP 交换/后端自动同步/页面路由测试）；另用临时跨端测试（应用侧 `exchangeMemorySync` HTTP 服务 ⇄ 插件 `createEmbeddedBackend` 真实连接）验证：应用记忆/交接卡拉入插件、插件写入/归档回写应用、应用修改拉回插件。**未做**：重编译应用 + 重启 magpie 的真机点击验收（发版/联调时补）；社区 PR #3027 已提。
+- **待办**：应用侧发版前真机验收；插件社区 PR #3027（0.9.3，社区包 `packages/memorysql` 已同步，registry/README 已更新）。
 
 ---
 
-## 2026-12-12 · magpie 插件 0.8.0：第二轮 review 修复（只读/续写/跨平台测试）
+## 2026-12-26 · 看板「契约异常」结案(NAS 关机断报 14 天,非契约分叉)+ 探针两处修复(pi 系 checker_error / cline 会话信任)
 
-yetone 复审 `e8b52938`，3 must / 2 should / 3 nit，逐条修复：
-
-- **Must1 应用库只读**：`openDatabase(file,{readonly})`（Bun 用 `readonly`、Node 用
-  `readOnly`；只读连接不设 journal/synchronous/foreign_keys，`busy_timeout=500ms`）；
-  `inspectAppDb` / `listAppSessions` / `readAppSessions` 全部只读；**导入关闭时
-  `appImportStatus` 完全不打开应用库**（只读 16 字节魔数）。应用正在跑（`-wal` 与
-  `-shm` 都在）时原地只读；应用没开时先复制主库（必要时带 `-wal`/`-journal`）到插件
-  缓存再读，不在应用目录建 `-wal/-shm`。新增测试：WAL 模式且无 sidecar 的应用库，
-  导入关闭/开启后的 status、list、import 前后，字节、mtime、journal_mode、目录文件
-  全部不变。
-- **Must2 续写不重复**：`syncMessages` 对齐只看 `role + content`，并跳过已存 `tool` 行
-  （网关回写没有 tool 行和 ts；导入的会话有）。测试：应用 4 条（含 tool）→ 导入 →
-  网关续写 5 条（无 tool/ts）→ 插件 6 条，旧消息只出现一次，tool 行保留。
-- **Must3 跨平台测试**：`test/helpers.mjs` 提供 `WORK` / `workPath()`（真实 temp
-  绝对路径），embedded/distill/hooks/service-memory 全部替换 `H:/work/*`、`/work/*`；
-  在带 `.git` 的 checkout 里 `bun test` 从 54+7 fail 变成 **62 pass + 1 skip**，
-  Node 同样 62+1。
-- **Should4 导入不卡宿主**：逐场读取 + 逐场导入，每场之间 `setTimeout(0)` 让出事件循环；
-  单场消息上限 5000（取最新一段，与 capture 一致）。
-- **Should5 测试不再打真网关**：文件权限测试补 `llm: mockLLM([])`。
-- **Nits**：`startService` 的 `ready` 失败在内部消化（避免 unhandled rejection），
-  `error`/`listening` 监听只挂一份（不再随重试累积、无 MaxListeners 告警）；
-  README 安装名改为 `@magpie-community/tools-memorysql`；社区包 smoke 改用
-  `node:test` + 临时 cwd，`node --test` 也能通过。
-- 验证：Node / Bun 均 **62 pass + 1 skip**；`check.mjs`、`bumped` 通过；
-  真实应用库副本仍只读。
-
----
-
-## 2026-12-12 · magpie 插件 0.8.0：从 MemorySQL 应用导入勾选会话
-
-桌面应用全量扫描各 agent 自己的存储，magpie 插件只看得到经过其网关的对话，
-所以同步方向是**应用库 → 插件库**：用户在页面勾选应用里的会话，导入进插件库
-（应用库只读，从不写它）。默认关闭。
-
-- **配置**：`meta.app_import_enabled` / `meta.app_import_data_dir`，跟 `distill.json`
-  的 LLM 设置分开；应用数据目录自动探测（Windows/macOS/Linux 默认位置，也接受自定义
-  目录或 `memory.db` 文件）。不需要给插件 sessions 加列，schema 仍为 v4。
-- **新模块 `lib/backend/app-sync.mjs`**：路径探测、应用库检查（表齐全 + core-schema 版本
-  + 会话/消息数）、按项目路径/项目名列出会话（已导入的先在插件库按
-  `(agent_type, external_id)` 回查并标记）、按应用会话 id 读出完整消息。应用后加的列
-  按 `PRAGMA table_info` 探测，旧版应用库也能列/导入。
-- **导入口径**：新会话建项目 + 会话 + 消息（FTS 触发器维护索引）；已有会话若插件内容是
-  应用内容的前缀，只追加尾部（`merged`）；应用没有更多内容则 `kept`；内容分叉保留插件
-  原文（`kept-divergent`，绝不删历史）。标题/总结/时间/项目从应用补全，`raw_path` 保留
-  网关来源以便后续回写。一个会话一个事务，单场失败不影响其他。
-- **页面**：项目 → 会话顶部「从 MemorySQL 应用导入」开关 + 应用会话清单（勾选）+
-  「导入所选」+ 应用数据目录输入与状态行；没匹配到项目时可「看全部项目」。
-  服务新增 `/api/app/status|config|sessions|import`，沿用现有 token/Host/Origin 校验；
-  app 后端模式没有内置 `ui`，区块不显示。
-- **测试**：新增 `test/app-sync.test.mjs` 6 条（按项目列出/导入后检索、幂等与补尾部、
-  分叉保留、旧 schema、错误路径、路径解析）+ 服务路由 1 条；`node --test`
-  **60 pass + 1 skip**。真实应用库副本（v9，600 会话 / 96,300 消息）冒烟：列表/导入正常，
-  2633 条消息的大型会话导入约 703ms。
-- **发版**：0.8.0；社区包、registry 与 README 同步。旧 PR #1403 已关闭并在
-  [#2378](https://github.com/magpie-community/plugins/pull/2378) 重开（基于最新
-  `main` 425b12b，只含 `packages/memorysql` + README/registry）；`check.mjs`、
-  `bumped`、`bun test` 均过，CI 仍等维护者批准首次贡献者的 workflow。
-- **规范复核(usemagpie `/docs/zh/plugins`)**：①`magpie.summary` 原 en 481 / zh 457
-  字节，超过每语言 300 字节上限会被 magpie 直接忽略 → 收紧到 **208 / 271 字节**（单行）；
-  ②`gatewayTimeoutMs` 下限从 300ms 对齐文档的 **100ms**，内部 fetch 超时改为
-  `min(750, max(50, budget-50))`，显式配 100ms 时不会再超出宿主钩子预算；
-  其余逐项核对通过：入口只导出插件函数、页面脚本全为文件（无内联）、
-  `page.service.option` 已声明 `pagePort`、`actions` 的 id/menu/数量合规、
-  图标 10KB（<1MB）、package 无 postinstall、工具经 `tool` 钩子暴露。
+- **现象**:看板 `ledgerAgreement = mismatch: server=9db0bc1a / probe=4099a8bb`。核对历史：`4099a8bb` = 12-09 版台账
+  (`5ec7020`)，server 与 dev 探针都是 `9db0bc1a`(当前 main = 当前台账)。**不是白盒/黑盒契约分叉** ——
+  NAS 探针源停在 12-11 05:08Z，旧指纹在 `computeSourcesAgreement`「任一非空源不一致即 mismatch」下触发告警。
+- **根因链**:NAS 12-18 23:09 的 `Persistent` 补跑里 `git pull` 3 次失败(当时 DNS/TLS 断) + qoder 的 npm 升级
+  `ETIMEDOUT` 失败；23:34 机器**完全关机**(`systemd-poweroff`，不是挂起)把探针在途中 SIGTERM，从此断报。
+  **WoL 只能唤 S3 挂起，完全关机无效** —— 12-25 用户按电源前，本机与路由器电源插件的 `poweron`(回执只是
+  `sent`)都唤不醒(ARP 一直 `Unreachable`，全网段扫不到 MAC)。12-25 22:58 开机后拉仓库 `73ce6e1 → fbf7ba8`。
+- **12-26 14:08 定时补跑**(开机 persistent 延迟后)上报成功：`ledgerAgreement = match`(server/probe 均
+  `9db0bc1a`)、双源各 25 条、`probeHealth` 双 ok、黑盒 0 漂移；但暴露以下环境与代码问题并已处置：
+  - **NAS 外网到 npmjs 全 ETIMEDOUT** → `npm config set registry https://registry.npmmirror.com`(写 `~/.npmrc`；
+    systemd 服务 HOME=/home/logic 生效)。qoder→1.2.6 / qwencode→0.31.1 / gemini→0.74.1 / kimi→2.11.0 /
+    pi→1.12.0 / omo→5.1.193 秒级完成。
+  - **断电打断 npm install 留下非空临时目录** `@tencent-ai/.codebuddy-code-0q5uPZlc`、
+    `@github/.copilot-1KbHy1kw` → 之后 npm reify 改名 `ENOTEMPTY`(exit 217)永久失败。清到
+    `~/.npm-stale-20261226` 后重装 7s/25s 恢复(`codebuddy 2.192.0`、`copilot 1.0.129`)。
+  - **🔴 pi 系 checker_error(真 bug)**:`src/plugins/_lib/pi-jsonl.ts` 12-20 审查新增的 `isWithin` 值导入漏了
+    `.ts` 扩展名 → NAS 纯 Node strip-types 报 `Cannot find module .../safe-path` → pi/omp/omo 三家
+    `checker_error`(dev 无这三家数据，本机 `upstream:check` 看不到)。修：补 `.ts`；新增
+    `test/check-imports.test.ts` 静态扫描 `upstream/check.ts` 可达的 runtime 相对导入(static/export/dynamic，
+    排除 `import type`/全 type 具名)，缺扩展名即红。
+  - **🔴 cline 最小会话失败(真 bug)**:`/ is not a trusted folder... or set CLINE_TRUST_WORKSPACE=1` ——
+    systemd 服务无 `WorkingDirectory`，cwd=/。修：`NasAgent.sessionEnv`(`cline` 加
+    `{ CLINE_TRUST_WORKSPACE: '1' }`)，`runStep(cmd, ms, extraEnv)` 仅给该命令追加环境；NAS 实测
+    `CLINE_TRUST_WORKSPACE=1 cline "Reply..."` 正常出会话。
+- **验证**:`typecheck` 0；vitest **984 passed / 7 skipped**(92 文件，新增 3 条 + 守卫测试)；NAS 14:35
+  手动复跑上报成功(25 条、0 漂移 / 0 检查器故障 / 0 过期；pi/omp/omo/cline/codebuddy/copilot 全 🟢，闭源
+  qoder/codebuddy/droid/copilot ok)，看板 `ledgerAgreement=match`、双源各 25 条、`probeHealth` 双 ok。
+- **仍留待**:① gemini 需 `GEMINI_API_KEY`(或重新登录)；② **kimicli 真实数据已迁到
+  `~/.kimi-code/sessions/<wd>/<session>/`(`state.json` + `agents/main/wire.jsonl`，2.11.0)**，台账
+  `localRoots=[".kimi/sessions"]` 与解析器(`context.jsonl`)还是旧布局 → 黑盒报 `absent` 是盲区，待适配；
+  ③ omp 安装器 `curl | sh` 无 pipefail，下载失败时静默返回成功(仍 19.1.0)；④ droid 会话 `exit 143`。
 
 ---
 
-## 2026-12-05 · magpie 插件 0.7.2：页面默认端口 3488 与 page-fingerprint 冲突
+## 2026-12-24 · v0.8.1 发版(修复 0.8.0 升级启动异常 + MCP 端口后台重试)
 
-PR #1403 五天内没有进度，复查发现不是评审问题，而是**默认端口撞了**：社区仓库
-在 11-28 之后合入了 `packages/fingerprint`，它的页面服务默认也是 **3488**；
-最新 `scripts/registry.mjs` 的 `portProblems` 会判
-「`page-fingerprint` 和 `tools-memorysql` 都声明 3488」，`check.mjs` 直接红。
-因为首次贡献者的 `pr`/`bumped` 工作流一直停在 `action_required`，CI 没跑过，
-所以这个错在 PR 页面上看不出来；评审也只是 CHANGES_REQUESTED 后等人复审。
-
-- 默认页面端口 **3488 → 3493**：`service.mjs` 的 `DEFAULT_PORT`、`page/boot.js`
-  的两处回退、`package.json` 的 `magpie.page.service.port` / `magpie.options.pagePort`、
-  README 与设计文档同步；`pagePort` 选项本身不变，只是默认值改了。
-- 用最新 main 的 `scripts/check.mjs` + `registry.mjs` 复测：
-  - 旧 3488：`✗ ports`，两条（与 page-fingerprint 冲突 + 代码里的 3493 未声明）；
-  - 新 3493：`✓ registry.json`、`✓ ports`，exit 0。
-- 版本 **0.7.1 → 0.7.2**（社区包与上游同步）。测试仍 54（53 pass + 1 skip）。
-- **教训**：新插件 PR 等待期间要定期用**最新 main 的 check 脚本**跑一次；端口
-  冲突这类新增规则不会体现在 PR 的 `mergeable` 上，而 action_required 又会把
-  CI 红掩盖掉。
+- **GitHub Release**:https://github.com/Logic647/MemorySQL/releases/tag/v0.8.1 (tag `43078e3`,**20 资产**,mac 双架构 `latest-mac.yml` 合并后 811B、`VERIFY OK`)。
+- **内容**(两条):①别机 0.8.0 报障「25 个插件失败」的根因修复 —— `normalizeProjects` 合并重复项目时同步改指
+  `project_handoffs` + 改为非致命,`v11` 迁移对孤儿 `project_id/source_session_id` 置 NULL;②对照 magpie 插件
+  0.9.1 补的 MCP 端口后台重试(连续 11 个端口全占后不再永久放弃,后台每 5s 重试到绑定成功或 stop/restart)。
+  发版说明 `docs/releases/v0.8.1-notes.md` 只写用户可感知变化。
+- **CI**:main run `51553481709` **6/6 全绿**;tag run `51554533950` **6/6 全绿**(四平台 `native-runtime-*.zip`
+  自动补挂);`scripts/publish-release.mjs` 校验 20 项资产后转正(`draft=false, assets=20`)。
+- **收尾验收**:`website/releases.json` 已重生成至 0.8.1;`sync-downloads` 6/6(本机下载约 10s/个)、
+  `out/tmp/push-downloads.mjs 0.8.1` scp 到 ECS `/var/www/msql-downloads/`(`/health` `dlCachedFiles: 30`);
+  公网 `/updates/latest.yml|latest-linux.yml|latest-mac.yml` 均返回 **0.8.1** 且 url 为 GitHub 绝对地址;
+  `/api/download` `source: live, version: 0.8.1`;`HEAD /dl?file=MemorySQL-Setup-0.8.1.exe` 200,
+  `Content-Length: 104427779` 且 `Accept-Ranges: bytes`;GitHub Release 三清单公网 200;winget 升版 PR
+  [#516131](https://github.com/microsoft/winget-pkgs/pull/516131) 已提交(校验中);ECS `/root/MemorySQL`
+  已同步至最新 main(无 `--update-env` 重启 `msql-website`,环境变量保留)。
+- 验证:`typecheck` 0、vitest **981 passed / 7 skipped**(91 文件)、`npm run build` 通过。
 
 ---
 
-## 2026-11-28 · magpie 插件 0.7.1：按 PR #1403 审查修复（数据安全 + 测试进包）
+## 2026-12-24 · 别机 0.8.0 报障「25 个插件失败 / Service not available: ingest / Unknown channel: core-schema:sessions:list」
 
-yetone 在 #1403 给出 CHANGES_REQUESTED（7 must / 5 should / 7 nit），逐条修：
+**现象**(他人机器截图):会话列表 0 条并报 `Unknown channel: core-schema:sessions:list`;全部 25 个捕获插件红点,
+一类报 `Error: Service not available (check manifest.requires): ingest`,另一类(自己 status 里调
+`services.use('ingest')` 的)显示「不可用」;顶栏「立即扫描」回执 `没有新会话 · 共读 0 条 · 25 个插件失败`。
 
-**数据安全**
-- **整理撤销改存库**：schema v4 `tidy_changes`，每次 merge/archive 在同一事务记录
-  `run_id/action/ids/from/at`。部分作用域失败、宿主重启、`distill.json` 坏掉都还能撤；
-  去掉 `slice(0,200)`；无变更的一轮不再清掉上一轮撤销。0.7.0 的 JSON 记录启动时搬库一次。
-  页面按钮改用 `distillState().undoCount`。
-- **设置文件坏**：先改名 `distill.json.bad-<ts>` 再回默认值；改名失败则不再写盘。
-- **权限**：数据目录 0700、`memory.db`/`-wal`/`-shm` 0600、`distill.json` 0600。
-- **项目串台**：`importSession` 按 `.git` 仓库根或精确 cwd 建项目，不复用最长祖先；
-  `projectsByCwd` 跳过 `$HOME`/盘符根；`context`/`brief` 显式 cwd/project 没命中时只给
-  全局记忆，不回落最近活跃项目；`memory_write` 显式 project/cwd 没命中直接报错。
-- **压缩不删历史**：`syncMessages` 纯追加；常路径只查总数+最后一条；压缩时用最后一条
-  做锚点找最长后缀，只追加新尾部。4000 条会话过 cap 的追加 **842ms→14ms**。
+**原因链**:`core-schema` 的 `init` 在 `ctx.services.provide('ingest')` **之前**抛了异常 → 插件宿主只把 core-schema 记进
+`failedInit` 后继续启动其它插件 → 捕获插件能注册 IPC,但一用 `ingest` 服务就抛 `Service not available`;core-schema 的
+`ipc.handle` 都没注册上,所以会话列表是 `Unknown channel`。另:App 的 `refresh` 用 `Promise.all([listSessions, overview,
+hostPlugins])`,`listSessions` 一 reject 就丢掉 `hostPlugins` 结果 → `enabledCaptures` 保持空 `{}` → 25 个捕获插件全被当成启用并显示报错。
 
-**其它修复**
-- `internal` 从工具参数挪到 `backend.call` 的调用方选项，模型不能自己跳过召回统计。
-- 续接包/简报/项目列表的提示改 `memorysql_*`（agent 实际看到的工具名）。
-- `onResponse` 忽略 `ctx.success===false`；`close()` 清定时器；`status.version` 读
-  package.json；删掉永远匹配不到的 `claude_code`；`list_sessions` 去掉
-  `includeSubagents`；CSP 加 `frame-ancestors 'none'`。
-- **审查 #10 是误报**：现行 magpie main 的 `GatewayContext` 有 `Kind`
-  （`hookKind` 从 `x-claude-code-agent-id`/Codex `collab_spawn` 判 subagent），
-  `gatewayOrigin` 本机共享 key 返回 `magpie-key`；保留判断，另加 `ctx.subagent` 兼容。
+**复现出来的确定性缺陷**(0.8.0 引入):`core-schema` init 的顺序是 `migrate(v11)` → `normalizeProjects`。
+v11 把旧 `log_progress` 候选迁到 `project_handoffs`(`project_id REFERENCES projects(id)`),而 `normalizeProjects`
+合并重复项目时只改指了 sessions/memories/project_digests/state —— **没改 project_handoffs**。只要用户的库里有
+「同一目录两种写法」的重复项目(如 `H:/work/demo` 与 `h:/Work/Demo`,0.7.9 之前的老数据/同步导入会产生)且其中
+**待删除的那个项目挂着一条交接卡**,`DELETE FROM projects WHERE id = ?` 就抛 `SqliteError: FOREIGN KEY constraint failed`
+→ init 抛错 → 每次启动都复现、应用持续不可用。**已复现**(构造 v10 库 → v11 → normalize 当场抛错)、已修:
 
-**测试**
-- 把上游 10 个测试文件搬进 `packages/memorysql/test`（社区包），`bun test` 跑
-  **54 项（53 pass + Windows 跳过文件权限 1）**；新增 tidy 重启/部分失败、坏设置、
-  cwd 越界、`$HOME` 子项目、压缩、LLM 期间用户改动、工具参数绕过统计、2→4 迁移、
-  文件权限。smoke 自己 trap fetch 断言 0 网络；另用 preload 拦 `127.0.0.1:3425`
-  跑全套确认没有真实网关请求。
-- 社区包版本 **0.7.1**，rebase 到 origin/main 后 registry/README 补「默认归档本机会话
-  （capture:false 可关）」披露；`bun test`/`check`/`bumped` 通过。
+- `project-merge.ts`:合并重复项目时把 `project_handoffs.project_id` 一并改指到保留项目(加入 repointedRows);
+- `core-schema/index.ts`:`normalizeProjects` 改为**非致命** —— 抛错记 `ctx.log.error` 后继续 init,数据整理失败
+  不该让整个 core-schema 不可用(以后即使再碰到没预料的数据异常,捕获/会话列表仍可用);
+- `migrations.ts` v11:插入 `project_handoffs` 时对孤儿 `project_id`/`source_session_id` 置 NULL(老库若有
+  指向已不存在项目/会话的 `log_progress` 候选,同样会让 v11 迁移 `FOREIGN KEY constraint failed` 回滚);
+  `created_at/updated_at` 用 `COALESCE(..., 0)`。
 
----
+**对已中招用户**:升级到修复版后启动即自愈 —— v11 已应用的话 `normalizeProjects` 这次会把 handoffs 改指后成功;
+v11 当初回滚了的话重跑修好的迁移 SQL 即可。若日志里是别的错误(磁盘满/库损坏/占用),以上不覆盖,需要看
+`[plugin-host] init failed for core-schema: ...` 原文。
 
-## 2026-11-25 · magpie 插件：借鉴 magpie 记忆活动统计 + 整理撤销 + 多行记忆
+验证:新增 2 条回归(`test/project-merge.test.ts` 重复项目带 handoffs 合并;`test/memory-v3-refactor.test.ts`
+v11 孤儿引用迁移),`typecheck` 0、vitest **979 passed / 7 skipped**(90 文件)、`npm run build` 通过。
 
-**触发**：magpie 当天给 Memory 加了「活动统计」（`internal/memory/stats.go`：
-每日新增/更新/清理/搜索/注入计数；Memory 页四张卡片 + 7/30 天趋势），
-此前还加了整理 Undo、多行记忆保持换行、项目指令文件优先。逐项对照后落地：
-
-**记忆活动（插件版）**：
-
-- schema v3 加 `memory_stats(day, metric, origin, n)` 与 `meta.stats_since`；
-  只存计数，不存记忆正文。`activity(days)` 返回 7/30 天 series + 当前
-  active/candidate/archived/used。
-- 计数点：`memory_write` / `memory_log_progress` / 旧蒸馏候选 / 页面新增 = created
-  （user/agent/inferred）；页面编辑/置顶变化/整理合并 = updated；
-  归档/删除/整理合并/搁置 = cleaned（you/tidy）；agent `memory_search`
-  = searches/found/recalled；网关首次注入 = injected。
-- 页面自己的搜索传 `internal:true` 不计召回率；`kind=session|message` 也不计。
-- 升级前只有 created 按 `memories.created_at` 回填（排除 llm-tidy），其余从
-  `stats_since` 起算。**踩坑**：`activity()` 内 `count()` helper 起初只接 sql，
-  `used` 的 `startMs` 参数被吞 → `used` 恒 0；测试抓出后改成 `...params`。
-
-**页面**：记忆页新增「记忆活动」面板（五张卡片：新增/召回率/更新率/清理率/
-注入会话），每张 7/30 天 sparkline，点开每日柱图；柱宽限制 24px（否则 7 天
-每根 170px），零值画 2px 基线，today 用 accent。hover/focus 显示当天明细；
-升级后脚注说明回填范围。记忆行显示「召回 N 次 · 最近时间」。
-
-**整理撤销**：`changes` 每条补 `at` 与 `from`（原 active/candidate），
-`undoDream()` 严格校验 status/updated_at/locked/deleted/source 后恢复；
-用户之后改过/置顶/删除/再归档的整项保留，返回 `{restored,removed,kept}`，
-页面按钮「撤销上次整理」+ 状态行说明。旧 `changes`（无 `at`）安全跳过。
-
-**多行/指令优先级**：续接包 `indentLines` 保留换行并缩进，整理 prompt 仍
-`clip` 成一行；页面折叠显示首行 + `…`，展开 `pre-wrap`。续接包尾注声明项目
-自带 `AGENTS.md`/`CLAUDE.md` 等文件优先、冲突时指出过时记忆；`memory_write`
-描述补「项目规则写进项目文件」。整理列表带 `used N×`。
-
-**验证**：`node --test` **43 passed**（活动统计/回填、撤销、用户改动保留、
-多行注入、注入计数、迁移 v3 幂等）；浏览器临时库验收五卡片/柱图/7→30 切换/
-多行展开 `pre-wrap`/同会话不重复计注入；社区包 `packages/memorysql` 同步 0.7.0。
-**没照搬**：本地语义检索（模型 135MB + ONNX，不适合社区插件）、文件即记忆 +
-多机同步、候选 30 天过期清理（会删数据）。未做：真实 agent 多天数据、整理取消。
+**顺带:对照 magpie 社区插件 0.9.1/0.9.2 两个新修复(#2834/#2891)**:0.9.1「页面服务端口被占 ~10s 后永久放弃」
+对应桌面端没有页面服务;唯一的 HTTP 监听 MCP 服务遇到 EADDRINUSE 会立即顺延端口(最多 10 次),但**连续 11 个端口
+全被占时会 running=false 永久放弃**(与 #2833 同类的「耗尽后不再监听」)→ 已补后台重试(`mcp-server/index.ts`:
+start 立即结束不吊住宿主,之后每 5s 静默重试直到绑定或 stop/restart;stop/restart 用 startToken 使旧回调与定时器失效;
+新增 `test/mcp-server-retry.test.ts` 2 条)。0.9.2「format=json 无匹配返回 []」是插件页面服务协议问题,桌面端没有对应路径。
+验证补测后:vitest **981 passed / 7 skipped**(91 文件)。未发版状态:已提交 release v0.8.1 与 fix,待 tag。
 
 ---
 
-## 2026-11-20 · magpie 插件：项目总结/整理间隔 + 注入选择修复 + 搜索恢复
+## 2026-12-20 · v0.8.0 正式发布(三层认知记忆 + Google Antigravity + 全仓审查修复)
 
-**注入选择 bug**：`injectAgents=[]` 以前既表示「全部」，又会在「只勾了一个再取消」时
-出现，所以一取消就变回全选。现在拆成两个字段：
-
-- `injectAll`（默认 true）= 注入全部；为 false 时 `injectAgents` 才生效
-- 指定模式下 0 个选中 = 不注入（不会退回全部），状态行显示「开启 · 未选 agent（不会注入）」
-- `recallConfig()` 返回 `{inject, all, agents}`，钩子用 `!all && !targets.includes(...)` 跳过
-- 迁移：旧状态没有 `injectAll` 时，列表非空推断为指定模式，空列表推断为全部
-
-**agent 列表**：去掉 Bun/Node/magpie 宿主运行时（列表与注入都跳过），只展示 magpie
-识别到的 agent；移除「默认模型」那行文字。
-
-**项目总结替换「从对话学习」**
-- 页面第一行改为「项目总结」：模型、安静期（默认 30 分钟，`digestQuietMinutes`）、
-  立即生成、自动开关（`digestOn`）
-- `runDigestJob`：有会话、最近会话已安静 ≥ 安静期、且最新总结早于最新会话的项目，
-  按最近活跃排序，一次最多 3 个；每个项目仍用 `generateDigestById`（最近 10 场 +
-  已有总结 → `{summary,recent,todos}`）
-- 状态：`digestLast/digestAdded/digestModel/digestError`；POST `/api/digest/run`
-- 页面不再暴露旧「从对话学习」；`runDistillJob` 与 `distill.json.on` 保留在 API 层，
-  定时器不再自动跑
-
-**整理记忆加间隔**
-- `dreamEveryHours`（默认 24 小时，页面数字输入）从上一次 `dreamt` 算起；刚从关闭切到
-  打开用 `dreamSince` 起算；「立即整理」随时可跑
-- 不再固定 03:00；状态行仍始终显示上次整理时间
-
-**搜索恢复**
-- token 401 自动重载时带 `view=search&q=…&scope=…`，重载后恢复搜索页并自动重搜
-  （以前重载会丢掉查询，看起来像「搜索没结果」）
-- 记忆搜索无结果时给「去搜索会话和消息」，一键带关键词跳到搜索页
-- 搜索页在项目范围下 0 结果时给「在全部项目中搜索」
-
-**介绍文案**：`package.json` 的 `description` / `magpie.summary`、README 开头与功能列表、
-`docs/magpie-plugin.md` 的记忆页章节重写为独立表述，不再出现「参考 magpie 的 Memory」
-这类措辞；描述更新为「按 agent 选择的记忆注入 + LLM 项目总结与记忆整理」。
-
-**验证**
-- 插件 `node --test` **39 passed**：新增项目总结安静期（mock LLM）、`injectAll`
-  与 0 个不注入；原有搜索/删除/蒸馏/钩子全过。
-- 真机页面：安静期 30 / 间隔 24 输入正确；只勾 Codex 再取消 → 「开启 · 未选 agent
-  （不会注入）」、全部勾选保持 false；Bun/Node 不再出现；「默认模型」文字消失；
-  记忆搜索无结果可跳转（10 条命中）；模拟旧 token 搜索「记忆」→ 自动重载后 URL 带
-  `view=search&q=记忆` 并重搜出 12 条。
-- 插件版本 **0.6.0**；README、`docs/magpie-plugin.md`、AGENTS.md 已同步。
-
-## 2026-11-20 · magpie 插件：应用图标 + 记忆注入开关 + 上次整理时间
-
-**图标**：插件改用 MemorySQL 应用图标。`page/icon.png` 直接复制 `build/icon.png`
-（1024×1024）；页面服务的 `/icon.png` 和 UI 顶栏都指向它。`magpie.icon` 只接受
-`https:` / `data:image/`，所以用 128px PNG 的 data URI（约 10KB，离线可用）。
-
-**记忆注入（默认关 + 按 agent 选）**
-- `distill.json` 新增 `inject`（默认 false）和 `injectAgents`（空 = 全部 agent）。
-- 记忆页新增「记忆注入」行：开关关闭时只显示「关闭（默认）」；打开后显示
-  「全部 agent」和逐个 agent。**列表直接复用 magpie 识别到的 agent**：读
-  `~/.cache/magpie/agents-state.json` 的 `state.agents`（显示名按 `agentTypeOf`
-  归一，没有会话的也列出来），再补上会话里有、magpie 状态缓存里没有的（bun/node
-  这类内部调用）；缓存读不到才回落到 `sessions.agent_type`。
-- `hooks.mjs` 的 `onRequest` 先问 `backend.recallConfig()`（embedded 从内存状态读），
-  `inject=false` 直接跳过；`injectAgents` 非空时用 `agentTypeOf(ctx.agent)` 过滤，
-  只给选中的 agent 注入。app 后端没有页面状态，回落到插件选项 `recall`。
-- `recall` 默认值改为 **false**（package.json 与 `normalize` 同步）。
-- 注入仍只对本机请求、`skipAgents`/子代理/magpie 内部请求不注入，失败 fail open。
-- 「记忆注入」状态在 `~/.config/magpie/memorysql/distill.json`，关掉注入会保留
-  上次选的 agent，下次打开直接沿用。
-
-**整理周期与上次整理时间**
-- 周期继续沿用 magpie 记忆整理的规则：每天 03:00（本地）后一次；页面文案与
-  悬停说明写明「与 magpie 记忆整理同周期」。
-- 状态行现在**无论开关是否打开都显示上次整理时间**：有变更时「上次整理 X ·
-  合并 N / 归档 M」，没有变更时「上次整理 X · 没有需要变更的记忆」，从没跑过
-  显示「还没整理过」；「从对话学习」关闭时也保留「上次读会话 X · 新增 N 条」。
-- 真机跑了一次「立即整理」（0 条记忆，安全）确认显示「关闭 · 上次整理 刚刚 ·
-  没有需要变更的记忆」。
-
-**顺手修**
-- `.control-row` 的 `display:flex` 会覆盖 `hidden` 属性，导致「注入到」行在开关
-  关闭时仍然显示；加全局 `[hidden] { display: none !important; }` 兜底。
-
-**验证**
-- 插件 `node --test` **38 passed**：新增注入默认关、开关/目标 agent 保存、
-  `recallConfig` 默认值、钩子按 agent 过滤；原有搜索/删除/蒸馏/钩子全过。
-- 真机页面：左上角图标为应用图标；「记忆注入」默认关、打开后列出 magpie 已识别的
-  11 个 agent（Claude Code / Codex / Gemini CLI / ZCode…，含 0 会话的）以及
-  bun/node；只勾 Codex 后状态行变「开启 · 1 个 agent」并持久化；关闭后恢复
-  「关闭（默认）」且选择保留；上次整理时间可见。
-- 插件版本 **0.5.0**；README、`docs/magpie-plugin.md`、AGENTS.md 已同步。
-
-## 2026-11-20 · magpie 插件：搜索修复 + 会话删除/id + 全控件使用提示
-
-**用户反馈**：搜索功能没用；会话要能删除；会话列表要显示 id；所有功能加使用提示。
-
-**搜索没用的两个根因**
-- **页面 token 轮换**：服务每次宿主启动生成新 token，旧页面的 `<meta>` 里还是旧 token，
-  所有 API 返回 401（状态条却仍显示「已连接」）。前端 `api()` 现在识别 401/`unauthorized`，
-  自动 `location.replace` 带 `?fresh=<时间戳>` 重载一次拿新 token；5 秒内不重复，避免服务
-  真不可用时来回刷。
-- **`clamp()` 默认值 bug**：`Number(null) === 0`，`/api/search` 没传 `limit` 时被夹到 min=1，
-  所以永远只返回 1 条（而且常是无关的长消息开头）。`clamp()` 改为 `null/''` 走 fallback；
-  `/api/sessions` 的 `format=json` 空列表也改回 `[]`（原来返回中文句子，删到空会让页面崩）。
-
-**搜索体验**
-- `memory_search` 支持 `format:'json'`：命中带 `sessionId/title/agent/lastMessageAt/snippet`，
-  片段以关键词为中心截取（`snippet()`），不再只显示消息开头。
-- 页面搜索结果改为卡片：kind 标签、`#会话 id`、时间、关键词 `<mark>` 高亮、「看会话」
-  就地展开最近 200 条；同一会话最多先展示 3 条消息，其余用「显示全部」展开。
-- 搜索范围改成显式下拉（全部项目 / 某项目），不再偷偷沿用项目页选中的项目；
-  `切换` 范围会自动重搜。
-
-**会话删除 + id**
-- 项目页会话行显示 `#id`（风格与 MemorySQL 应用一致）；右侧「删除」两步确认。
-- `embedded.ui.deleteSessions` 打 tombstone（`deleted=1`），列表/搜索/续接包/蒸馏候选
-  全部按 `deleted=0` 过滤；回写同一 `(agent, externalId)` 默认返回 `skipped-deleted`，
-  不复活用户删掉的会话（显式 `revive:true` 才恢复，消息变少还要 `replace:true`）。
-- 服务新增 `POST /api/sessions/remove`；删除后刷新会话列表、状态计数与项目会话数。
-
-**使用提示**
-- 顶部三个 tab、刷新、模型/范围下拉、「立即整理」、两个自动开关、记忆搜索/状态分段/
-  作用域/添加、记忆逐条操作（置顶/确认/归档/恢复/删除/取消/保存）、项目筛选/tab/
-  「用模型生成总结」、会话删除、搜索框/范围/按钮都加了 `title` 悬停说明。
-- 三个页面顶部各加一句用法提示（记忆页已有，项目页/搜索页新增）；
-  搜索结果区提示「点『看会话』展开最近 200 条」。
-
-**验证**
-- 插件 `node --test` **37 passed**：新增结构化搜索（片段/会话 id）、删除后列表/深读/搜索
-  均不可见、回写 `skipped-deleted`、`revive` 恢复、服务端 `/api/search` 结构化命中与
-  `/api/sessions/remove`。
-- 临时库副本（不碰真库）浏览器验收：搜索「插件」返回 20 条命中、高亮片段、同一会话
-  折叠为 3 条；两步删除会话后状态 4→3，搜索不再命中该会话；模拟旧 token 请求 401
-  时页面自动重载恢复；会话列表截图确认 `#id` 与删除按钮。
-- `docs/magpie-plugin.md`、插件 README、AGENTS.md 已同步；插件版本 0.4.0。
-
-## 2026-11-20 · magpie 插件：记忆页 + LLM 蒸馏/整理/项目总结（复用 magpie 模型）
-
-**目标**：页面按 magpie 的 Library → Memory 做；「LLM 会话整理」参考 magpie 的
-memdistill / dream；模型直接用 magpie 里已经配置好的，不另配 key。
-
-**后端**
-- `lib/llm.mjs`：本机网关客户端。`POST <gateway>/v1/chat/completions`（loopback 免 key），
-  地址读 `~/.config/magpie/gateway.json`、回落到 3425；模型优先级
-  页面选择 > 插件选项 `model` > magpie `distill.json.lastModel` > `/v1/models` 第一个。
-- schema v2：`memories.source_session_id/why`、`sessions.distilled_at/distilled_count`、
-  `project_digests`。**迁移自愈**：补列/建表每次启动都按 `hasColumn` 检查，不只信
-  `meta.schema_version`（真机被「版本=2 但缺列」的中间代码打开过，记忆页报
-  `no such column: why`；改成自愈后真库补列成功）。
-- 蒸馏（照 magpie prompt 改写）：安静 30 分钟、≥2 条消息、`distilled_at` 未覆盖或
-  `message_count > distilled_count` 的会话，一次最多 20 场；每场最多 5 条候选；
-  `quote` 去标点后必须出现在用户文本里，否则丢弃；候选 `status='candidate'`、
-  `source='llm-distill:<id>'`、带 `why`，确认后才进续接包。状态落 `memorysql/distill.json`。
-- 整理（dream）：每晚 03:00 或手动；只处理 `locked=0` 的 active/candidate，模型返回
-  `{merge,archive}`，合并建新 active + 成员 superseded，归档置 archived；手写/置顶不动。
-- 项目总结：最近 10 场会话 + 已有总结 → `{summary,recent,todos}` 存 `project_digests`；
-  勾选「整理后更新」时蒸馏后最多自动生成 3 个项目；`memory_get_project_digest` 优先返回它。
-- 页面服务新增 POST：`/api/memories`、`/api/memories/status|remove|pin`、`/api/distill`、
-  `/api/distill/run`、`/api/dream/run`、`/api/digest/generate`；全部过启动 token。
-
-**页面**（参考 magpie Memory）
-- 顶部分「记忆 / 项目 / 搜索」；记忆页：状态分段（使用中/待确认/已归档）、搜索、
-  作用域、逐行展开编辑（文本/kind/scope/项目/标签/why）、确认/归档/恢复/删除/置顶。
-- 控制卡：从对话学习（模型下拉、7/30/90/365/全部、立即整理、开关）、整理记忆
-  （立即整理、每晚开关）、整理后更新项目总结；状态行显示进度/上次结果/错误。
-- 项目页加「用模型生成总结」；搜索页保留跨 agent 检索。
-
-**验证**
-- 插件 `node --test` **35 passed**（新增蒸馏/整理/项目总结 mock、记忆页 API、
-  迁移自愈、token/CORS）。
-- 真实模型 E2E（临时库副本，不碰真库）：`workbuddy/glm-5.3-flash` 蒸馏出 **4 条候选**
-  （kind/scope/project/why 正确、quote 校验生效），并生成项目总结。
-- 真实 magpie 0.1.4594 + 浏览器目视：记忆页布局与 magpie Memory 一致；
-  真库 `/api/memories`、`/api/distill` 正常；真机已捕获 4 场会话。
-
-**下一步**
-- 真实 agent 跑一次「首轮注入 + 第二轮缓存命中」；`magpie web` 页面人工验收；
-  蒸馏/整理的取消与 Undo；发布 npm + `magpie-plugin` topic。
+- **GitHub Release**:https://github.com/Logic647/MemorySQL/releases/tag/v0.8.0 (tag `dd68ddb`,**20 资产齐备**,CI tag run `50617957954` **6/6 一次全绿** —— 含四平台 `attach-runtime-assets.mjs` 自动补挂 `native-runtime-{win32-x64,linux-x64,darwin-arm64,darwin-x64}.zip`,未再出现 v0.7.12 草稿 404 问题)。
+- **发版前主线 CI 顺手修掉两处跨平台问题**:
+  1. `src/plugins/core-schema/ingest.ts`:`ensureProject` 对 Windows 盘符路径按 `isWindowsProjectPath` 切 `path.win32.{dirname,basename}`,解决 Linux 上 `path.basename('C:\\proj\\Alpha')` 不切反斜杠的问题;
+  2. `scripts/nas-probe-selftest{,-stub}.mjs`:改用 `stub-session.marker` 推进数据目录 mtime(此前写纯文本到 `.jsonl` 被本次修好的 `checkJsonl` 漂移检测真实拦下);
+  3. 新增 `.gitattributes` 锁定 `*.mjs` / `*.sh` 为 LF 行尾(`text eol=lf`),修复 `windows-latest` 默认 CRLF 检出导致 Vitest 加载带 `#!/usr/bin/env node` 的 3 个 `.mjs` 脚本报 `SyntaxError` 的问题。
+- **macOS 双架构清单合并与转正**:`out/tmp/finish-mac-manifest.mjs` Range 抽取合并 `arm64`/`x64` 清单并经 `electron-updater` 校验通过(`VERIFY OK`),`scripts/publish-release.mjs` 断言全部 20 项必备资产通过后一键转正。
+- **官网、看板与包管理器收尾验收**:
+  - `website/releases.json` 已重新生成至 `0.8.0`(6 项面向用户安装包);
+  - 6 个 `0.8.0` 安装包已由 `scripts/sync-downloads.mjs` 逐字节 SHA-256 校验下载,并经 Git Bash `scp -O` 上传至 ECS `/var/www/msql-downloads/`(官网 `/health` 返回 `dlCachedFiles: 24`);
+  - ECS `/root/MemorySQL` 已通过增量 `git bundle` 无损 fast-forward 至 `c92b426`(工作区干净),无 `--update-env` 重启 `msql-website` 与 `msql-upstream-watch`(均切至 `0.8.0` 在线,环境变量保留完整);公网五项验收全绿(`/` 展示 25 家 agent / Antigravity / 9 个 MCP 工具、`/api/download` 返 `live 0.8.0`、`/updates/latest{,-linux,-mac}.yml` 返 `0.8.0`、`HEAD /dl?file=MemorySQL-Setup-0.8.0.exe` 200 且字节数精确匹配);
+  - GitHub 侧三清单(`latest.yml` / `latest-linux.yml` / `latest-mac.yml`)均已公网 200 返回 `0.8.0`;
+  - winget 升版 PR 已提交:[microsoft/winget-pkgs#512197](https://github.com/microsoft/winget-pkgs/pull/512197)(含 25 家 agent / Antigravity / 三层记忆描述与 `v0.8.0` `ReleaseNotesUrl`,SHA-256 校验通过)。
+- **发版说明(`docs/releases/v0.8.0-notes.md`)**:严格按 `docs/RELEASE.md` 规范只写面向用户的三层记忆、Antigravity 适配与稳定性/隐私修复。
 
 ---
 
-## 2026-11-20 · magpie 插件改为内置存储(免安装 MemorySQL)
+## 2026-12-20 · 记忆层重构(方案 A:三层认知记忆 + L0 工作台交接卡 + 轻量取代链 + 可撤销整理)
 
-**目标修正**:用户只装 magpie 插件就能用,**不需要下载/运行 MemorySQL 桌面应用**。
-上一版插件是「代理本机 MemorySQL MCP」,没装应用时工具全报错、钩子空转;这一版
-把知识库搬进插件本身。
+结合本机真库诊断(`log_progress` 22 条积压在 `candidate`、`distill` 69 退/0 活跃、82% 记忆 `access_count=0`、47.5% digest 为 `rules` 降级版)与主流 agent 记忆实践(MemGPT/Letta、Claude Code、claude-mem、Hindsight 等),完成整套记忆层重构,并**一并清零全仓审查留待本批次处理的全部 6 项记忆层缺陷**:
 
-**架构**
-- 新增后端抽象 `lib/backend/index.mjs`:`getBackend(options)` 在同一个 Bun 宿主里
-  缓存一份后端;工具/钩子/页面服务统一走 `backend.call(name, args)`。
-- **embedded(默认)**:`lib/backend/embedded.mjs` + `lib/backend/schema.mjs` +
-  `lib/backend/sqlite.mjs`。用 `bun:sqlite`(magpie 宿主)/`node:sqlite`(单测)
-  建 `~/.config/magpie/memorysql/memory.db`(尊重 `XDG_CONFIG_HOME`,可用
-  `dataDir` 改)。
-- **app(可选)**:`lib/backend/app.mjs` 保留原来的 MCP 代理,给已经装了 MemorySQL
-  的用户复用 24+ agent 文件捕获/LLM 项目总结/curator;`backend: "app"` 显式开启。
-- 两套数据不自动合并(避免静默迁移两套 schema/语义)。
+### 一、数据模型与无损迁移(`core-schema` v11 + `memory-curator` v2)
+- **三层结构与取代链(`src/plugins/core-schema/migrations.ts`)**:`memories` 扩展 `tier('core'|'recall')`、`topic_key`、`superseded_by`、`curation_batch_id`、`memory_uid`(同步稳定键),`memories_fts` 重建并联合索引 `topic_key || ' ' || content`,触发器自动为裸 `INSERT` 补齐 `memory_uid`;新建 `project_handoffs`(L0 工作台交接卡表,7 天 TTL,带 `handoff_uid` 与完整同步字段)与 `session_artifacts`(确定性文件产出物索引表)。
+- **无损迁移策略**:自动把历史 `log_progress` 候选转存为 `project_handoffs` 并在 `memories` 中归档;废除 `candidate` 手动审批队列,其余存量候选全部平滑转正为 `status='active', tier='recall'`;锁定/手写/MCP/Hermes/画像/偏好及被访问过的决策自动升级为 `tier='core'`。
+- **确定性工程信号替代旧正则(`src/plugins/core-schema/artifacts.ts`,删除 `src/plugins/memory-core/distill.ts`)**:下线高误报的正则 `distill.ts`,改为在 `ingest.ts` 入库时零 LLM 从所有 `role='tool'` 消息参数确定性提取读/改/写文件路径入 `session_artifacts`,并在 `memory-core` 启动时(仅 GUI、`!ctx.headless`)对存量历史会话做一次一次性回填。
 
-**内置存储**
-- 表:`projects / sessions / session_messages / memories` + FTS5 trigram 外部内容表
-  (`sessions_fts / messages_fts / memories_fts`) + 同步触发器;索引覆盖
-  agent/project/scope/status/content。时间口径与 MemorySQL 对齐(sessions 秒,
-  memories/projects.updated_at 毫秒)。
-- 10 个工具全部本地实现:context/brief/digest/list_projects/list_sessions/
-  get_session/search/write/log_progress/stats/import(其中 digest 是规则汇编,
-  不调 LLM;search 走 FTS5 + 2 字中文 LIKE 兜底;context 在全新库返回空串)。
-- `memory_import_session`:按 `(agent, external_id)` upsert、消息级 diff、防截短;
-  **更新时 `project_id/cwd/started/ended/last` 用 COALESCE 保留旧值**——否则
-  第二轮不带 cwd 的回写会把项目/时间清空(实测踩到)。
-- `PRAGMA journal_mode=WAL` + `busy_timeout=5000`:app/CLI 宿主可能同时开着库。
+### 二、MCP 工具矩阵 v3(8 → 9 工具,全向后兼容)
+- **`memory_get_context` (`src/plugins/core-schema/mcp-tools.ts`)**:置顶注入 L0 7 天内最新交接卡(无交接卡或已过期时自动回退到**确定性最近会话工作台快照**:最近诉求 + 最近结论 + `session_artifacts` 改动文件);随后注入 L1 `core` 常驻核心槽(不衰减);新增可选 `task` 参数触发 L2 动态混合召回(FTS5 + `sqlite-vec` 双路 RRF 融合 + `>= 0.6 * top1` 阈值 + `session_artifacts`),稀疏库(core ≤ 6)保留适量 recall 补足。
+- **`memory_write` & 新增 `memory_manage`**:新增 `pitfall`(踩坑与规程)第 5 类型,支持 `tier`、`topic_key`(同作用域自动归档旧记忆并写 `superseded_by`)、`supersedes_id`;MCP 查重仅认 `status='active'` 行(解决旧 `retired` 行阻塞重写的问题);新增第 9 工具 `memory_manage`(`update|archive|restore|pin|unpin`),对界面手写锁定记忆(`source='manual', locked=1`)实行保护。
+- **`memory_log_progress` & `memory_search`**:`memory_log_progress` 升级直写 `project_handoffs`(含 `files` 数组);`memory_search` 升级为 FTS5 + 语义双路 RRF 融合并附带 `session_artifacts` 命中;修复 `search.ts` 多词/两字中文查询在 FTS5 trigram 短语模式下的漏召回(增补按命中词数降序的词级回退)。同步更新 `mcp-instructions.ts` 与 `rules-writer.ts`。
 
-**钩子/页面**
-- `capture` 默认值随后端:embedded **开**(内置库会话档案的唯一来源)、app **关**
-  (MemorySQL 自己文件捕获,避免双写);显式 `true/false` 覆盖。
-- `onRequest` 先绑定 capture(注入前)再注入;空 context 直接跳过;失败 fail open。
-- 页面服务改为 `backend.call`,status 显示「内置存储 / MemorySQL vX」;UI 相对路径
-  + `magpie.service` 继续兼容 `magpie web`。
+### 三、可撤销整理、冲突审查、按项目分发、同步与前端界面
+- **`memory-curator` v2(`curate.ts`、`index.ts`、`migrations.ts`)**:修复 `curate.ts:400` 6 参 `stmtUpdate` `RangeError`;新增 `memory_curation_batches` + `memory_curation_changes` 记录每批新增/更新/取代/归档前快照并提供 `undoCurationBatch` 一键撤销;新增 `op: 'supersede'` 与 5 类/分层支持;剥离 `<think>` 块防止误判 `looksLikeNoChange`;移除破坏性的批量 `retire` 候选 SQL;当最新 digest 为 `rules` 降级版时自动抽取最近 10 场主会话首尾对话作素材;补 `queued` 去重与 `stop()` 清理。
+- **`memory-core` & `memory-dispatch` & `semantic-search` & `sync-folder`**:`conflicts.ts` 补作用域/项目名隔离与 `<think>` 安全解析;`memory-dispatch` 新增按项目拆分的 `projects/<slug>.md`(L0 交接 + L1 核心 + L2 经验,全量出口 `redact()`);`semantic-search` 仅在存在 `topic_key` 时拼入前缀(避免无 key 时英文前缀稀释中文相似度)并监听 `memories:changed`;`sync-folder` 升级为 `memory_uid` LWW + 墓碑防复活(本地 `deleted=1` 不被更旧活跃包复活)+ `bundle.handoffs` 按 `handoff_uid` 同步。
+- **前端界面(`MemoriesView.tsx`、`api.ts`、`SettingsView.tsx`、`styles.css`)**:新增 L0 工作台交接卡展示/增删改区、服务端分页感知的 4 层级页签(全部有效 / 常驻核心 / 按需经验 / 已归档,修复旧客户端过滤 `retired` 问题)、5 类记忆编辑与一键置顶/移回/主题键/取代链标记、`loadSeqRef`/`loadingMoreRef` 竞态锁、以及「整理记录」一键撤销面板。
 
-**同日修页面「Failed to fetch」**:magpie 的插件页面是 sandbox iframe,`Origin` 是
-`null`;页面服务只做了 Origin 校验、没回 CORS,浏览器把 `/api/*` 当跨源拦掉(实测
-页面能打开但状态/项目都显示「未连接」)。补:API 响应显式
-`Access-Control-Allow-Origin: null` + `OPTIONS` 预检 204;每次宿主启动生成随机
-token 注入页面 HTML 的 `<meta name="memorysql-token">`,API 必须带
-`x-memorysql-token`(静态 HTML 不带 CORS,防任意 sandbox 页面读 token 后直连
-loopback 读记忆)。实测 3488:HTML 带 token、无 token 401、带 token 200、预检
-`ACAO: null`;真实 magpie 里已捕获到 1 场会话(44 条消息)。
-
-**验证**
-- 插件 `node --test` **27 passed**(新增 embedding 导入/追加/短列表/项目解析/
-  两字中文检索/收工汇报/全新库空 context/钩子捕获后注入/后端工厂/status)。
-- magpie 自带 Bun 1.4.4 冒烟:建库、导入、context、search、stats 全通过
-  (`bun:sqlite` 与 `node:sqlite` 的 FTS5 trigram 都可用)。
-- MemorySQL 应用侧不变:typecheck 0、vitest 678 passed/2 skipped、build 通过。
-
-**下一步**
-- 真实 agent 跑一次「首轮注入 + 第二轮缓存命中」(embedded/app 各一次);补页面截图;
-  发布 npm + `magpie-plugin` topic。
+### 四、验证
+- `npm run typecheck` → 0 错误;
+- `npm test` → **87 passed / 3 skipped (90 文件 · 977 passed / 7 skipped)**,含重写 `distill.test.ts`/`memory-distill-sources.test.ts` 与新增 `memory-v3-refactor.test.ts`(7 组端到端回归);
+- `npm run upstream:check` → 🟢 **8 正常 · 🔴 0 漂移 · 🟣 0 检查器故障**;
+- `npm run build` → main / preload / renderer 构建通过;
+- 隔离临时 `MEMORYSQL_DATA_DIR` 执行 `npx electron . --scan` → exit 0(捕获本机全部 9 家已装 agent 会话,0 条旧正则候选);
+- 真实历史库副本(`out/review-2026-12-11/real-db-copy.db`)执行 `Db.migrate()` `v10→v11` 干跑 → 零报错:22 条积压 `log_progress` 无损迁入 `project_handoffs`,其余 9 条 `candidate` 转正入 `recall`,471 条活跃记忆自动分层为 **95 条 `core` + 376 条 `recall`**,`missingUid=0`,`ftsRows=850`,从 20 场真实会话零 LLM 抽取出 **276 条** `session_artifacts`。
 
 ---
 
-## 2026-11-20 · magpie 社区插件集成(工具 + 自动续接 + 页面 + 可选回写)
+## 2026-12-20 · 全仓审查 P1 + P2 + P3 修复批次(记忆层留待后续重构)
 
-**目标**:把 MemorySQL 作为 magpie 的社区插件接入,让经 magpie 的任意 agent 自动
-获得「续接包」,并把 MemorySQL 的 10 个能力暴露成 magpie 的统一工具。插件在独立
-本仓库 `magpie-plugin/`(建议发布为 `@logic647/tools-memorysql`,或改成
-`@magpie-community/tools-memorysql`)。设计细节见 `docs/magpie-plugin.md`。
+对全仓 6 个分域(`src/main`、`core-schema`/同步、25 家捕获插件与契约、AI/总结/语义、渲染层、打包/CI/站点/看板/脚本/文档)执行只读深度复审,确认 **0 P0 · 18 P1 · 28 P2 · 12 P3**。按用户决策**一并处理全部非记忆层的 P1 + P2 + P3**,严格保持记忆层(`src/plugins/memory-{core,curator,dispatch}`、`src/renderer/src/MemoriesView.tsx`)不动以留待后续记忆层重构:
 
-**关键认知(读 magpie 源码/文档)**
-- magpie 的社区插件 = OpenCode v1 插件 / 页面 / 网关钩子,npm 包 / git 仓库 / 文件夹
-  都可;**一个包可以同时是工具 + 钩子 + 页面**。
-- **magpie 已内建 Memory**(`internal/memory`、`/mcp/magpie/memory`、语义检索、
-  蒸馏、夜间整理、注入 instructions),且不可插件化替换。MemorySQL 的定位必须是
-  「跨 agent 会话档案 + 项目交接」,不是替代 magpie Memory。
-- 工具名 = `<插件短名>_<工具>`;从 npm 安装 `@logic647/tools-memorysql` 短名是
-  `memorysql`,**从文件夹安装短名是文件夹名**(实测 `magpie-plugin_*`)。
-- 网关钩子拿到的是请求副本:原地改完必须 `return body`,否则改动被丢弃;默认 1 秒,
-  `gatewayTimeoutMs` 可调到 30 秒,失败必须 fail open。
-- 插件页面是 `sandbox="allow-scripts"` + `connect-src 'none'`:读 MemorySQL 必须
-  用「带路页 → 插件自己的本地服务」;`magpie web` 下 127.0.0.1 是浏览器自己的电脑,
-  要用桥接的 `magpie.service`。
-- magpie 在 Windows 上配置目录是 `~/.config/magpie`(不是 `%APPDATA%`),沙箱测试
-  设 `APPDATA` 不生效。
+### 一、构建、发版与运维脚本
+- **CI 与发版脚本(`.github/workflows/ci.yml`、`scripts/attach-runtime-assets.mjs`、`scripts/publish-release.mjs`)**:`Attach native runtime zips` 补 `shell: bash`(避免 `windows-latest` 默认 `pwsh` 把 `"$REF_NAME"` 展开为空串必败),`jobs.package.strategy` 设 `fail-fast: false`,非 tag 构建传 `--publish never` 防提前生成残缺草稿;`publish-release.mjs` 排除 `native-runtime-*.zip` 伪造 macOS 更新包并按在场平台断言 `native-runtime-{win32-x64,linux-x64,darwin-arm64,darwin-x64}.zip`。
+- **打包白名单与本机探针(`electron-builder.yml`、`scripts/gen-native-runtime.ts`、`scripts/run-upstream-probe.ps1`、`scripts/take-screenshots.mjs`)**:三平台 `files` 改显式 `out/{main,preload,renderer}/**`(不再把本地 `out/` 下数 GB 缓存/审查产物打进 `app.asar`);macOS `native-runtime` 按目标架构剔除另一架构 ORT dylib;修复 `run-upstream-probe.ps1` 第 68/70 行的 `0x0C` 控制字符与引号语法错误(补 PowerShell AST 单测守卫);截图脚本加独立 `--user-data-dir`。
+- **官网、看板与桥接(`tools/website/*`、`tools/upstream-watch/*`、`scripts/nas-{probe,panel}.mjs`、`scripts/mcp-bridge.mjs`)**:三处 HTTP 服务补畸形 URL `400` 守卫与流错误 `res.destroy()`;官网共享 `releases/latest` 缓存、支持 `GITHUB_TOKEN`、拉取失败回退陈旧清单、规范化 `DL_CACHE_DIR` 尾斜杠并实现 **90 天更新统计日志自动清理**(对齐 `PRIVACY.md` 3.2);看板 `GITHUB_TOKEN` 仅发往 `api.github.com`、汇总纳入 `stale` 并校验全部活跃探针源 `ledgerHash`;NAS 探针上传前脱敏路径与会话文件名,回洗 9–11 月历史探针报告中的本机盘符路径;NAS 面板补 `Bearer` 鉴权透传、`timingSafeEqual` 与文件名转义;`mcp-bridge.mjs` 对无 `id` 通知不再往 `stdout` 写 `id: null` 错误帧。
 
-**MemorySQL 侧改动**
-- `/health` 加 `stats`(会话/项目/消息/记忆数、最近会话、db 大小),新增共享
-  `src/main/core/db-stats.ts`;`memory_stats` 同口径。
-- 新增 MCP 工具 `memory_list_projects`(支持 `format=json`)与
-  `memory_import_session`(网关回写:按 `(agent, externalId)` upsert、消息级 diff、
-  已有更完整源文件/网关历史时默认不截短,`replace:true` 才覆盖)。
-- `memory_get_context` / `memory_get_project_brief` / `memory_list_sessions` /
-  `memory_search` / `memory_write` / `memory_log_progress` 支持 `cwd`:按最长路径
-  前缀匹配项目,agent 在子目录里启动也能回到项目根。
-- `memory_list_sessions` 加 `format=json`;`MemoriesService` 加 `ingestSessions`。
+### 二、主进程宿主、安全边界与出口脱敏
+- **只读预览与存储持久化(`src/main/core/agent-connect.ts`、`src/main/core/env.ts`、`src/main/index.ts`)**:`agentSnippet` 改为纯只读(仅 `detect` + `snippet`,彻底消除打开「设置 → 会话捕获」即静默改写本机全部外部 agent 配置的问题);自定义数据目录持久化至 `<defaultDir>/.datadir.json`(解决 `.datadir-pending` 一次性消费后第二次启动退回默认目录的问题),迁移前校验目标 `memory.db` 并停机释放句柄;GUI 停机清理移入 `before-quit`。
+- **窗口与路径安全(`src/main/index.ts`、`src/main/spotlight.ts`、`src/main/core/safe-path.ts`、`src/main/core/sqlite-ro.ts`、`src/main/core/settings.ts`)**:主窗口与秒搜窗口补 `setWindowOpenHandler`、`will-navigate` 与 `event.senderFrame` 校验;`safe-path` 补 `realpathSync` 软链/目录联接校验及盘根/Windows 大小写兼容,`host:openPath` 放行已配置的自定义备份/分发目录并禁止直接执行文件;`sqlite-ro` 检测 SQLite 文件头 WAL 标志防止已正常关闭的外部库生成 `-shm`,校验异常必关句柄且仅对快照跑 `quick_check(1)`;`SettingsStore` 在瞬时占用时回退内存副本绝不写空对象,并移除跨次覆盖无头水位的永久 `dirty` 集合;`core-launcher` 修复 Windows `--hidden` 自启动回读恒为 `false`。
+- **脱敏与归档(`src/main/core/redact.ts`、`src/plugins/privacy-export/index.ts`、`src/plugins/sync-archive/index.ts`、`src/main/core/pending-import.ts`)**:`redact` 支持 `FOO_API_KEY`/`fooSecret` 复合键名、全协议数据库 URI、`ghs_/glpat-/hf_/npm_` 前缀与转义引号且不破坏 JSON `null/true/false`;会话导出对默认文件名同样脱敏并累计页头命中数;归档导入用 POSIX 规范化 + `withinRoot` 阻断 `vault/../` 覆盖校验库,归档导出不再把 `spotlight:hotkey` 误打码。
 
-**插件侧**
-- `index.mjs`:10 个工具代理(`get_context`/`get_project_brief`/`get_project_digest`/
-  `list_projects`/`list_sessions`/`get_session`/`search`/`write`/`log_progress`/`stats`),
-  端点发现(8642–8652 扫描 + 30 秒缓存),`readOnly` 隐藏写工具。
-- `hooks.mjs`:首轮 `onRequest` 注入续接包(按 session 缓存、只本机、skipAgents/子代理/
-  magpie 内部请求跳过、1.25s 超时 fail open);`onResponse` 可选回写(默认关,
-  `(agent, externalId)` 去重,客户端历史不含注入块)。
-- `page/` + `service.mjs` + `ui/`:带路页 → 本地服务;状态/项目/续接包/总结/会话/
-  跨 agent 搜索;agent 行菜单带 `?agent=`;仅 127.0.0.1 + Host/Origin 校验,只读。
+### 三、25 家捕获插件、连接器与上游契约检查
+- **契约检查器(`upstream/check.ts`、`src/shared/upstream-agents.ts`、`upstream/ledger.json`)**:`checkSqlite` 改走无 sidecar 快照只读;修复 `checkJsonl` 中 `legitSkips === files.length` 恒真导致 14 家 JSONL 漂移不可达的缺陷并跳过 `logs/chunks/`;补齐 `goose`、`zcode`、`opencode`、`deveco`、`cursor` 的真实库文件定位并重导出 `ledger.json`。
+- **捕获器与连接器加固**:`capture-watcher` 拦截密钥文件名、空正则与 >32KB 大文件;`capture-gemini` 与 `gemini.detect` 识别 Gemini CLI 专属特征并跳过 `antigravity*`/`config`;`codex/zcode/hermes` 补 `isAvailable` 与真实 `available` 状态;`mimocode/deveco` 补 Windows `watchPaths`;`omp/cline` 子代理 `externalId` 冠以 `${parentId}:` 防跨父会话覆盖;`capture-antigravity` 补按会话 ID 单查 SQLite、双根比对、0 字节回退、跨 `null` step 回退裁枝、贪婪解包 `<USER_REQUEST>` 与无时区 UTC 补 `'Z'`;连接器补 JSONC 注释剥离、CRLF/空 `{}` YAML 兼容、非默认端口 `MEMORYSQL_MCP_PORT` 注入及 Hermes `SOUL.md` 规则写入。
 
-**验证**
-- MemorySQL:`npm run typecheck` 0;`npm test` **678 passed / 2 skipped**;
-  `npm run build` 通过。
-- 插件:`node --test` **21 passed**。
-- 真实 magpie 0.1.4594 加载:显示 `async gateway hook onRequest`、10 工具、
-  `page MemorySQL`;页面服务正常启动(CLI 宿主会把服务端口移到空闲端口,属正常)。
-- 真实库副本(294MB / 444 会话 / 614 记忆)+ 构建后 MemorySQL:`/health` 带 stats;
-  `tools/list` 11 个工具;`memory_get_context({cwd:"H:/桌面/MemorySQL/src"})` 命中
-  项目;`memory_import_session` 2→3 条、只发 1 条时按不截短跳过;
-  `memory_list_sessions(format=json)` 能看到导入会话。
-- 未做:真实模型请求经 magpie 网关心跳的 E2E;magpie web 页面反代人工验收。
+### 四、非记忆数据层、AI 引擎与渲染层
+- **跨平台同步与检索(`src/shared/project-path.ts`、`src/plugins/sync-folder/*`、`src/plugins/core-schema/*`、`src/plugins/import-chat/index.ts`)**:`canonicalProjectPath` 按路径语法保留 POSIX `/Users/...` 路径;同步合并复用软删项目行防 `UNIQUE` 报错,并用 `peerFloor` 消除 >2000 包循环重扫;`sessions:move` 支持 `projectId: null`、按 `last_message_at` 取键并修正降序首尾边界;`mcp-tools` 补语义会话回填的多项目过滤、`memory_get_session` 的 `before_seq` 分页与整数截断;`search.ts` 补 `m.deleted = 0`、通配符转义与记忆配额保底;`import-chat` 忽略代码块内角色行并保持重导幂等。
+- **总结、日志、LLM 与语义(`project-digest`、`project-devlog`、`summarizer-llm`、`semantic-search`)**:`project_digests` 查询统一补 `, id DESC`、启动重置残留 `running`、`queueAll` 排除子代理;`project-devlog` 20s 防抖累积项目 ID 并加 `ctx.headless` 守卫;`summarizer-llm` 剥除 `<think>` 块、兼容数组 `content`、对 `reasoning_effort` 参数不兼容自动单次降级重试,且 `listModels` 支持未保存表单草稿;`semantic-search` 的 `markSimilarity` 补递归环路校验与严格同项目/非子代理约束,worker 独立维护 `pending` 映射并在嵌入前快照水位。
+- **渲染层与文档(`App.tsx`、`SettingsView.tsx`、`SpotlightView.tsx`、`styles.css`、官网与文档)**:`App.tsx` 补续接折叠环路守卫、搜索序号锁、顶栏/秒搜点击记忆跳转 `memories` 视图及侧栏额外 `agent_type` 筛选;设置页修复竖条 `.pane-title`、外链改走系统浏览器、插件停用态友好提示、`mcp-server:restart` 异步等待真实监听状态、补齐全部 25 家徽章默认样式/描述与 WCO 标题栏右侧避让;同步更新 `README.md`、`website/index.html`、`PRIVACY.md`、`docs/{RELEASE,plugins,MCP_LISTING}.md` 为 25 家捕获 / 22 家一键 MCP / 8 工具口径。
 
-**下一步**
-- 用真实 agent 跑一次「首轮注入 + 第二轮缓存命中」;补页面截图;发布 npm + 打
-  `magpie-plugin` topic(视情况给 `magpie-community/plugins` 提 registry PR)。
+### 五、留待记忆层重构的已知条目(本次刻意未改)
+1. `src/plugins/memory-curator/curate.ts:400`:`add` 命中未锁定重复记忆时向 5 占位符 `stmtUpdate` 传了 6 个参数(`source` 未删),抛 `RangeError` 回滚整批整理。
+2. `src/plugins/memory-curator/index.ts`:全局无项目 `distill:*` 候选及 `model='rules'` 降级摘要触发时提前将未审阅候选标为 `retired`,且未加 `locked = 0`。
+3. `src/plugins/sync-folder/sync-merge.ts`:`bundle.memories` 对本地软删记忆(`deleted=1`)的墓碑防复活与 `status`/`locked` LWW 更新。
+4. `src/plugins/core-schema/mcp-tools.ts`:`memory_write` 查重未排除不可见的 `status = 'retired'` 行。
+5. `src/plugins/memory-curator/index.ts` & `src/plugins/memory-core/{index,conflicts}.ts`:`<think>` 对 `looksLikeNoChange` / `parseConflictResponse` 的干扰,以及 `detectConflicts` 提示词缺少记忆所属 `scope`/项目名。
+6. `src/renderer/src/MemoriesView.tsx`:在 SQL `LIMIT 500` 之后才在客户端过滤 `retired` 行。
+
+### 六、验证
+- `npm run typecheck` → 0 错误;
+- `npm test` → **86 passed / 3 skipped (972 passed / 7 skipped)**,较审查前新增 79 条单测;
+- `npm run upstream:check` → 🟢 **8 正常 · 🔴 0 漂移 · 🟣 0 检查器故障**;
+- `npm run build` → main / preload / renderer 构建通过;
+- 隔离临时 `MEMORYSQL_DATA_DIR` 执行 `npx electron . --scan` → exit 0,全部启用适配器 `healthy`(捕获 17 条 Antigravity 在内的本机真实会话)。
+
+---
+
+## 2026-12-20 · Google Antigravity 完整适配(会话捕获 + Streamable HTTP MCP + 规则 + 进程检测 + 契约台账)
+
+早期调研(0.5.1 HANDOFF / 11-10 magpie survey)认为 Antigravity 桌面版正文加密、MCP 仅支持 stdio 桥。本次在 Windows 真机(`~/.gemini/antigravity`、`~/.gemini/antigravity-cli`、`~/.gemini/config`)实测确认 **Antigravity 2.x(App / IDE / `agy` CLI)** 已全面支持明文转录落盘与 Streamable HTTP MCP,据此完成端到端适配:
+
+### 一、会话捕获插件 `src/plugins/capture-antigravity/`
+
+- **双根覆盖**:默认扫描 `~/.gemini/antigravity`(桌面 App / 统一会话)并自动带上 `~/.gemini/antigravity-cli`(`agy` CLI),按 `externalId` 去重(优先 `endedAt` 更新 / 消息更多者);不导入密钥文件,不改动任何源目录文件。
+- **纯 Node 转录解析(`antigravity-parser.ts`)**:
+  - 优先读 `<root>/brain/<id>/.system_generated/logs/transcript_full.jsonl`(完整明文,assistant 长回复不截断),缺则回落 `transcript.jsonl`;watch 正则精确匹配主转录文件与 `annotations/<id>.pbtxt`,排除 `logs/chunks/` 分片副本。
+  - `USER_INPUT`:剥除 `<USER_REQUEST>` 外壳与 `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` 元标签。
+  - `PLANNER_RESPONSE`:保留正文与 `tool_calls`(将二次 JSON 编码的 `args` 字符串值还原为可读对象,转 `role: 'tool'`),跳过 `thinking` 与无正文/无工具调用的 `CANCELED` 项;`GENERIC`(工具长输出)与 `SYSTEM_MESSAGE` 不进消息正文,但 `GENERIC` 仍推进 `endedAt`。
+  - **`step_index` 回退裁枝**(真机实测 `7c377a2f` 暴露):用户在会话里编辑重发消息时,append-only 日志会以更小的 `step_index` 追加新分支;解析器遇到 `step_index <= 已有步骤` 时裁掉 `>= step_index` 的旧分支,防止被改掉的旧提示和取消回复混进时间线。
+- **只读 SQLite 元数据与 sidecar 增强(`antigravity-meta.ts`)**:
+  - 经 `openForeignDb` 只读读取 `<root>/conversation_summaries.db`(遇 `-wal` 无 `-shm` 自动走快照):取 `conversation_summaries`(title / `workspace_uris` 的 `file://` URI 解码 → `cwd` / `project_id` / `parent_conversation_id` / `nesting_depth` / `last_modified_time`)、`conversation_parents`(补充父子关系)与 `conversations_fts`(`chunk_index=-1` 的 `archived` 归档标记)。
+  - 兜底:`annotations/<id>.pbtxt` 补 title/archived;`~/.gemini/config/projects/<project_id>.json` 的 `gitFolder.folderUri` / `folderUri` 补 `cwd`。
+- **Gemini CLI 扫描隔离**:`capture-gemini/gemini-parser.ts` 的 `findGeminiFiles` 跳过 `~/.gemini` 下的 `antigravity` / `antigravity-cli` / `config`,避免两家同居 `~/.gemini/` 时 Antigravity 的上百个配置/插件 JSON 抢占 `upstream:check` 对 Gemini CLI 的 8 样本额度。
+
+### 二、MCP 直连、使用规则、早启进程检测与界面
+
+- **MCP Streamable HTTP 直连(`agent-connect.ts` + `mcp-server/index.ts`)**:
+  - Antigravity 2.x 内置文档(`agy-customizations/docs/mcp_servers.md`)明确支持 Streamable HTTP(`~/.gemini/config/mcp_config.json` 写 `mcpServers.memorysql = { url }`,兼容旧键 `serverUrl`,移除 legacy SSE);连接向导新增 `antigravity` 连接器(只认 `antigravity` / `antigravity-cli` / `config/mcp_config.json`,不误认只有 `~/.gemini` 的 Gemini CLI),写后按台账回读校验 `$.mcpServers.memorysql.url`。
+  - `mcp-server/index.ts` 补齐 Streamable HTTP 规范:对 `/mcp` 的非 `POST` 请求(`GET`/`DELETE`)返回 `405 Method Not Allowed`(`Allow: POST`),而非 `404`。
+- **使用规则(`upstream-agents.ts`)**:登记项目级 `['AGENTS.md', 'GEMINI.md']` 与用户级 `['.gemini/config/AGENTS.md', '.gemini/config/GEMINI.md', '.gemini/AGENTS.md', '.gemini/GEMINI.md']`(`evidence: 'docs'`,依据内置 `agy-customizations` 与官网 `antigravity.google/docs/rules`)。
+- **早启进程检测(`shared/agent-processes.ts`)**:Windows 真机实测进程名 `Antigravity.exe` → 登记 `'antigravity'` 及重连指引。
+- **界面与台账**:`shared/types.ts`、`shared/builtin-plugins.ts`、`main/index.ts`、`renderer/src/{App,SettingsView,plugin-groups,styles}`、`import-chat` 全线登记;`upstream/check.ts` 注册 `antigravity` 解析器,`upstream/ledger.json` 重导出至 **25 家 agent**,顺带清理 `claudecode`/`gemini` 条目里过时的 Antigravity stdio 旧注记。
+
+### 三、验证
+
+- `npm run ledger:export` → 25 家 agent 同步;
+- `npm run typecheck` → 0 错误;
+- `npm test` → **83 passed / 3 skipped (893 passed / 7 skipped)**,新增 `test/antigravity-capture.test.ts`(14 条回归);
+- `npm run upstream:check` → 🟢 **8 正常 · 🔴 0 漂移 · 🟣 0 检查器故障**,其中 `antigravity` 🟢 正常解析本机 `brain` 样本;
+- `npm run build` → main/preload/renderer 构建通过;
+- 真机无头验收:隔离临时 `MEMORYSQL_DATA_DIR` 执行 `npx electron . --scan`(exit 0),`capture-antigravity` 捕获本机全部 **4/4** 真实会话(含当前会话 `Antigravity Program Adaptation` → 自动归属 `H:\桌面\MemorySQL` / `MemorySQL` 项目,155 消息;旧会话 `7c377a2f` 回退旧分支已裁干净)。
+
+---
+
+## 2026-12-20 · 对照 magpie 插件适配反馈修桌面端 + 更新统计不再有任何关闭口
+
+同一天的两件事。
+
+### 一、更新统计:设置页区块与手动关闭口全部移除
+
+用户先要求「更新与统计这块不要在设置中显示,默认就是开启状态」,随后明确「手动关闭口也不要」。
+(该区块本身还带一个渲染 bug:`<label className="switch">` 是固定 34×19px 的拨动开关样式,里面却放了文字
+span,「允许匿名更新统计」被挤成一列竖排字并压到「存储位置」上 —— 用户截图即此。)
+
+- `SettingsView.tsx`:整块「更新与统计」删除(含 `anonStats` state 与 `load()` 里的读取);
+- `api.ts` / `main/index.ts`:只为该开关服务的 IPC `memorysql:host:updatePrefs|setUpdatePrefs` 一并删除;
+- `updater-feed.ts`:`resolveUpdaterFeed` 只认显式 `updater:feed`,**`updater:anonymousStats` 键整个移除**
+  (旧 settings.json 里残留的 `false` 不再生效 —— 0.7.12 里关过的人升级后会恢复默认);
+- `PRIVACY.md` §3.2 如实写「这项统计没有关闭开关」(注明 0.7.12 曾有开关、升级后恢复默认),总述与对外通信表
+  同步(顺带改准了「检查更新」那行:每次都会发 `api.github.com` 版本查询 + 清单请求);`AGENTS.md`、
+  `tools/website/DEPLOY.md`、`usage.mjs` 注释同步。官网页面不提统计,无需改。
+
+### 二、对照会话 #572(Magpie 社区插件)的适配反馈,修桌面端命中的 5 类
+
+来源:magpie-community/plugins 的 issue #2445 / #2587 / #2616 / #2617 与 PR #1403 / #2378 的评审意见,
+外加项目总结里挂着的内部待办。逐条对照:
+
+**命中并已修**
+
+1. **#2616 截断的 JSON 记为成功**。`callLlm` 从不看 `finish_reason`;curator 的 `hasKey` 兜底把以
+   `{"project":` 开头的半截回包判成「没有需要变更」→ 记成功、推进 `last_digest_id`、`retireAutoCandidates`
+   把该项目的候选记忆一并停用,而模型本来要做的变更全丢。修复:
+   - `summarizer-llm`:`readLlmReply` 统一取正文与截断位(OpenAI 兼容 `finish_reason=length` / Anthropic
+     `stop_reason=max_tokens` / Ollama `done_reason=length`);`llm-refine` 对结构化任务 `requireComplete`,
+     截断抛 `LlmTruncatedError`(错误里直说去哪调)。会话摘要不要求完整(半截标题照旧容错解析);
+     「测试连接」被推理型模型吃光 512 token 时仍报连接成功并说明原因。
+   - 新设置:`jsonMaxTokens`(结构化任务输出上限,512~32768,留空用各任务默认)与 `reasoningEffort`
+     (`reasoning_effort`,仅 OpenAI 兼容引擎、仅白名单值才发送)—— 光报错不给出路等于没修。
+   - curator:去掉 `hasKey` 兜底(解析不了就重问,再不行报错);截断不算网络抖动,不重试。
+2. **#2617 多进程共享数据目录**。无头命令(`--scan/--sync/--digest/--reindex…`)故意绕过单实例锁,却跑
+   完整 `startAll()`:第二个进程照样起 watcher、抢 MCP 端口,digest/curator 挂在 init 里的启动补跑也照常 ——
+   命令跑久一点(`--digest` 等 LLM 常 >3 分钟)就和 GUI 对同一批项目各跑一遍。修复:无头只 `initAll()`
+   (`bootstrap({ deferStart: true, headless: true })`),新增 `PluginContext.headless`,project-digest /
+   memory-curator 的**自动**触发(入库事件、启动补跑、`digest:completed`)据此跳过;显式命令不受影响。
+3. **#1403 评审 must-fix 3:未匹配项目静默兜底**。`memory_write` 带了匹配不上的 `project` 会静默写成**全局**;
+   `memory_get_context`/`brief` 带了匹配不上的 `project` 会静默回退到**最近活跃的另一个项目**。修复:write 未匹配
+   即报错(显式 `scope=global` 才落全局);context/brief 只给全局记忆 +「项目解析」说明,不回退、不列别的项目的
+   会话。没传 `project` 时仍落到最近活跃项目(原有行为)。
+4. **#2378 评审:只读打开外部库的副作用**。实测源库处于「有 `-wal`、没 `-shm`」(agent 崩溃后的典型残留)时,
+   只读直连会在**agent 的目录**里建出 `-shm`。修复:`openForeignDb` 这种状态直接走快照路径
+   (`test/sqlite-ro-sidecar.test.ts` 里留了一条对照用例,证明保护不是多余的)。
+5. **#1403 评审第 11 条:整理期间行被改**。`applyCuration` 在 LLM 调用后只校验 `locked`,用户在整理进行中
+   手动**停用**的记忆会被 `update` 重新激活。修复:应用时只认仍然 `active` 的行。
+
+另补内部待办的余项:同步合并「内容哈希相同」分支只合并标题/摘要,不刷新 `last_message_at`/`ended_at`
+(另一台机器又打开了这场会话时,本地活动时间一直停在旧值);ingest 同一分支不刷新 `ended_at`。两处都改为
+单调刷新(取较大值,0/null 视为无效)。
+
+**对照后确认未命中(未改)**:#2445 测试端口(桌面测试用 `listen(0)`);#2587 cwd 缺失 / `plugin-complete:`
+假会话(没有 PI-Desktop 适配器,各适配器的 cwd 来自 agent 自己的存储,内部会话已按子代理折叠);「客户端压缩
+不删历史」(桌面端读的是 agent 自己的追加式存储,不是网关看到的压缩历史);整理撤销记录(桌面端没有这个功能);
+POSIX 文件权限(父目录已保护)。内部待办里 `MAX(ts)=0`、`since` 语义、日志目录按钮、dsh 多帧 zstd / 标题取最后
+一次在桌面端本来就是修好的状态。
+
+**残余风险**:显式 `--digest` 与 GUI 自己的定时总结**同时**跑仍可能重复(两个进程都按水位读未覆盖会话),
+彻底解决要跨进程租约 —— 现在只拦掉了自动触发这一主要来源;手动同时跑属于罕见操作,先记在这里。
+
+验证:typecheck 0、vitest **879 passed / 7 skipped**(85 文件,新增 25 条)、`npm run build` 通过;无头冒烟:
+隔离数据目录 `npx electron . --scan` exit 0,8 个适配器 494 会话入库,日志无 `watching`/`listening`。
+未提交、未发版。
+
+---
+
+## 2026-12-13 · 官网新增「Magpie 插件」区块(同步会话 572 的插件成果)
+
+会话 #572 把 MemorySQL 做成 magpie 社区插件(`@magpie-community/tools-memorysql`,PR [#2419](https://github.com/magpie-community/plugins/pull/2419) 已合并,仓库内版本 **0.8.3**)。官网原来只讲桌面应用,用户要求补上插件这块。
+
+**新增 `#magpie` 区块**(放在「下载」之后、「隐私」之前,`sec-soft` 灰底,与前后白底交替):
+- 定位一句话:不想装桌面应用也能用,插件自带本地 SQLite,在 magpie 窗口里管会话/记忆/项目总结
+- 四张卡:自带本地知识库(`capture: false` 可关)/ **10 个工具**(比桌面版多的 `list_projects` 与 `stats`;magpie 里带 `memorysql_` 前缀)/ 网关自动续接(默认关,prompt cache 不受影响)/ 可与桌面版并存(后端可切 `app`,也能勾选导入)
+- 安装:`magpie plugin add @magpie-community/tools-memorysql` + 复制按钮;说明只留「magpie 0.1.1531+、首次装插件自动准备 Bun、已合入社区仓库」
+- 导航加「Magpie 插件」一项(顺序与正文一致:下载 → Magpie 插件)
+
+**事实核对(写之前查过,避免写错)**:
+- 工具数以插件 README 为准 = **10 个**,与桌面版 8 个不同;多出来的是 `list_projects` / `stats`
+- 插件**自带 SQLite、不需要桌面版**(README 原文 "no separate app"),但后端可切 `app` 复用桌面版的完整捕获
+- **npm 上还没有包**(`registry.npmjs.org` 与 npmmirror 均 404,对照 `tools-calc` 正常);社区的 `publish` workflow 在 main 上仍 pending。**按用户要求,这条状态不写进官网** —— 页面只给安装命令与仓库链接
+
+验证:线上 `#magpie` 渲染正常(桌面 2×2 / 移动 390px 单列),导航项可跳,首页与 `/health` 200;服务器 HEAD = `e0b2444`,`git status` 干净(仍走「本机提交推送 → bundle → 服务器 ff-only merge」,不在服务器就地改)。
+
+---
+
+## 2026-12-13 · v0.7.12 发版(审计修复批次)+ 发版流程两个修复
+
+tag `87ef6d7`(main CI run `49085872500` 6/6 绿),20 资产、三清单公网 200、mac 双架构合并后 817B。
+
+**发版说明**:`docs/releases/v0.7.12-notes.md` 只写用户可感知的本应用修复(按用户要求**没有写使用统计**那部分);
+已发布 Release body 与之同源。
+
+**tag run 的坑(已修流程)**
+
+1. **`gh release upload <tag>` 对草稿返回 404**:v0.7.12 首跑 Windows job 在
+   「Attach native runtime zips」稳定报 `release not found`(新版 gh 用 `/releases/tags/<tag>` 解析,
+   草稿不在该端点),失败又 fail-fast 把 Linux 连带取消。修复:新增 `scripts/attach-runtime-assets.mjs`
+   —— 列 releases 找到草稿 id,删同名资产后 `uploads.github.com` 直传;CI 步骤改为调它。
+2. **本次收尾手工补齐**:从 Actions artifact 下载 Windows 产物(115MB)取 `native-runtime-win32-x64.zip` 直传草稿;
+   `out/tmp/finish-mac-manifest.mjs` 的上传段同样改成「草稿 id + 直传」(原 `gh release upload` 会 404),
+   合并后的 `latest-mac.yml` 817B、双架构校验通过。
+
+**发布后收尾(全部完成)**
+
+- 官网 `website/releases.json` 重新生成;6 个安装包 `sync-downloads`(6/6,600MB)→ `push-downloads 0.7.12` scp 到
+  `/var/www/msql-downloads/`,服务器 `/health` 的 `dlCachedFiles` 18;
+- winget 升版 **PR #505183**(手动 Contents API:fork 分支 `winget-memorysql-0.7.12` + 3 个 yaml);
+- 服务器 `/updates/latest.yml` 已返回 **0.7.12**(公网验证),客户端升级后开始产生统计日志;
+- 统计相关测试产生的 2 条 curl 日志已清空。
+
+**统计口径**:现有 0.7.11 装机仍从 GitHub 检查更新,升级到 0.7.12 后才会打到 memorysql.top。
+
+---
+
+## 2026-12-13 · 使用统计(方案 B):更新检查改走官网 + 匿名访问日志
+
+用户要在不破坏「本地优先/无内容遥测」的前提下估算使用人数,选定方案 B:**只有版本清单走官网,
+下载仍走 GitHub**。这样服务器能看到「有多少安装在做更新检查」,而更新包的速度与路径完全不变。
+
+**客户端**
+
+- 新增 `src/main/core/updater-feed.ts`:`resolveUpdaterFeed()` 默认返回
+  `https://memorysql.top/updates`(显式 `updater:feed` 优先;`updater:anonymousStats=false` 时返回
+  null → electron-updater 用打包时的 GitHub provider)。
+- `startupUpdateCheck`:过去**只有 api.github.com 探测到有新版本**(或探测失败)才拉 latest.yml,
+  没新版的日常启动根本不发清单请求 —— 统计口径会接近零。现在无条件拉一次(几 KB,
+  `autoDownload=false` 不会自动下载),并在运行中每 12h 复查一次(托盘驻留实例也计活跃)。
+- 自定义/官网 feed 失败仍回退 GitHub provider(原有 `checkWithFeed` 逻辑),更新不失联。
+- 设置 → 通用 →「更新与统计」新增开关(默认开);关掉后官网不再收到请求。IPC:
+  `memorysql:host:updatePrefs|setUpdatePrefs`。
+
+**服务端(`tools/website/server.mjs`,memorysql.top)**
+
+- 新增 `GET/HEAD /updates/latest.yml|latest-linux.yml|latest-mac.yml`:从 GitHub API 取 latest release
+  的清单资产(api.github.com 稳定,文件只有几 KB),用 `tools/website/update-manifest.mjs`
+  把 `url:`/`path:` 的**相对文件名改写成 GitHub Release 绝对地址**,再返回给 electron-updater
+  —— 所以「检查」打到官网、「下载」仍由 GitHub 承担。清单缓存 5 分钟;上游失败回 502,
+  客户端自动回退 GitHub。
+- 每次清单请求追加一行到 `STATS_DIR/updates-YYYY-MM.jsonl`:
+  `{t, y:清单名, p:平台, ip: sha256(STATS_SALT|客户端IP) 前16位, ua}`。
+  **不落原始 IP、不含任何本机内容**;日志目录默认 `out/website-stats`(生产必须
+  `STATS_DIR=/var/www/msql-stats`),`STATS_SALT` 固定后不可更换(否则去重断开)。
+- 聚合工具 `node tools/website/usage.mjs --dir=/var/www/msql-stats [--days=30]`:
+  每日去重安装、近 7/30 天去重、平台分布(平台按该 IP 最后一条记录归属,一台机器只算一个平台)。
+- `/health` 增加 `statsDir`。
+
+**隐私披露**:`PRIVACY.md` 新增 §3.2(记录字段/用途/保留期/关闭方式),并把「没有遥测」
+改为「没有内容遥测 + 更新检查的匿名访问日志」;`tools/website/DEPLOY.md` 补 `/updates` 路由、
+`STATS_DIR`/`STATS_SALT` 的 pm2 传参与聚合命令。
+
+**本地端到端验证**:`PORT=18790 STATS_DIR=out/tmp/updates-stats node tools/website/server.mjs`
+→ 三个清单均 200(latest 478B / linux 722B / mac 1137B),URL 已改成
+`https://github.com/.../releases/download/v0.7.11/...`;HEAD 200;JSONL 落 6 行;
+`usage.mjs` 输出「日活 1 / 近7天 1 / 近30天 1 / win 1」。vitest 新增 5 条
+(`resolveUpdaterFeed` 优先级 + 清单改写 + 平台判定)。
+
+**上线顺序(重要)**:先在服务器更新仓库并带 `STATS_DIR`/`STATS_SALT` 重启 `msql-website`
+(见 DEPLOY.md),确认 `curl 127.0.0.1:8790/updates/latest.yml` 返回绝对 URL,**再发客户端版本**。
+否则新客户端会先打到 502/404 再回退 GitHub(更新仍可用,只是这一版统计不到)。
+nginx 现有 `location /` 已反代到 8790,无需新增 location。
+
+**已于 2026-12-13 部署并验证**:`git push`(main `7118e99`)→ 服务器 `git pull --ff-only` → `pm2 restart msql-website`
+(进程环境已有 `STATS_DIR=/var/www/msql-stats`、`STATS_SALT`)。验证:`/health` 返回 `statsDir`,
+`http://127.0.0.1:8790/updates/latest.yml` 与**公网** `https://memorysql.top/updates/latest.yml` 都返回
+`version: 0.7.11` + 绝对 GitHub URL,`latest-mac.yml` 200/1137B;验证用的 curl 日志已清空,
+统计从真实客户端开始。**注意**:这条链路要等客户端发布新版本才生效 —— 现在装着的 0.7.11 仍检查 GitHub。
+
+---
+
+## 2026-12-11 · 全仓审计报告修复批次(P1 全清 + P2 大部分 + P3 快赢)
+
+另一会话对全仓做了 95 条发现的审计(`out/review-2026-12-11/`,已被 gitignore,0 P0 / 16 P1 / 42 P2 / 37 P3)。
+本条目记录**已修部分**与**刻意不修的理由**。修复原则:先修「静默失效」与「隐私承诺落空」两类。
+
+### P1(16 条,报告建议「下一个版本就应修」)——全部修完
+
+| 问题 | 修法 |
+|---|---|
+| 插件依赖成环 → `app.exit(1)` | `topoSort` 不再抛错:环上插件记一条 load error 后跳过,依赖方级联跳过,其余插件照常 init(与 init/start 逐插件隔离一致) |
+| `upsertMemory` 同 source 互相覆盖(每会话 3 条候选只剩 1 条) | 只在「该 source 恰好一行」时原地更新;多行时按新行插入。规则提炼改 `distill:<agent>:<session>:<序号>` 独立 source |
+| `assignProject` 递归 CTE 遇 similar_to 成环死循环 | `UNION ALL`→`UNION`;`setRelay` 增加「目标已在续接链上」检测(A→B/B→A 直接拒) |
+| opencode 双布局并存按「消息多」去重会选中冻结旧表 | 改按 `time_updated`(endedAt)选活表,同时间才比条数 |
+| 全量扫描读到 0 条也落 `parserVersion`,升版回填窗口被空扫描吞掉 | `sessions.length > 0` 才落版本号(capture-factory + capture-zcode 两处) |
+| 路径段匹配比「任意一段」,关键词是父目录名就合并整个目录 | 只比路径末段(关键词本身可以是完整路径) |
+| 停用 summarizer-llm 后设置页永久「加载中…」 | `load()` 的 `llmGetConfig` 单独 try/catch,失败给 `provider:'none'` 降级态并提示 |
+| 同标题续接标记不按项目隔离(真库 72/329 条跨项目) | 与余弦路径同一条 `project_id` 约束 |
+| 冲突检测复用会话摘要器 SYSTEM_PROMPT → 假阴性 | 专用 `CONFLICT_SYSTEM` 并显式传 `opts.system` |
+| 归档导入到新机器写入 `[REDACTED]` 字面量 → `isLlmReady=true` 但每次 401 | 打码值且本机无值 → **丢弃该键**(不再写回);导入失败分支保留标记并返回 error |
+| digest 覆盖水位只按秒 `>`,同秒会话永久漏总结 | 新增 `project_digest_state.last_covered_id`(迁移 v4),谓词 `ts > wm OR (ts = wm AND id > wm_id)`;三处计数同步 |
+| LLM 摘要失败直接落空摘要,不回落规则 | `IngestDeps.getFallbackSummarizers`,逐个 provider 尝试;host 增 `summarizer.activeProviders()`;摘要 maxTokens 300→800、ollama 透传 `num_predict` |
+| 经 MCP 写入的记忆未锁定,会被 curator 改写 | `memory_write` 默认 `locked: true` |
+| `publish-release.mjs` 不查 `res.ok`、先删草稿再转正、不验资产 | 统一 `gh()` 检查状态并非零退出;**先 PATCH 转正、成功后才删重复草稿**;转正前断言 Windows 三件套 / Linux 清单 / mac 双架构 + 合并清单 |
+| EventBus 一个 listener 抛错导致后续订阅者不执行(主审独立发现) | `emit` 逐个 try/catch,async rejection 也接住 |
+
+### P2(42 条)——隐私 / 捕获 / 边界 / 数据 / 渲染 / 脚本 六组
+
+- **出口脱敏**:`redact` 引号感知(整段引号口令)、`Bearer` 头、`github_pat_`/`AIza`、邮箱;curator/conflict 提示词改**逐字段脱敏**(对整段 JSON redact 会破坏 JSON);`memory-dispatch` 分发文件过 redact。归档(.msqlv)明确为**明文整库备份**:manifest 带 `plaintext:true`,PRIVACY.md 第 6 节补充例外说明,导出提示写明。
+- **捕获健壮性**:watcher `unlink`/ENOENT 不再计入连续失败(opencode 系原子替换会发 unlink);opencode/pi 系读取改 `lstat` 并跳过符号链接;`openForeignDb` 区分 `missing`/`unopenable`(后者抛出 → 扫描失败转健康度),快照 `quick_check` + 重拷一次。
+- **写入边界**:`openPath` 改 `withinRoot`;数据目录迁移补 `plugins/`+`native-runtime/`;`settings.json` 改 read-modify-write(只覆盖本进程写过的键,tmp 名带 pid),新增并发测试;rules 块 `end` 只在 `begin` 之后找(残留 end 不再每次膨胀 1KB);五处 `.bak-memorysql` 改「已存在不覆盖」,Codex TOML 补备份。
+- **数据层**:Windows 项目路径查找 `COLLATE NOCASE`;三处分页补 `id` tiebreaker;`sessions:subagents` 与列表同口径(末消息时间、新在前);`stats:overview` 排除归档会话;`COALESCE` 的毫秒回退统一 `/1000`;digest 的 `per_session`/`todos` 各自容错解析;`memory_search`/语义召回在 agent 过滤时保留 persona;规则提炼的记忆跟随会话项目归属(不再永久停在 global);同步包 v3 带 `project_path/is_subagent/parent_external_id` 并在合并后按 external_id 关联父子;项目路径归一 + 拒绝相对路径;语义索引维度变更回写 `semantic_meta.dims`(否则每次启动全量重嵌)。
+- **渲染层**:列表读取失败显示错误(不再假报「暂无会话」);`openSession` 请求序号;`loadEarlier` 移出 setState 更新函数 + 防重入;`enabledCaptures` 按值保留引用(不再一次扫描打上千次 captureStatus);digest 弹窗跟随 `push:digest`;记忆页失败分支;「不可用」红点;首帧主题取主进程 `api.theme().effective`;LLM 保存/获取模型失败给提示;MCP `portNote` 在壳横幅与设置页显示。
+- **脚本/看板**:`/api/manual` 先落盘回执、摘要走 `refreshSummarySoon`,手动结论存 `state.manualNotes` 并由 `runOnce` 优先采用;补回「提交评估」按钮;看板 `esc()` 补单引号、verdict/cls 全部转义(修 probe 上报 XSS);token 只走请求头;`sync-downloads` 用 GitHub `digest` 校验 sha256;NAS 版本探测失败不再清空水位;本机探针子进程 120s 超时、上报前剥掉本机绝对路径与会话文件名;`setup-watch.sh` 不再从 argv 取 token(环境变量/文件/stdin);`readBody` 超限 `close` 也 resolve;CI 顶层 `permissions: contents: read`、`ref_name` 经 env 传递、三个 action 钉 commit SHA;`summarize` 的「12 家」改为 `brief.total`。
+- **文档/清理**:README winget 版本 0.5.6→0.7.11;PRIVACY dataDir 补 `plugins/`/`native-runtime/`;删除 3 个漂移的遗留 `manifest.json` 与 0 字节 `deploy.py`。
+
+### P3 快赢(顺手修的)
+
+spotlight 默认主题 `dark`→`system`(与主窗口一致);curator 改写不再覆盖记忆 `source`;上限淘汰 `break`→`continue`(锁定行 ≥ cap 时上限失效);vault digest 用累积的 `recent` 与累计覆盖数;harness 噪声判定不再因子串 `<system-reminder>` 吞掉用户粘贴的日志(改为剥标签块后为空才算);窗口 `loadURL/loadFile` 失败留日志 + `did-fail-load`;`run-upstream-probe.ps1` 启动时检查 `upstream-probe.env` ACL 过宽并记警告(文档承诺与实际不符时不静默)。
+
+### 验证
+
+`npm run typecheck` 0 错;`npx vitest run` **839 passed / 7 skipped**(新增 `plugin-host-lifecycle`、`event-bus`、`settings-concurrency`、`memory-distill-sources` 4 个文件及若干回归用例);`npm run build` 通过。
+
+### 第二轮:报告里「刻意未修」的四类已补修
+
+- **`session_messages` 同步字段(迁移 v10)**:补 `updated_at / device_id / deleted`,并用所属会话的 `updated_at` 回填旧行(97,247 条真库副本实测 456ms,回填率 100%),加 `idx_messages_updated`;ingest 写入带上字段,sync-merge 按 bundle 的 device/exportedAt 写入,主要读路径(sessions:get / MCP get_session / 项目总结素材 / 规则提炼 / 全文检索 / 同步导出)统一 `deleted = 0`。
+- **`device_id` 不再恒为 `'local'`**:core-schema 成为设备身份的唯一所有者 —— 优先沿用 `devices` 表已有身份(真机 `dev-b678dc73`,与现有同步目录一致),再退设置,最后新生成;通过 `device-id` 服务共享给 sync-folder(manifest 补 `requires: ['core-schema']`),ingest/projects/sessions/memories/messages/curator/digest 全部写真实 id。
+- **rules 的对称入口**:`removeRules()`(只删带标记的块,保留用户自己的规则,标记不配对拒绝操作)+ `memorysql:host:rulesRemove` + 设置页「移除规则」按钮;与「写入规则」同一套目标解析。
+- **LLM 回包也过出口脱敏**:curator 的 add/update 内容与 project-digest 候选记忆写库前调 `redact()`(提示词已脱敏,但模型可能复述原文;这些内容会随记忆分发/导出再次离开机器)。
+- **`upstream-probe.env` ACL 真正收紧**:新增 `scripts/fix-probe-env-acl.ps1`(拒绝继承 + 移除除当前用户外的显式 ACE + 校验);本机已执行,现只剩 `LOGIC\Logic:(R,W)`。过程中发现只写 `Logic` 会被 icacls 当成域名、生成一条少了用户 RID 的「域 SID」无效 ACE —— 脚本已改用 `WindowsIdentity::GetCurrent().Name` 全名,并会清掉历史误配项。`run-upstream-probe.ps1` 的警告文案指向该脚本。
+- **端口顺延链路补全**:`agentConnect` / `agentSnippet` 改用 `mcp-server:status` 的**实际监听端口**(不再是配置端口),端口被占顺延后重跑「一键连接」写出的是 8643 而不是 8642;portNote 文案补上恢复动作,PRIVACY §5 同步说明。
+- **脱敏补两处**:redact 的关键字规则允许「键与冒号之间的引号」(`"token":"…"` 过去完全漏网,且脱敏后仍是合法 JSON);本机探针的 Markdown 报告也过 `scrubPath`(home → `~`、其它盘符 → `<path>`),并回洗了已生成的 12-01~12-13 报告。
+- **文档一致性**:HANDOFF 顶部标明「历史快照」并把「16 个插件 / Obsidian 笔记库」改为当前口径;architecture 数据模型补 `session_messages` 的三个同步字段与 `device_id` 的生成/共享说明;`.gitignore` 里「vault 是个人笔记」的过时注释改为「生成文件目录」。
+- **同步账本截断方向(审计 P3)**:`slice(-2000)` 保留插入序最后 2000 个 = 最新的;被丢掉的是最早标记 → 超限后旧 bundle 会重放,原注释「so old bundles never replay」自相矛盾。按报告第二个方案改注释写明「重放幂等(自然键+LWW+哈希相同即跳过),只多读几个文件」;不改成保留最早 —— 那会让新包每次都重放,更糟。
+
+### 验证(第二轮)
+
+`typecheck` 0;vitest **849 passed / 7 skipped**(新增迁移 v10、device_id、`removeRules` 三组用例);`npm run build` 通过;v10 在真库副本上实测 456ms / 97,247 行全部回填。
+
+---
+
+## 2026-12-11 · 页脚补公安联网备案(滇公网安备53010202002510号)
+
+用户给了公安备案号与警徽图标(36×40,1.4KB)。页脚在原 ICP 备案旁并排加一条:
+
+```html
+<a class="beian" href="https://beian.mps.gov.cn/#/query/webSearch?code=53010202002510"
+   target="_blank" rel="noreferrer">
+  <img src="assets/beian-gongan.png" alt="" width="20" height="22" />
+  <span>滇公网安备53010202002510号</span>
+</a>
+```
+
+两地备案号共用 `.beian` 样式(`--fg-3` + `tabular-nums`,不抢视觉)。图标只指定 `width=20`,**高度靠全局 `img{height:auto}` 保比例** —— 这正是 11-09 那个「写了 width/height 却被压扁」坑的正确用法。
+
+**一条必须遵守的运维纪律(本次差点又踩)**:为让页面立刻生效,我直接 scp 覆盖了服务器上的 `website/index.html` + 新图标 —— 这会让服务器 git 工作区变脏,**下次 `git pull --ff-only` 必然 abort**(2026-12-09 就是这么让服务器停在 11-09 的)。补救流程:本机提交推送 → `git bundle create x.bundle <服务器HEAD>..main` → 服务器 `git checkout -- website/index.html && rm -f website/assets/beian-gongan.png`(清掉就地改动与未跟踪文件)→ `fetch bundle main:refs/remotes/bundle/main` → `merge --ff-only` → 确认 `git status` 干净。**结论:以后改官网一律「本机改 → 提交推送 → 服务器 pull/bundle」,不要在服务器上就地改文件**,哪怕只为抢几分钟生效时间。
+
+验证:线上两个备案号都在,图标 200(image/png 1403B),`/health` 200,`/dl` HEAD 200;服务器 HEAD = `2dc0d75`,`git status` 干净。
+
+---
+
+## 2026-12-09 · OpenCode Desktop 1.19.6 → 2.4.6 真机升级验收:迁移正常,拆分写入路径实测通过
+
+**背景**:v0.7.11 带了 OpenCode ≥2.4 适配,但本机一直停在 1.19.6(黑盒数据也停在 11-23)。今天 winget 升到 **2.4.6** 并做真机验收。
+
+### 迁移结果(启动 2.4.6 后)
+
+本机 `~/.local/share/opencode/opencode.db`(591MB)迁移到 **36 张表**:`session_part` 已建、`session_v2` 22 行、
+旧 `session` 表 **22 行原地保留**(升级前历史),`session_message` 2845 行、`session_part` **0 行** ——
+**老会话不会被拆成 part**,只有升级后新写的会话才走拆分路径。迁移末条 `20261206082423_codemode_repl_metadata`,与上游目录一致。
+
+### 真跑一轮:新会话确实写 `session_part`,解析器读得全
+
+不能只靠「老库能读」下结论(老数据两条布局都能读到),必须让 2.4.6 **真写一条新会话**。
+API key 已过期(`opencode` / `opencode-go` 都报 "This API key has expired"),于是用本地 mock 模型:
+桌面版自带 `resources/opencode-cli.exe`(v2.4.6)+ 12-05 那个 OpenAI 兼容 mock(`out/tmp/mock-llm/server.mjs`)。
+
+```bash
+OPENCODE_DB=<隔离库副本> \
+OPENCODE_CONFIG_CONTENT='{"provider":{"mockllm":{...baseURL:http://127.0.0.1:18999/v1...}},"model":"mockllm/mock-model"}' \
+  opencode-cli.exe run --standalone -m mockllm/mock-model "请调用工具并回复 ok"
+```
+
+一轮 `echo memorysql-probe` 工具调用 + 文本回复后:新会话 `session_part` **2 行**、`session_message` +4;
+我们的解析器对这份库读出 **23 个会话、23 个含助手消息**,新会话角色序列 `user → tool → assistant`。
+**结论:2.4 的拆分写入 + 我们的读法都对上了**。
+
+### 三个可复用的操作知识
+
+- **别复制运行中库的 `-wal`**:直接 `cp` 出来的 db+wal 组合打不开(better-sqlite3 `SQLITE_CANTOPEN`、bun 侧 `unable to open database file`);
+  只复制主库(或 `VACUUM INTO`)即可,旧数据都在主文件里。
+- **桌面版 CLI 默认连后台服务**:隔离/脚本场景要 `--standalone`;模型走 `OPENCODE_CONFIG_CONTENT` 内联、
+  库走 `OPENCODE_DB`,不用改任何全局配置。`--log-level` 只认小写(`debug`/`trace`,大写会直接报参数错误)。
+- 失败重试会在真实库里留下**空会话**(标题是测试名),用 `opencode-cli session delete <id>` 删掉即可(本次已清)。
+
+### 收尾
+
+- 两条失败产生的空会话已删除,真实库回到 22 个会话;临时库副本(约 1.4GB)已清。
+- 本机 OpenCode 已是 2.4.6:下一次本机黑盒探针会用新库,**opencode 的黑盒数据将从 11-23 转 fresh**;
+  `hermes` / `dsh` 仍停留在旧版(本机未升级),黑盒缺口按巡检条记录的方式处理。
+
+## 2026-12-09 · 看板巡检:10 个风险逐个验证 —— **不需要适配**;修正 cline 的白盒源(扩展 ≠ CLI)
+
+**结论先行:本轮无适配可做,不发版。** 看板给出 4 high + 6 medium,逐个查完:8 个证伪/无影响,2 个是黑盒数据陈旧(不是格式变化)。
+本机 `npm run upstream:check`:**🟢 7 正常 · 🔴 0 漂移 · 🟣 0 检查器故障**;看板 `ledgerAgreement = match`(server/probe 都是 c3c674c5),dev/NAS 两个探针源都在 5~6 小时内。
+
+### 逐家验证(高/中风险)
+
+| agent | 风险来源 | 结论 | 依据 |
+|---|---|---|---|
+| qwencode v0.29.7 | high,10 风险词 | **证伪** | NAS 黑盒 12-09 已用 0.29.7 解析出会话(ok);changelog 全是扫描性能/会话标题/扩展槽 |
+| dsh v0.2.3-alpha.4 | high,「迁移」 | **无适配** | 会话格式仍 **v4**(仓库 `packages/session/` 只有 v0→v1…v3→v4;该 tag 无 `docs/persistence-changes/releases/dsh-v0.2.3*` 文档);变更拆的是 `dsh-session` 插件接口、会话日志上报格式 |
+| pi v1.8.0 | high,breaking | **证伪(12-05 已证过)** | NAS 黑盒 1.8.0 解析成功;breaking 是 `getShellConfig` 的 Windows bash 环境变量与扩展 API;会话目录默认值未变 |
+| omp v19.4.9 | high,breaking | **无适配(黑盒待补)** | breaking 只有「移除 `encourageEdits` 设置」(agent 行为);NAS 黑盒停在 19.1.0(12-05)→ 下一轮安装器 7 天强制重装后自动覆盖 |
+| opencode v2.4.6 | medium,schema/format | **无适配** | **比迁移目录**(v2.4.6 共 74 条,末条 `20261206082423`):`20261203211648_session_parent_time_updated` **只删/建索引**,`20261206024613/082423` 是新增 `codemode_repl*` 表(ALTER 只动那张新表)—— `session_v2/session_message/session_part` 无列变更 |
+| claudecode v2.1.340 | medium,breaking | **无适配** | breaking 是 Windows bash 反斜杠与自托管 runner 的 `managed-settings.json`;本机 2.1.334 transcript 12-08 解析成功 |
+| hermes v1.0.0 | medium,10 风险词 | **无适配** | v1.0.0 的 `persistence/sqlite/_schema_ddl.py` 仍建 `sessions` / `messages` 且我们依赖的列(id/session_id/role/content/tool_calls/tool_name/timestamp)都在,新增列是增量;「storage interface」是内部抽象,backend 仍是 SQLite |
+| cline v4.1.28 | medium,deprecat | **白盒源错误 → 已修** | 我们适配的是 **Cline CLI**(`~/.cline/data/sessions`,npm 包 `cline`,latest **3.0.76** = NAS 黑盒解析成功的版本);`cline/cline` 的 GitHub releases 是 **VS Code 扩展**(4.x)。台账 `upstream` 从 github 改为 npm(`ledger.json` 已重导出) |
+| omo v5.1.101 | medium | **证伪** | NAS 黑盒 12-09 用 5.1.101 解析成功;changelog 是登录锁/CI |
+| mimocode v0.1.18 | medium | **无适配** | 本机库 11-28 解析正常;changelog 是技能动态发现/媒体工具拆分 |
+
+### 黑盒陈旧清单(不是格式变化,是版本没跟上)
+
+`opencode` 11-23(本机仍 1.19.6,还没升 2.4.x)、`dsh` 11-23、`hermes` 11-23(本机 0.9.1)、`codex` 11-23(无风险信号)、`omp` 12-05(19.1.0 vs 上游 19.4.9)、`claudecode` 12-08 11:56(早于上游 22:05 发布,风险点与本机无关)。
+**补法**:①本机把 OpenCode Desktop 升到 2.4.x 后跑 `MEMORYSQL_OPENCODE_DB=…` 选测(唯一有实际验证缺口的高影响项);②NAS 下一轮自动升 omp/cline 等;③hermes/dsh 等本机升级后再看。
+
+### 两条可复用的判据
+
+- **opencode 系永远比迁移目录**,别读 release notes(本次再次兑现:notes 里只有 "schema/format" 泛词,迁移才是真相)。
+- **看板的白盒源必须对准我们适配的那个产品**:同一家厂商的 IDE 扩展与 CLI 版本号不同(如 cline 4.x vs 3.x),源错了会把无关改动算成风险。
+
+### 同日收尾(发版与云端)
+
+- **winget**:`winget show Logic647.MemorySQL` 已返回 **0.7.11**(Publish Pipeline 跑完,不用再等次日)。
+- **云端看板**:服务器 `/root/MemorySQL` 是干净的(12-09 修好后没再被就地改动),`git -c http.version=HTTP/1.1 pull --ff-only` 首次 GnuTLS 报错、重试一次即到 `65c9c98`;
+  `pm2 restart msql-upstream-watch`(**不带 `--update-env`**)后触发刷新 —— **cline 从 v4.1.28/medium 变成 3.0.76/none**(npm 源生效),台账指纹 `c3c674c5 → 4099a8bb`;
+  本机探针重跑上报(`PROBE_ENDPOINT/PROBE_TOKEN` 从 `scripts/upstream-probe.env` 读,直接 `node scripts/upstream-probe.mjs` 不会自动加载)后 **`state=match`**(server=probe=4099a8bb)。NAS 克隆仍是旧台账(c3c674c5),下一轮 10:37 自动 `git pull` 后对齐。
+- **刷新后新出现的上游版本,顺手核对**:opencode **v2.5.0** 的迁移目录与 2.4.6 **逐条一致**(74 条,末条 `20261206082423`)→ 无需适配;codex v0.175.0 的 high 来自 CLI 参数(`-c/--config` 弃用、`cloud/apply` 子命令移除),与 rollout jsonl 存储无关;hermes canary 命中的是文档表格/改名字样 → 白盒误报。
+
+
+## 2026-12-09 · NAS 探针会话连不上的四层根因,逐层修掉(含一个把临时端口打满的自连风暴)
+
+**现象:** 探针报告里 NAS 侧会话一直失败,clien 报 `Cannot connect to API: Unable to connect`;探针兜底文案猜「可能登录过期」。**不是登录问题**,是四层叠加:
+
+1. **magpie gateway 根本没在跑**(`127.0.0.1:3425` 无监听)。NAS 上 11 家 CLI 的模型都指向它。手工按 `web --gateway --no-open --addr 127.0.0.1:3425` 拉起后暴露第二层——
+2. **自己连自己,把临时端口打满**:页面与 gateway 抢同一端口时,magpie 的插件宿主对自己狂连,`ss` 显示 **28,232 个 TIME_WAIT 全指向 127.0.0.1:3425**,而本机 `ip_local_port_range` 是 32768–60999(恰 28,232 个)→ 新出站连接一律 `cannot assign requested address`。**修法:页面用 3426、gateway 保持 3425**,自连降到 1 条常驻;并临时 `sysctl net.ipv4.tcp_tw_reuse=1` 让新连接可复用(根因已修,未做持久化)。
+3. **模型名单变了**:订阅里已无 `zcode/GLM-5.3-Flash-Trial`(现存 GLM-5.4/5.3-Flash/5.2/5-Turbo),而 11 家全指着这个死 id。
+4. **ZCode 余额不足**:换成 `zcode/GLM-5.3-Flash` 后报 `Insufficient Start Plan balance. Switch models or subscribe to a Coding Plan` —— 整个 ZCode provider 都不可用。
+
+**处置:** 把 NAS 看守的 11 家统一切到 **`kilo/kilo-auto/free`**(magpie 自带 Kilo Gateway,免 key 免费)。逐家 `magpie <agent> kilo/kilo-auto/free` 已生效;实测 `cline` 跑出完整会话(thinking + submit_and_exit + submission recorded)、`qoder -p` 返回 `ok`。**gemini 例外**:它走 Gemini 自己的 API(`auth magpie` 只接管 MCP/模型前缀,模型调用仍要 `GEMINI_API_KEY`),会话仍失败——这是它自身的认证,与网关无关。
+
+**常驻化:** 新增 `scripts/magpie-gateway.service`(`User=logic`、`web --gateway --no-open --addr 127.0.0.1:3426`、`Restart=always`),二进制经 `~/.local/bin/magpie` 软链(原路径含中文「下载」);`systemctl enable --now` 后 3425/3426 均在监听、自连 1 条。**否则 NAS 一重启会话又全失败**,而探针只会继续提示「登录过期」——**报告里的「会话失败=多半登录过期」不要照单全收,先看 stderr 原文**。
+
+**口径:** NAS 上这些 agent 只用于黑盒探针跑最小会话,模型走 Kilo 免费额度不占用户订阅;若用户续了 ZCode/想用自家模型,`magpie <agent> <model>` 随时切回。
+
+---
+
+## 2026-12-09 · 看板「白盒与黑盒基于不同适配契约」的根因:服务器仓库被未提交改动永久卡住 pull
+
+**现象:** 看板报 `ledgerAgreement = mismatch`(`server=1ab2adc6`、`probe=c3c674c5`),即白盒与黑盒不是用同一版台账评判,「漂移」结论不可比。
+
+**根因(不是网络):** 服务器 `/root/MemorySQL` 里 `tools/website/server.mjs`、`website/index.html`、`website/releases.json` 有**未提交的本地改动**(12-02 官网部署时直接改的文件),于是每次 `git pull --ff-only` 都在「Please commit your changes or stash them before you merge」处 abort —— **服务器从 `bf43672`(11-09)起就没再成功更新过**,台账停在 12-05 之前那版。12-05 发 v0.7.11 时改过台账(opencode ≥2.4 的 `optionalColumns` 等),本地探针用新台账、服务器用旧台账,指纹从此分叉。
+
+**处置(全部实测通过):**
+1. 服务器三个文件逐个比对:`server.mjs` / `index.html` 的 worktree blob **与 `origin/main` 完全一致**(改动其实早已进库)→ 直接丢弃;`releases.json` 是生成文件,main 版含 0.7.11(更新)→ 取 main 版。`git checkout -- <三文件>` → `git -c http.version=HTTP/1.1 pull --ff-only` 成功到 `4681927`,台账变为 `c3c674c5`;
+2. `pm2 restart msql-upstream-watch`(**刻意不带 `--update-env`** —— 没改环境,带它反而会用当前 shell 的空 env 覆盖掉 token 快照),重启后自动跑一轮 → `ledgerAgreement.state = match`;
+3. NAS 源还停在旧哈希(12-05 后没上报):ARP `Unreachable` + 全零 MAC = 被挂起 → **发 WoL**(MAC `9c:5c:8e:d1:e4:8d` → `192.168.31.255:9`,绑源 `192.168.31.36`),约数分钟起;`git pull` 第 4 次重试通过到 `4681927`,跑一轮探针上报 24 条,`nas.ledgerHash = c3c674c5`。
+
+**最终状态:** `ledgerAgreement {state: match, server: c3c674c5, probe: c3c674c5}`;dev/nas 双源各 24 条、**0 漂移**、心跳 dev ok / nas ok;白盒 24 家。
+
+**教训(比这次修复更重要):**
+- **服务器上的仓库必须保持「可 ff-only 拉取」的干净状态**。官网这类「就地改文件即上线」的部署方式会**永久堵死 pull**,而且症状是**看板继续用旧台账照常工作**——不会报错,只会让白盒与黑盒的契约悄悄分叉。部署官网要么提交回仓库,要么把可变的产物(`releases.json`、下载缓存)放到仓库外。
+- **`mismatch` 的正确读法**:先比三方指纹(服务器 `summary.brief.ledger.server`、各探针 `probeSources.*.ledgerHash`、本机 `ledgerFingerprint`),**谁旧就更新谁**,而不是只重跑探针。修完必须确认 `state === 'match'`,只看「告警消失」不够。
+
+---
+
+## 2026-12-06 · 导入备份「覆盖 or 合并」查清并修两处坑;「立即同步」灰按钮的成因查清 + 文案修正
+
+**结论**:导入 `.msqlv` 是**整库覆盖**,不是增量合并(换机/救灾用);要合并用「同步文件夹」。
+查这块时发现两个会伤用户数据/凭据的真问题,已修;「立即同步」灰按钮不是 bug,是**明文确认没勾**,
+但界面把确认放在按钮下面而且不解释,已改。
+
+### 导入 = 整库替换(原语义,已确认)
+
+`sync-archive:import` 解包校验后只写 `.import-pending.json` 并重启;`applyPendingImport` 在启动时做替换:
+删 `-wal/-shm` → 本机库改名 `memory.db.pre-import-<ts>` → 归档库移入;vault 与 settings 同样替换。
+所以本机独有的会话/记忆/总结在库里**消失**(只留在旧库留档里);导入后启动扫描会把**仍存在磁盘上**的
+agent 会话重新捕获(新编号),看起来像"合并回来了",但编号变了、手工改过的标题与 MemorySQL 独有记忆不会回来。
+
+### 修掉的两个坑(从 `main/index.ts` 抽成 `main/core/pending-import.ts`,11 条单测)
+
+1. **归档里被打码的 key 会覆盖成真值**:导出端把 `*Key` 写成 `[REDACTED]`(`sync-archive` 的 scrub),
+   导入整份替换 settings 后,LLM key 变成字面量 `[REDACTED]`,调用必失败 —— 而原注释写着"导入会保留原有 key",
+   `summarizer-llm` 只把 `•` 开头当掩码,不认 `[REDACTED]`。现在 `mergeSettingsKeepSecrets` 递归合并:
+   归档值为 `[REDACTED]`/空串而本机有非空值时**保留本机值**,其余键以归档为准;旧设置仍改名留档。
+2. **vault 目录原本 `rm -rf`**:本机生成的 `devlog/`、`dispatch/` 在导入时**直接丢失且无备份**。
+   现在旧目录先改名 `vault.pre-import-<ts>` 再换入。
+
+### 「立即同步」为什么是灰的(成因 + 文案)
+
+按钮的 `disabled` 只看 `sync-folder:plaintextAck`(铁律 2:云同步明文写网盘必须先确认一次),
+与"有没有保存文件夹"无关。原界面把确认复选框放在按钮**下面**,也没解释 —— 用户保存文件夹后看到灰按钮,
+自然以为功能坏了。实测(隔离实例 + CDP):`ack=false` → 灰、`ack=true` → 可点;
+本机 settings 里 `plaintextAck=true`(用户后来勾上了)。改动:
+- 确认复选框移到按钮上方;按钮 `disabled` 同时要求**文件夹非空**(原来空文件夹也能点,点了才报错);
+- 灰态旁直接写原因(`需先勾选上方的明文确认` / `先填写同步文件夹`),并给 `title`;
+- 保存文件夹后把返回值回填 `syncInfo.folder`(原来状态里还是旧值),提示语按 ack 分支给出下一步;
+- `sync-folder:status` 读取失败单独兜住(`syncError`):不再把通道故障误报成"没确认明文",也不让它连带跳过
+  后面的 hostPlugins/mcpStatus 加载。
+
+验证:vitest **813/820(7 skip)**、typecheck 0、build 通过;隔离实例 CDP 实测两种状态与提示。
+**未发版** —— 随下一个补丁版(0.7.12)一起发。
+
+## 2026-12-05 · v0.7.11 已发版:OpenCode ≥2.4 适配(含历史会话回填)+ NAS 探针修复 + 「agent 连不上」可见化
+
+**已发布**:https://github.com/Logic647/MemorySQL/releases/tag/v0.7.11 ,**20 资产**,`latest.yml / latest-linux.yml / latest-mac.yml` 公网均 200
+(mac 清单 817 字节,双架构条目齐全 —— 用 `finish-mac-manifest.mjs` 合并后 `--clobber` 覆盖);exe 104,388,090 字节与 `latest.yml` 声明一致;notes 已挂。tag `afd6279`,CI 两轮:main `47503970984`、tag `47504551274`。
+
+### 发版前补的缺口:解析器升版后要回填(否则头号修复对老用户无效)
+
+`CaptureSpec.parserVersion`:解析器读法有实质变更时 +1,升版后**忽略水位全量重扫一次**,成功才落盘版本号(失败下次重试),之后回增量。
+`opencode/mimocode/deveco`(工厂)与 `zcode`(自带扫描)四处共用 `agent-db-parser`,一起置 1。`test/capture-backfill.test.ts` 5 条;
+真库只读验证:水位设 1 小时前 + 版本 0 → 读全 107 个会话,第二轮只读 1 个。
+
+### 流程:先推 main 等整轮绿,再打 tag(这次真的挡住了两处)
+
+1. main 首轮 `47503520151` **ubuntu ci 红**:我自己那两条「真查一次进程表」用例 —— `ps -axo` 的 `-a` 排除**会话首进程**,
+   CI 上 node 正是会话首进程,于是 `listProcesses(['node'])` 永远找不到自己;名字合法性校验也只在 win32 分支做了。
+   改 `ps -e -o etimes=,comm=`(全部进程 + 整数秒,不必再推断 `dd-`/`hh:` 格式),在 JS 里按名字筛。
+   **本地 Windows 测不出来,只有 Linux CI 能暴露**。
+2. 第二轮 `47503794127` ubuntu 仍红:改用 `-e` 后 runner 的 ps **仍然看不到本步骤的 node**(同一份输出里只有 systemd/containerd 等宿主进程)。
+   不拿环境相关用例卡发版:自测改成「查得到就校验启动时间,查不到就把 ps 现场打印出来并放行」,
+   生产机(ZCode/Hermes/OpenCode 桌面版)的进程一定在表里。
+3. tag run `47504551274` 首跑:mac x64 挂 `dmgbuild ... hdiutil: couldn't eject "disk2" - Resource busy`(偶发),Linux 被 fail-fast 连带取消;
+   `gh run rerun --failed` 只重跑这两个 job → 四个平台全绿。**mac dmg 失败先看是不是这条,别急着查签名/产物**。
+
+### 发布后(当日)
+
+- **本机升级验收**:用户装到 0.7.11(18:50 重启),`/health` 返回 `version 0.7.11 / tools 8`;`capture-zcode/opencode/mimocode:parserVersion=1` 已落盘 —— **解析器升版回填在真机上真跑过**,不只是在单测里。
+- **winget**:PR [#497724](https://github.com/microsoft/winget-pkgs/pull/497724) 18:55 合并(10 项校验 + license/cla 全 SUCCESS;合并前后的两条政策机器人评论是「需要 moderator 批准」「Validation has completed」,**不是问题反馈**)。`winget show` 仍显示 0.7.10 —— Publish Pipeline 要再跑一阵,次日复查。
+
+### 顺带认知
+
+- 发版节奏:**先推 main、等 `ci` + 四个 `package` 全绿再打 tag**,比「推完立刻打 tag」多花约 10 分钟,但避免了挪 tag。
+  这次 main 跑完并没有留下草稿(electron-builder 在非 tag ref 上不建 release),所以 tag run 起跑时只有一个草稿,没有同名资产冲突。
+- mac 清单合并仍要走 `out/tmp/finish-mac-manifest.mjs <runId> <tag> <sha>`(Range 抽清单 → 合并 → `--clobber` → 按资产 id 鉴权回读校验),
+  它会用 electron-updater 自己的规则验证「Apple Silicon → arm64.zip、Intel → x64.zip」。
+
+## 2026-12-05 · 「按编号查子代理会话提示没有」证伪:子代理读得到,真因是那个会话里**根本没有 memorysql 工具**(ZCode 按会话连一次 MCP,失败不重试)
+
+**结论先行:读侧没有 bug。** `memory_get_session` 的 SQL 从来不过滤子代理;对运行中的装机版真实调用,子代理会话 #563 与辅助对话 #583(ZCode「Selection side chat」,`task_type=selection_side_chat` 且带 `parent_id`,所以被标成子代理)都读得到 —— #583 共 566 条(从父会话 #326 分叉),默认清单不列,`includeSubagents:true` 才列。**本条的改动随 v0.7.11 提交推送。**
+
+### 真因:会话打开那一刻 MemorySQL 没在监听,连接一次性失败,之后没人知道
+
+- ZCode 0.18.x 的 MCP 连接是**每个会话打开时建一次**(日志字段 `mcpIsolation:"session"`);打包文件里 `startConnection` 是 `j = recovering ? 5 : 1` —— 首次连接只试 1 次,失败即 `failed`,该会话**保持打开期间**不再重试(重新打开会话会再连一次 —— #326 在 16:13:38 重新打开时就连上了;「连上后掉线」另有 5 次退避重连)。
+- 直接证据是 ZCode 自己的日志 `~/.zcode/cli/log/zcode-<日期>.jsonl`(按 `context.mcpServerName === 'memorysql'` 筛 `mcp.server.*` 事件):11/29 全天 `connected toolCount=8`;**11/30 → 12/05 13:25 共 26 次 `connect.started` 全部 `failed: Version negotiation probe failed: fetch failed`**(24–143ms 快速失败 = 8642 没人监听);今天 13:28:19 MemorySQL 启动后,13:29 / 14:09 / 16:13 新开的会话全部 `connected toolCount=8`。
+- 今天的顺序:13:22 magpie → 13:23:58 ZCode → 13:28:19 MemorySQL。13:23:43 与 13:25:42 两次失败的正是本条所在的长会话 `sess_deee2486`(库里 #71);同批失败的还有 `sess_07739f2e`(#326,也就是 #583 的父会话)。
+- 为什么这几天都连不上:本机登录项(HKCU Run)里**没有 MemorySQL**(设置里 `plugin.core-launcher.enabled=true` 只是插件开着;登录项不随文件迁移,推测是换机后没重开)。MemorySQL 不开,ZCode 的会话就拿不到工具 —— 真库里 **11/12 之后没有任何一次 `mcp__memorysql__*` 调用**。
+- agent 手里没有这套工具时不会说「没连上」,而是拿客户端自带的会话工具(ZCode 的 `ListSessions` / `ReadSessionContext`,用的是 ZCode 自己的会话 id)按 MemorySQL 的编号去找,于是「没有这个会话」。
+- 顺带证伪:①没有漏采 —— ZCode 0.18.3(`mcpClientVersion`)下 12/02–12/03 的活动都在旧会话里,库是全的;②与 TUN 假应答 / SSH 限流无关,那些失败都发生在 MemorySQL 启动之前。
+- 恢复办法(不重启 ZCode):**在受影响的会话里输入 `/mcp connect memorysql`**(ZCode 自带 `/mcp [list|status|connect <server>|disconnect <server>]`),或新开会话。
+
+### 修了什么:让「agent 连不上」看得见、让 agent 别误报
+
+- **`src/shared/agent-processes.ts` + `src/main/core/agent-processes.ts`(新)**:MCP 开始监听时回头查进程表,报出「比这次监听起得早的 agent」—— 失败的连接到不了服务端,这是服务端唯一能知道的办法。进程名**只登记实测过的**(本机:`ZCode.exe` / `claude.exe` 即 Claude Code CLI / `OpenCode.exe` / `hermes-agent-cn-desktop.exe`);CLI 形态跑在 node 下认不出来就当没有,启动时间取不到的不报 —— 宁可漏报不误报。Windows 走 `Get-Process -Name …`(StartTime 的 o 格式),POSIX 走 `ps -axo etime=,comm=`;8s 超时,失败即空。
+- **`mcp-server` 插件**:`status` 多带 `listeningSince` / `earlyAgents`;监听成立时查一次并写一条 warn 日志。
+- **界面**:壳横幅(`.mcp-early-banner`,warning 色,「查看 / 知道了」)+ 设置 → MCP 服务的提示块(`.mcp-early-hint`)+ 使用指引第 1 条与连接向导说明补「先于 agent 启动」。文案由 `describeEarlyAgents()` 生成,单测锁住。
+- **agent 侧**:①规则块加一条「工具列表里没有 `memory_get_context` 等 memorysql 工具 = 本会话没连上,别拿客户端自带的会话工具按 MemorySQL 编号去查,让用户重连(ZCode:`/mcp connect memorysql`)或新开会话」—— 没连上的会话里 instructions 和工具尾注都到不了,规则块是唯一入口;②`memory_list_sessions` 默认隐藏子代理时在末尾注明「另有 N 个符合条件的子代理会话没列出来 —— 存在且可读」,只有子代理符合条件时不再回「没有符合条件的会话」;③`memory_get_session` 读到子代理会话时抬头加「类型: 子代理会话(父会话 #N)」,未找到时说明编号以 `memory_list_sessions` 的 `#数字` 为准;④两个工具描述与 initialize instructions 各补一句「清单里没有 ≠ 不存在」。
+
+### 验证
+
+- vitest **796 passed / 7 skipped(803)**、typecheck 0、`npm run build` 通过。新增 `test/agent-processes.test.ts` 11 条(解析 / 早晚判定 / 文案 / **真的查一次进程表**);`mcp-tools` +3、`rules-writer` +2(含旧版块原位升级不留第二块)、`mcp-instructions` +1;`subagent-sessions` 一条断言改按行里的编号判断(种子标题「子代理会话」与新注记措辞撞车)。
+- 真机:此刻检测报出 `ZCode @13:23:58`,监听时刻拨到 0 点则为空;临时实例(单实例锁按 userData 算,与装机版同目录会直接退出 —— 11-06 也记过 —— 所以单独给 `--user-data-dir`,再加 `MEMORYSQL_DATA_DIR` 隔离数据、关掉全部捕获插件;`npm run build` 后 `npx electron . --remote-debugging-port=9223 …`)经 CDP 验证 `status.earlyAgents=[ZCode]`、壳横幅、设置页提示、「知道了」只收横幅(截图 `out/tmp/shots/mcp-hint-*.png`);装机版真库只读打开跑新工具 —— 清单注记「另有 129 个」与库里 `is_subagent=1` 的数量一致,`memory_get_session(583)` 抬头带「子代理会话(父会话 #326)」。
+
+### 踩坑
+
+- 筛 ZCode 日志先按「同一行同时出现 memorysql 和 mcp」过滤,结果全是工作区路径里带 `MemorySQL` 的无关事件;要按 `context.mcpServerName` 精确筛。
+- 用 PowerShell 按 `CommandLine -match '<标记>'` 清理临时实例时,这条 PowerShell 自己的命令行里也含该标记 → 把自己杀了(退出码 -1);标记要拼出来(`'gui-smoke-' + 'profile'`)。
+- **`ps -axo` 在 CI 的 Linux 上取不到 node 自己**:`-a` 排除会话首进程,而 runner 下 node/npm 正是会话首进程 —— 本地 Windows 测不出来,CI 的 ubuntu job 当场红(它连我自己那两条「真查一次进程表」的用例)。改用 `ps -e -o etimes=,comm=`(全部进程 + 整数秒,不必再推断 `dd-`/`hh:` 格式),并在 JS 里按名字筛。
+- Edit 工具的 `old_string` 末尾带换行、`new_string` 不带,会把下一行接到当前行尾(测试文件里出现 `{    db.prepare(`);靠 `git diff --stat` 的「0 deletions」与 `cat -A` 发现。
+
+### 待用户
+
+- **本会话(#71)恢复工具**:在**聊天输入框**里把 `/mcp connect memorysql` 作为斜杠命令发送(或关掉重开 / 新开会话)。17:05 用户发来的同名文本经浏览器面板包装成普通消息到了模型手里(带 `## My request for ZCode:` 与 in-app-browser-context),**没有被执行** —— 日志里本会话 13:25:42 之后没有任何连接尝试,模型也替用户跑不了客户端命令。#326 已在 16:13:38 重新打开时连上,不用处理。
+- **要不要开 MemorySQL 的开机自启动**(设置 → 通用 → 启动):不开就得先手动开 MemorySQL 再开 agent。
+- 其余同下一条(提交 / 发版、NAS 的 magpie 网关)。
+
+## 2026-12-05 · 看板巡检:opencode ≥2.4 **需要适配**(已修未发版);dsh/pi「高风险」证伪;NAS 探针「从不升级」修掉并真机验证;hermes 连接器两处修掉
+
+**结论先行:需要一次适配发版 —— opencode ≥2.4。** 看板上其余 high/medium 逐个读完 changelog + 上游源码后证伪。
+**改动随 v0.7.11 提交推送**(发版记录见本文件顶部)。
+
+### opencode ≥2.4:助手消息被拆进 `session_part`,旧解析器静默丢数据
+
+**为什么看板没抓到**:白盒靠 release notes 的风险词 + LLM 复核,而 **schema 变更从不写进 release notes**
+(v2.4.5 正文只讲 MCP 断线容错,LLM 据此判「表结构未受影响」)。看板给出的真实信号只有 `versionGap` ——
+黑盒数据(11-23)早于上游发布(12-04)。顺藤摸瓜比对**本机库 `migration` 表末条 id(20260622)与上游迁移目录
+(末条 20261203)**,才发现中间差 32 个迁移:
+
+- `20260804233008_loose_psylocke`:`session` → `session_v2`,`session_message` 重建;
+- `20261029002625_session_part`:新增 `session_part`。`packages/core/src/session/projector.ts` 写明
+  「The default write path: each assistant part is its own session_part row」,`session_message.data.content` 置为 `[]`;
+- 从 ≤1.x 升级时旧 `session/message/part` **原地保留**(下文实测证实)。
+
+旧解析器两处中招:① `detectLayout` 见到 `session` 就判 legacy → 升级后新会话一条都读不到;
+② 即便走 v2 分支也只读 `session_message` → 助手回复与工具调用全丢。
+
+**实测(不是合成样本)**:GitHub release 下载 `opencode-windows-x64.zip`(SHA256 与官方 `SHA256SUMS` 一致)到
+`out/tmp` 隔离目录,用临时 HOME/XDG + 本地 OpenAI 兼容 mock 端点(`127.0.0.1:18999`,不碰任何真实凭据)
+让它真跑一轮 `user → shell 工具 → 文本回复`:
+
+| 库 | 旧解析器 | 新解析器 |
+|---|---|---|
+| 2.4.5 全新建库(27 表,迁移 70 条,无 legacy 三表) | 只剩 `[user]` 1 条 | `user / tool(shell) / assistant(ok)` |
+| 1.x → 2.4.5 **真实升级**(旧三表原地保留 1/2/2 行;`session_v2` 里多一条旧会话 id 的空壳信封,0 条 `session_message`) | 只看得到升级前那条旧会话 | 新旧两个会话都读到 |
+
+升级库的造法:取本机 1.x 库的**真实 DDL + 已应用迁移 id**(不含任何会话内容)建库、塞一条合成会话,
+再交给 2.4.5 跑迁移 —— 不拿用户真实数据去喂新版本二进制(库里有 account/credential 表)。
+
+**改动**:
+- `_lib/agent-db-parser.ts`:按表存在性读**每一种**布局(legacy / v2 内联 / v2 拆分),拆分布局下 `session_part`
+  按会话一次取回、按 `message_id, ordinal` 还原(顺序同上游 `hydrateParts`:`[...parts, ...inline]`),
+  多布局结果按会话 id 去重(消息多的留下)。zcode / mimocode / deveco 共用这一份。
+- 台账:`SqliteExpect.optionalColumns`(表在场才校验的列);opencode 补 `session_message/message/part` 必需列
+  与 `session_part` 可选列,deveco/mimocode 同步;`ledger:export`。
+- `upstream/check.ts`:在场的**每一组**布局都校验列(原先只认第一组,并存库会漏检 legacy 的列漂移)+ 可选表校验
+  + 详情带出迁移水位 —— 本机库现在显示「迁移 38 条,末条 20260622202450_simplify_session_input」,
+  这正是看板上一眼能看出「库还停在旧 schema」的地方。
+- 测试:`agent-db-parser` +7(含逐字取自真实 2.4.5 库的 DDL/行样本、并存、去重,以及设
+  `MEMORYSQL_OPENCODE_DB=<库路径>` 才跑的选测)、`upstream-selftest` +4、`upstream-contract` +1。
+
+**回归**:本机三份真实库(opencode 22 / mimocode 224 / zcode 106 会话)新旧解析器逐会话逐消息**完全一致**。
+
+**发版前补的缺口(解析器升版回填)**:解析器修好了,但**已经升级到 2.4.x 的用户**装上新版也补不回来 ——
+增量扫描只重读 `time_updated > 水位` 的会话,而「旧解析器只读到用户消息」的会话内容没再变过,永远等不到重读。
+新增 `CaptureSpec.parserVersion`:解析器读法有实质变更时 +1,本次升版后该适配器**忽略水位做一次全量重扫**,
+成功后落盘版本号(失败不落,下次重试),之后回到增量。`opencode/mimocode/deveco`(工厂)与 `zcode`(自带扫描)
+四处共用 `agent-db-parser`,一起置为 1。`test/capture-backfill.test.ts` 5 条(首轮全量→增量、升版回填、
+失败不落盘、未声明版本行为不变、版本更高时不回填);真库只读验证:水位设 1 小时前 + 版本 0 → 读到全部 107 个会话,
+第二轮只读 1 个。
+
+**可复用的手法**:判断 opencode 系有没有存储漂移,别读 release notes ——
+比对本机库 `SELECT max(id) FROM migration` 与上游 `packages/core/src/database/migration/` 目录;
+再用「隔离 HOME + mock 模型端点」让新版 CLI 真写一轮数据(`out/tmp/mock-llm/` 下的
+`iso-opencode.sh` / `server.mjs` / `build-v1-store.mjs` / `capture-ddl.mjs` 是这次的脚手架)。
+
+### 其余 high/medium:逐个证伪
+
+| agent | 看板 | 实际 |
+|---|---|---|
+| dsh `dsh-v0.2.3-alpha.3` | high(强词 migration guide/迁移/存储) | 「迁移」指**插件接口**与 UI 包;SQLite 会话存储是**显式选择才启用**的可选后端(`packages/session/session-persistence-sqlite/README.zh.md`:「内置 profile 继续使用 JSONL」)→ 捕获不受影响;MCP cordis 条目 `serverName/transport/url` 未变 |
+| pi `v1.8.0` | high(强词 breaking change/session file) | 三条 breaking 全是扩展 API(`getShellConfig`/`SessionManager.open`/OpenRouter 模型 API 改名);会话文件格式不变;MCP「仍以 initialize 起步」 |
+| hermes `v0.23.6` | medium,LLM 判捕获+MCP 受影响 | 协议改 **discover-first**(`tools/mcp/transport.py::_negotiate_session`:先 `server/discover`,非超时/非凭据拒绝则回落 `initialize`)。实测 memorysql 端点对 `server/discover` **1.3ms 返回 `-32601`** → 正常回落。`mcp_servers.<name>.url` 不变;`policy.py` 的 fail-closed 是**工具调用**的 trust gating,与连接无关 |
+| claudecode `v2.1.337` | medium | 本机 winget 升到 2.1.334 跑最小会话:新 transcript 多出 `queue-operation/attachment/atis-latch/api-request*/last-prompt/cost-state` 行类型,生产 parser 正确忽略(解析出 user+assistant 2 条) |
+
+看板自身的两点:dsh 的 `llm: null` 就是 brief 里那个 `error:1`(17KB 中英双语 changelog 把 LLM 调用搞挂了);
+强词命中不降级是设计(「只能加严」),所以 high 会一直挂着 —— **判断适配要看 llmReason + 自己读源码/迁移目录,别看颜色**。
+
+### 真问题 1:NAS 探针从不升级任何 agent(监控链路缺陷)
+
+`scripts/nas-probe.mjs` 的判定是 `changed = version !== prev.version`,而 `version` 是**当前已安装版本** ——
+探针自己不升级,它当然永远不变。journal 证实 11-22 → 12-05 每天都是「版本未变,跳过升级与会话」:
+NAS 上 11 家一次没升过(cline 3.0.75 vs 上游 4.1.28、qwen 0.26.1 vs 0.29.4、pi 1.6.0 vs 1.8.0…),
+**「黑盒 0 漂移」验的全是旧格式**。
+
+修复(`nas-targets.mjs` 新增 `normalizeVersion` / `decideUpgrade` / `shouldRunSession`,探针改调它们):
+- npm 类 8 家加 `latestCmd`(`npm view <pkg> version`,NAS 实测每家几秒)→ 远端 ≠ 本地才装;
+- 安装器类(droid/omp/omo)没有廉价的版本源 → 距上次成功升级满 `forceUpgradeDays`(7)强制重装(安装器幂等);
+- omp 的 `updateTimeoutMs` 放宽到 1 小时(R2 二进制 300MB、NAS 实测 40 分钟,原 300s 必超时);
+- **部署前把 runner 重读一遍,又揪出三处会被这次修复自己触发的坑**(第一版「修好了」其实不能上线):
+  ①`nas-probe.service` 的 `TimeoutStartSec=1800` 罩不住 omp 的 40 分钟 —— 轮到它重装那天,整轮在 30 分钟处被 systemd
+  杀掉,而进度只在整轮结束时落盘 → 第二天又判「满 7 天该重装」→ 再被杀,**上报永久中断**。改为 3h(最坏 ≈2.7h)
+  + **版本水位逐家落盘**(`updateAndSession` 每跑完一家就写 `versions.json`,被打断只丢在飞的那一家)。
+  ②第一版写的「强制重装但版本没变就不跑会话」是错的:装过就记 `updatedAt = now`,而数据必须比它新才算 🟢
+  → 同版本重装的 droid/omp/omo **每 7 天被误降成 🟠**。改为 `shouldRunSession`:**本轮装过(升级/强制重装/重装恢复)
+  就跑**;没装的话,数据早于当前版本的更新时间才重试 —— 会话偶发失败(登录过期、网络抖动)能自愈,而不是挂到下一个版本。
+  ③「版本探测失败 → 重装恢复」那条路还写死 300s(omp 修不回来),且恢复后 `decideUpgrade` 会按旧水位**再强制重装第二遍**
+  (omp = 80 分钟)。现统一用 `a.updateTimeoutMs`,重装恢复也算本轮升过。
+`test/nas-probe-units.test.ts` +13 条(升级判定 7 / 会话判定 5 / 单元超时 1);`scripts/nas-targets.d.mts` 同步声明。
+⚠ **永远不要在开发机上直接跑 `node scripts/nas-probe.mjs`**(连 `--dry-run` 也不行):版本探测失败就 `npm install -g`
+往本机装 CLI,第一步还是对当前仓库 `git pull`。
+
+**NAS 真机跑了一轮**(15:08:54 → 15:59:48,经真实的 `nas-probe.service`;NAS 是先用 WoL 叫醒的,见下一节):
+- **升级这回是真的**:qoder 1.1.78→1.1.106、copilot 1.0.108→1.0.121、qwencode 0.26.1→0.29.4、gemini 0.65→0.72.0、
+  kimicli 2.3.2→2.9.0、pi 1.6.0→1.8.0;omp 强制重装完成(19.1.0 已是最新)。11-22 以来第一次。
+- 4 家升级超时:codebuddy / cline(`npm install` 300s)、droid / omo(`curl|sh` 安装器 300s)。
+- 7 个最小会话**全部失败** —— 但不是报告里那句「多半是登录过期」:手动逐个跑才看到真话,**5 家是同一个根因**:
+  NAS 上这些 CLI 的模型都指向本机 magpie 网关 `127.0.0.1:3425`(pi/omp `ECONNREFUSED`、copilot/kimi
+  `magpie/zcode/GLM-5.3-Flash-Trial` 没注册、qoder `fetch failed`、qwen 卡到超时),而它 **11-23 16:17 之后就没再运行**
+  (`~/下载/magpie-linux-amd64`,手动起的二进制,没有 autostart / cron / systemd)。gemini 是一直没登录(缺 `GEMINI_API_KEY`)。
+  会话虽然失败,CLI 仍建出了当天的会话文件 → qoder/copilot/qwencode/pi/omp 黑盒 🟢 且版本是新的;**但这只证明
+  新版本能建文件、检查器能解析,没有助手/工具调用的消息可验** —— 网关不起来,NAS 侧的「新格式已验证」就要打这个折。
+- 黑盒 🔴 0 漂移 · 🟠 4(codebuddy/droid/cline/omo:升级失败 → `versionError` → 降级),云端上报成功(24 条)。
+- `git pull` 三次全超时(`github.com` 15s 无响应,`api.github.com` 1.4s 正常)→ 用本地版本继续,设计内。
+
+**这一轮暴露、跑完后又补的四处**:
+1. `curl|sh` 安装器超时后 Node 只杀了外层 sh,**管道里的 curl 成了孤儿继续下载**(droid 的下载在超时后又跑了 7 分钟以上,
+   跟后面 omp 的 300MB 抢同一条慢链路)。新增 `scripts/nas-run-step.mjs`:`sh -c` 形态一律套 coreutils `timeout`
+   (整组进程一起杀)—— NAS 上实测 0.8s 超时后无孤儿。
+2. 失败只记 `Command failed: <命令>`,为什么失败完全看不出(上面 5 家的真实原因全靠手动重跑)。`failureSummary`
+   改为带退出码 + stderr/stdout 末行(各截 120 字):`exit 1 — Error: please login first`、`timeout(124)`。
+3. 超时按实测放宽:codebuddy(解压 233MB,官方 npm 源慢)20 分钟、droid(官方下载站)30 分钟;单元 `TimeoutStartSec`
+   再从 3h 提到 **4h**,测试改为**按看守表逐项加总**校验(加人/调超时忘了改 unit 会红)。
+4. 日志措辞:强制重装后版本没变时跑会话,原因写的是「数据早于版本更新时间」(数据其实可能是新的,原因是「装过就跑」)→ 分开写。
+
+**端到端自检 `scripts/nas-probe-selftest.mjs`**(`test/nas-probe-e2e.test.ts` 在 CI 的 Linux job 上跑):临时 HOME +
+假 PATH(git / npm / curl / 11 家 CLI 全是 shim,启动前逐个确认 shim 排在 PATH 最前),让**真的** runner 跑三轮 ——
+首轮全部升级并注入三处故障(codebuddy 装失败 / copilot 会话失败 / droid 版本探测失败),次轮故障清除后只重试那两家,
+第三轮把 omp 的水位拨回 10 天前验证强制重装。断言覆盖:逐家落盘、重装恢复不二次重装、失败的家次日重试、数据过期重跑会话、
+同版本重装照旧跑会话。**在 NAS 上跑通(exit 0)** —— 最终版 runner 代码在真实目标平台上整条走通过。
+
+### NAS 为什么连不上:两个原因叠在一起(都不是故障)
+
+1. **直连网线被拔**(会话 288,13:33):主力机↔NAS 的 2.5G 直连线被用户拔掉,`192.168.10.2` 整条失效;NAS 只剩
+   `enp2s0 = 192.168.31.100`(路由器路径),`ssh nas` 一直指向它。文档已由会话 288 改好(`6a3efbd`)。
+2. **NAS 被用户挂起**(journal:`13:53:10 PM: suspend entry (deep)`):所以路由器路径 13:50 之后也不通。
+   **唤醒**:从主力机发 WoL 魔术包(MAC `9c:5c:8e:d1:e4:8d` → 定向广播 `192.168.31.255:9`,socket 绑源 `192.168.31.36`
+   以免进 TUN;脚本 `out/tmp/wol-nas.mjs`),14:55:46 发包 → **14:55:53 `Waking up from system sleep state S3`**;
+   +8 秒 `nas-post-resume.service` 重启网络/sshd 并重新武装 WoL,+40 秒 SSH 可用。用户原话:「nas我挂起了,你唤醒就行」。
+
+**判读教训两条**:
+- `ssh nas` 报 `Connection closed by 192.168.31.100 port 22` **不等于对端拒绝/限流**:本机 Mihomo 的 TUN 会替不可达主机
+  假应答 TCP 再关掉(同一时刻 ARP `Incomplete`、ping 全丢)。连不上先查 `Get-NetNeighbor 192.168.31.100`,`Incomplete`
+  就是对端没醒。AGENTS.md 里「路由器路径高频连 SSH 会触发限流」的老说法,这一天的情况与限流无关。
+- 普通用户跑 `ethtool enp2s0` 看不到 `Wake-on` 两行(netlink `Operation not permitted`),不是 WoL 丢了 ——
+  看 `sudo ethtool` / `/sys/class/net/enp2s0/device/power/wakeup` / `journalctl -u nas-post-resume`。
+
+### 真问题 2 + 3:hermes 连接器两处写错(2026-09-30 的旧结论已过时)
+
+1. **配置路径写死 `D:\Hermes Agent CN Desktop\data\hermes-home` + `~/hermes-home`** —— 用户机器装在 **G 盘**,
+   捕获插件(走 `resolveHermesHome()` 探测链)找得到库,连接向导却报「未检测到 Hermes」,
+   本机 `config.yaml` 里也确实从来没有 memorysql 条目。现改为复用 `resolveHermesHome()`,
+   非 CN Desktop 安装再兜底 `~/hermes-home`、`~/.hermes`;挑 profile 的逻辑抽成可注入的 `hermesConfigInRoots()`。
+2. **写了 `trust: "untrusted"`** —— 上游 **0.21.0 起** `trust` 就是 MCP 服务器的真配置键
+   (`tools/mcp_tool.py::_trust_gate_check`):untrusted 服务器上**没有 `readOnlyHint` 注解的工具每次调用都走审批门**。
+   MemorySQL 的工具全不带注解 → agent 每调一次 `memory_get_context` 都得用户点批准,「主动调用」直接作废。
+   已删该键(缺省 = `full`);`protocol: "stateless"` 保留(新旧版本都认:先 discover、被拒回落 initialize)。
+   台账 hermes/dsh 的 note 同步更正(旧 note 写着「上游忽略 protocol/trust」,不成立)。
+
+`test/agent-connect.test.ts` +8 条(含「重跑会抹掉旧版写入的 trust」;用 `vi.mock` 把探测根指到临时目录,
+否则在装了 Hermes 的机器上跑测试会写用户真实 config.yaml)。
+
+### 验证
+
+vitest **779 passed / 7 skipped**(786;原 730。skip 的 7 条 = 环境选测 + 只能在 POSIX 上跑的 2 条:安装器整组杀、
+nas-probe 端到端自检 —— 后者已在 NAS 上单独跑通)、typecheck 0、build 通过(之后的改动只在 `scripts/` 与 `test/`,
+不进打包产物)、本机 `upstream:check` 🟢 7 正常 0 漂移。
+
+### 待办 / 遗留
+
+- **发版**:opencode 适配要发版才到用户手里。装机版(0.7.9)的用户一旦把 OpenCode Desktop 升到 2.4.x
+  (winget 已在推 2.4.5),新会话会静默捕获不到 —— **本机也先别升 OpenCode Desktop**(schema 迁移不可逆),
+  发版后再升,顺手跑 `MEMORYSQL_OPENCODE_DB=… npx vitest run test/agent-db-parser.test.ts -t "真实"` 做真机验收。
+- **NAS 探针修复已真机验证、但代码未提交**:为了不弄脏 NAS 的 clone(它的 runner 每轮开头 `git pull`),跑完后已把临时
+  覆盖的 3 个脚本还原 —— 所以**明天 10:37 的定时轮仍是旧逻辑**(不升级,只检查 + 上报)。提交推送后 runner 会自己
+  pull 到;`nas-probe.service`(4h)已装在 NAS 上。最终版脚本留档在 NAS 的 `~/memorysql-nas/staging/`。
+- **请用户启动 magpie 网关**(NAS 上 `~/下载/magpie-linux-amd64`,监听 3425):不启动的话 NAS 上 7 家的最小会话每天
+  都会失败,新版本只验到「能建会话文件」。建议给它配 autostart / systemd —— 它 11-23 停了以后没有任何东西把它拉起来。
+- **4 家升级超时**(codebuddy / cline / droid / omo):超时已按实测放宽,放宽后能否装完要下一轮才见分晓。npm 类想根治
+  可在 NAS 上 `npm config set registry https://registry.npmmirror.com`(实测同一个包的元数据 14s → 0.8s)—— 未擅自改。
+- dsh 可选 SQLite 持久化:用户显式 patch 切过去后新事件只进 `<root>/.segments/sessions.sqlite`,JSONL 只剩导入前缀 →
+  捕获静默停滞,目前无告警(已知限制,记在台账 note)。
+- 本机 `~/.dsh/cordis.patch.yml` 的 memorysql `url` 是 `127.0.0.1:8645`(MemorySQL 实际在 **8642**),11-23 被手改过 →
+  这条连接是坏的,重跑连接向导即可纠正(未擅自改用户配置)。
+- DSH NEXT 2.0.24-next 构建于 11-19,早于 harness alpha.3,winget 无更新,暂无法实测;MiMo Desktop 26.1120 → 26.1201
+  可升未升(mimocode 是 opencode fork,若跟进 ≥2.4 的拆分布局,本次适配同样覆盖)。
+- Claude Code 升级后默认模型 `workbuddy/hy4free` 报 `400 service info not found`(WorkBuddy 反代侧下线了该模型),与适配无关。
+- 验证留下的痕迹:`~/.claude/projects/H-----MemorySQL-out-tmp-claude-probe/`(claudecode 探针会话,未删);
+  `out/tmp/opencode-2.4.5/`(两份真实 2.4.5 库留档,274MB 二进制已删);`out/tmp/wol-nas.mjs`(WoL 发包脚本,未入库)。
+  NAS 侧的临时目录(`/tmp/msql-*`)已清,clone 干净。
+
+---
+
+## 2026-12-05 · 直连网线拔掉后,NAS 访问入口切到路由器(192.168.31.100)
+
+**背景:** 主力机↔NAS 的 2.5G 直连网线被拔,`192.168.10.2` 那条路径整体失效 —— NAS 面板(`:8789`)打不开,`ssh -F none … 192.168.10.2` 也不通。
+
+**实测结论(不需要改任何服务端配置):** 面板本来就绑 `0.0.0.0`,NAS 现只有一个在用网卡 `enp2s0 = 192.168.31.100/24`,所以经路由器直接可用:
+- `ping 192.168.31.100` 0ms、`GET /` **200(2.8ms)**、`/api/state` 正常(11 家看守、`lastRun 2026-12-05 05:26`、`upload ok:true`)
+- `ssh nas`(**`~/.ssh/config` 的 HostName 一直是 192.168.31.100**)直连成功,面板与 timer 均 active
+- Samba 445 经同一 IP 也可达 —— 文件共享路径记得从 `\\192.168.10.2` 改成 `\\192.168.31.100`
+
+**因此本轮只动文档/记忆,不动代码**:AGENTS.md 两处入口地址、`tools/upstream-watch/DEPLOY.md` 的面板小节改为「路由器为主用,直连为插回后的备路」;`192.168.10.2` 与 `-F none` 写法标为已失效(原先它是规避路由器路径 SSH 限流的手段)。**遗留提醒**:路由器路径高频连 SSH 仍会触发限流(`Connection closed`,歇一会儿自愈);直连插回后大文件传输仍走 2.5G 那条更合适。
+
+---
+
+## 2026-12-02 · 备案通过,官网切主域名 memorysql.top(滇ICP备2026013676号-3)
+
+**备案已通过**(备案号 `滇ICP备2026013676号-3`),官网不必再走 `site.logic-yjb.top` 过渡。
+
+落地三件:
+1. **页脚备案号**:`website/index.html` 的占位 `<span id="icp">` 改成 `<a id="icp" href="https://beian.miit.gov.cn/">滇ICP备2026013676号-3</a>`(工信部要求展示且可点),颜色压到 `--fg-3` 不抢视觉。
+2. **SEO 补全**:加 `canonical` 与 `og:url` = `https://memorysql.top/`,`og:image` 改绝对地址(`https://memorysql.top/assets/02-sessions.png`)—— 相对路径在分享卡片里不解析。
+3. **`tools/website/DEPLOY.md` 重写第 3 步**:原「第 3 步过渡域名 + 第 4 步切主域名」合并成一步「nginx 反代(主域名 memorysql.top)」,顺序 DNS → vhost → certbot → 验收五条。顺手给 nginx 段补 `proxy_buffering off` + `proxy_read_timeout 300s`(**100MB 级安装包经 `/dl` 流式转发时,nginx 默认 60s 读超时与缓冲会掐断/拖慢**)。
+
+**部署命令(已执行,2026-12-02 晚)**:DNS `@`/`www` → ECS(DoH 实测均解析到 121.199.68.192)→ 服务器 `git pull`(**github.com git 链路又卡住,5 次重试全超时** → 改走 `git bundle` 增量:本机 `git bundle create x.bundle 82f6706..main` + scp + `git fetch bundle main:refs/remotes/bundle/main` + `merge --ff-only`)→ pm2 起 `msql-website` → nginx vhost + reload → `certbot --nginx -d memorysql.top -d www.memorysql.top`(**签发成功,至 2027-03-02**)→ 验收全绿:health/首页/api/download/`/dl` HEAD 均 200,目录穿越 400,`www` 200,HTTP 301→HTTPS。
+
+**⚠️ 部署中发现的关键问题:回源两条链路都不可靠。** `/dl` 首次实现是「服务端流式转发」,实测 **59KB/s**(100MB 包要半小时)。逐项测速定位:`gh-proxy` 62KB/s 或直接超时、**直连 github 资产 CDN(`release-assets.githubusercontent.com`)完全超时**(与 git 链路同一个坑)、而 **服务器→npmmirror 7.6MB/s** —— 结论是**服务器出网带宽没问题,是到 GitHub 的两条路径都不通**。另测:`本机→服务器上行 30MB/s`、`本机直连 GitHub 257KB/s`(比本机走 gh-proxy 的 54KB/s 还快)。
+
+**解决方案:本地缓存优先。** `/dl` 改为两级取源 —— `DL_CACHE_DIR`(`/var/www/msql-downloads`)命中直接发文件(实测 **23.4MB/s**,比回源快 400 倍),未命中才回源。配套 `scripts/sync-downloads.mjs`:本机按 release 清单下载资产(直连失败切镜像、已存在且大小一致跳过),再 scp 上传(100MB 上传 3.9s)。`/health` 增加 `dlCacheDir`/`dlCachedFiles` 两个字段 —— **缓存目录空必须一眼看得出**,否则全部静默落入 60KB/s 回源。
+
+**运维约定**:pm2 启动**必须**带 `DL_CACHE_DIR` 环境变量前缀(别用 `pm2 --env`,会静默丢),`pm2 save` 固化;发版后三步 = `gen-releases-json.mjs` → `sync-downloads.mjs` → scp 上传。漏了同步不会报错,只是新资产下载退回 60KB/s。
+
+**已过时的过渡方案**:`site.logic-yjb.top` 若已部署,可 301 到主域名后保留,或直接摘掉 vhost(摘时备份别放 `sites-enabled/`)。
+
+---
+
+## 2026-11-29 · winget 渠道补齐 0.7.10(0.5.6 → 0.7.10)
+
+**包已上架**:`winget show --id Logic647.MemorySQL --exact` 返回 **Version 0.7.10**,
+Installer Url 指向 v0.7.10 Release,`Installer SHA256: 3b31e1e4…c9ddd8`
+与 GitHub Release asset digest 一致(104,384,215 B)。
+PR [microsoft/winget-pkgs#491862](https://github.com/microsoft/winget-pkgs/pull/491862)
+`merged 2026-11-28T15:59Z`,标签 `Azure-Pipeline-Passed` / `Validation-Completed` /
+`Moderator-Approved` / `Publish-Pipeline-Succeeded`(校验 01–07 全绿后当天人工合并,无需改稿)。
+顺带把清单里过时的 7 家 agent 列表更新为 24 家,并补 rolling project digests。
+
+**下次升版照做**(两个坑):
+1. wingetcreate 1.28 需要 .NET 9,本机只有 8/10 → 每次运行加 `DOTNET_ROLL_FORWARD=Major`;
+   `winget install Microsoft.WingetCreate` 在本机会卡死(300s 无输出),直接下
+   `https://github.com/microsoft/winget-create/releases/latest/download/wingetcreate.exe`。
+2. `--urls` 必须写 `<exe URL>|x64` 覆盖架构:electron-builder 的 NSIS 引导器是 x86,
+   不写会被检测成 X86 与原清单(x64)匹配不上,报「检测到 X86 Nullsoft 安装程序的多个匹配项」。
+3. 先生成到 `--out` 目录人工看一遍(URL/SHA/字段继承),再
+   `wingetcreate submit --prtitle "Update: Logic647.MemorySQL version <x>" --token "$(gh auth token)" --no-open <dir>`;
+   提交走 GitHub API,不做本地 git 提交(不触发 Mimosa)。CLI 版更新清单 `Update: … version X` 会被 01 校验接受。
+
+## 2026-11-28 · v0.7.10 已发版
+
+**https://github.com/Logic647/MemorySQL/releases/tag/v0.7.10**(20 资产,三清单公网 200,
+mac 双架构已合并,`latest.yml` 声明 size 与 exe 一致 104,384,215 B)。
+tag `87a5972`,CI tag run **46156289243 6/6 全绿**。
+
+唯一内容 = 上一条(macOS ad-hoc 签名修复)。**两个 mac job 的日志确认生效**:
+arm64 / x64 各 `[adhoc-sign-mac] native binaries: 3` + `Verified ad-hoc signature`,
+`codesign --verify` 输出 `valid on disk` / `satisfies its Designated Requirement`。
+因此本版之后 mac 用户下载不再看到「已损坏」,改为正常的「Apple 无法验证」+ 设置里「仍要打开」。
+
+## 2026-11-28 · macOS「已损坏无法打开」修复:补完整 Ad-Hoc 签名(未发版)
+
+**问题**(另一 agent 在 Apple Silicon 实测):macOS 包下载后双击提示
+「已损坏,应移到废纸篓」,**连「系统设置 → 隐私与安全性 → 仍要打开」都不给**。
+根因是 `mac.identity: null` + CI `CSC_IDENTITY_AUTO_DISCOVERY=false` 让
+electron-builder 完全跳过签名:产物 `Contents/` 缺 `_CodeSignature`,而 Electron
+可执行文件仍带编译期的残缺 `adhoc,linker-signed` 头 → `codesign --verify --deep
+--strict` 报「code has no resources but signature indicates they must be present」;
+macOS 15+/Apple Silicon 把「quarantine + 残缺签名」判成**损坏**而非「未验证开发者」。
+
+**修复**:
+- 新增 `scripts/adhoc-sign-mac.mjs`(afterPack 钩子):`xattr -cr` 清扩展属性 →
+  逐个签 `app.asar.unpacked` 里的 `.node`/`.dylib` → `codesign --force --deep
+  --sign -` 整个 .app → **`codesign --verify --deep --strict` 校验,失败即让 mac
+  job 失败**(残缺包不会再发出去)。只在 darwin 且没有 `CSC_LINK` 时执行,将来接正式
+  证书自动让位。
+- `electron-builder.yml` 挂 `afterPack: ./scripts/adhoc-sign-mac.mjs`,更新
+  `identity: null` 注释。
+- **刻意不加 `--options runtime`(Hardened Runtime)**:运行时要加载 better-sqlite3、
+  sqlite-vec(vec0.dylib)与动态下载的 native-runtime(onnxruntime),没有
+  `disable-library-validation` 会崩在动态库加载。
+- README 的 macOS 提示更新:删掉新版 macOS 已移除的「右键 → 打开」,改为
+  「点完成 → 系统设置 → 隐私与安全性 → 仍要打开」;`xattr` 命令保留作捷径。
+- `docs/RELEASE.md` 补 ad-hoc 签名说明,以及**转正式签名时开 `hardenedRuntime: true`
+  必须同时提供含 `allow-jit` / `allow-unsigned-executable-memory` /
+  `disable-library-validation` 的 `build/entitlements.mac.plist`**,否则同样闪退。
+
+**验证**:`node --check scripts/adhoc-sign-mac.mjs`;新增 `test/mac-adhoc-sign.test.ts`
+5 条护栏(钩子已挂载/必须 verify/不许加 --options runtime/只在 darwin 且无证书时执行/
+先签原生二进制);vitest **735/739**(4 skip)、typecheck 0。
+**CI 实测通过**(main run `46154840249`,6/6 全绿):两个 mac job 的日志都出现
+`[adhoc-sign-mac] native binaries: 3` 与 `Verified ad-hoc signature`,
+`codesign --verify` 输出 `valid on disk` / `satisfies its Designated Requirement`。
+**注意:对已发布的 0.7.9 安装包不生效,需下一次发版(mac 用户才拿得到修复)。**
+
+## 2026-11-23 · v0.7.9 已发版
+
+**https://github.com/Logic647/MemorySQL/releases/tag/v0.7.9**(20 资产,三清单公网 200,
+mac 双架构已合并,`latest.yml` 声明 size 与 exe 一致 104,384,185 B)。
+tag `5b9a711`,CI tag run **45148732099 6/6 全绿**(ci×2 + package×4,含 mac Intel)。
+
+内容见 `docs/releases/v0.7.9-notes.md`:harness 注入不再冒充用户输入、会话列表按最后消息排、
+项目总结安静期锚点、MCP 项目解析三级口径 + 主动调用引导、演示库隔离(P1)、settings BOM、
+项目路径存量合并、digest 弹窗错误态、**语义检索改 HF 镜像自备模型下载(端到端恢复)**、
+以及一批 P3(记忆去重/参数校验/工具数/restartNeeded/同步标题 LWW)。
+
+**发版插曲**:首次 tag run 因 `ci (windows-latest)` 两条「建临时 SQLite 库」用例
+5.3/5.6s 超时(默认 5s,本地 0.6s)失败 → `vitest.config.ts` 放宽到 20s/30s(提交 `5b9a711`),
+删除远端 tag 后重推触发新 run(API 删 + `git push`),6/6 全绿。
+mac 清单用参数化后的 `out/tmp/finish-mac-manifest.mjs <runId> <tag> <sha>`
+(Range 抽取两份 latest-mac.yml → merge-mac-manifest 校验 → `gh release upload --clobber`
+→ 按资产 id 鉴权校验双架构)。
+
+## 2026-11-23 · 语义检索修好:自备模型下载(HF 镜像)+ P3-6 测量结论(未发版)
+
+**上游 403 是硬事实**(`storage.googleapis.com/qdrant-fastembed` 对匿名调用拒绝),
+但 fastembed 的 `retrieveModel` 逻辑给了绕路:只要 `<cacheDir>/<model>/` 目录存在,
+它**根本不会去下载**。所以不再依赖那个桶,自己把模型文件取齐:
+
+- 新增 `semantic-search/model-fetch.ts`:从 HF 镜像按 `Qdrant/bge-small-zh-v1.5` 的
+  文件列表下载 5 个文件(model_optimized.onnx / tokenizer.json / config.json /
+  tokenizer_config.json / special_tokens_map.json),**校验 HTTP 状态 + 长度 + JSON +
+  onnx 大小**,失败清半成品再换镜像;默认顺序 hf-mirror → 官方 HF,可用设置
+  `semantic-search:modelMirror` 指定自建反代。`isModelReady()` 供状态判断。
+- worker:模型未就绪直接报「去设置里下载模型」,不再走 fastembed 的 403 毒缓存路径。
+- `status` 增 `modelMissing`;新 IPC `downloadModel`;设置页「语义检索」加
+  **「下载模型(~100MB)」** 按钮(与既有「下载语义组件」同款交互)。
+- **端到端实测**:hf-mirror 8 秒拉完 94.8MB;隔离演示库(13 会话/16 记忆)
+  `--reindex` → **embedded 27 / removed 0**,语义链路恢复(此前恒 TAR_BAD_ARCHIVE)。
+- 坑:漏了 `tokenizer_config.json` 时 fastembed 报 `Tokenizer file not found`,
+  已补进必需清单(它的 loadTokenizer 逐个 existsSync)。
+
+**P3-6(2 字中文查询)测量结论**:真库 83,547 条消息上全表 `LIKE '%项目%'` 实测
+**68ms**(`%部署%` 67ms、`%记忆%` 66ms)。bigram 索引要把约 2100 万 token 写进
+FTS,磁盘代价数百 MB —— 对本地优先应用不划算,**暂不做**,数字留档;将来真慢了
+优先考虑「按时间窗口 + 项目过滤后扫」。
+
+**验证**:vitest **730/734**(4 skip;新增 model-fetch 3 条:取齐/全挂清半成品/
+截断校验)、typecheck 0、build 通过。
+
+## 2026-11-23 · 按测试报告修复:1 P1 + 4 P2 + 6 P3(未发版)
+
+依据 `docs/test-report-2026-11-23.md`(全功能测试)逐条修复:
+
+**P1-1 演示库泄露**:`seed-demo.ts` 关闭名单改为从 `BUILTIN_PLUGIN_IDS` 派生全部
+`capture-*` + `import-chat`(不再手写),并加「少于 20 家就拒绝生成」的兜底断言;
+`take-screenshots.mjs` 走同一份 seed,宣传图不再可能带真实会话。新增源码级测试锁定「必须派生」。
+
+**P2-2 settings.json BOM**:读取时剥 `\uFEFF`;真损坏(含顶层不是对象)则把原文件改名
+`settings.json.corrupt-<ts>` 并在 `loadError` 记录原因,不再用空对象静默覆盖 ——
+deviceId 漂移/配置全丢的根因消除。
+
+**P2-5 项目路径分裂**:新增 `shared/project-path.ts`(分隔符/尾斜杠/盘符/UNC 归一)
+与 `core-schema/project-merge.ts`(启动时一次性合并:保留会话最多的项目,改指
+sessions/memories/project_digests,状态表有则搬移、否则丢弃,会话 cwd 一并规范化,幂等);
+`ensureProject` 写入前就归一,不再产生新的分裂。**真库副本实测**:MemorySQL 4→2、
+temp 4→2、money 3→2(不同盘符仍是不同项目,正确),575 条会话 cwd 全部规范化,
+行数守恒、无孤儿、二次运行零改动(新增 opt-in 验收 `test/real-db-merge-check.test.ts`)。
+
+**P2-4 项目总结弹窗**:插件被禁用时 channel 不存在,新增 `digestErr` 错误态,
+弹窗给出「设置 → 插件 开启后重启」而不是永久「加载中」。
+
+**P2-3 语义模型坏缓存**:新增 `semantic-search/model-cache.ts` —— 启用/重试前清理
+非 gzip 或 <1MB 的 `.tar.gz`(上游 403 的错误响应体),worker 侧也清;解压类错误翻译成
+「上游模型源不可用 + 坏缓存已清」的中文提示。**上游 403 本身未解**(需要镜像或自托管模型包)。
+
+**P3**:①`addMemory` 按 (kind, content, scope, project) 去重(已退休的算新,可重记);
+②`memory_search` 缺 query 返回参数错误并点名「参数名是 query,不是 q」;
+③`--reindex` 未启用时提示去设置开启而非 `Unknown channel`;④设置页工具数改读
+`mcpServer.toolCount`;⑤`pluginSetting` 仅 `key === 'enabled'` 才报 `restartNeeded`;
+⑥sync 合并补「内容相同但标题/摘要变更」的 LWW(尊重 `title_locked`);
+⑦instructions 补一句「没有 digest 工具时用 brief」。
+
+**验证**:vitest **727/731**(4 skip:2 真库 + 1 真库合并 + 1 跨平台)、typecheck 0、build 通过;
+真库副本合并验收通过。**未做**:语义上游源替换、2 字中文 bigram 索引(P3-6,按原计划排期)。
+
+## 2026-11-23 · 全功能测试:1 P1 + 4 P2 缺陷(未发版)
+
+**范围**:静态基线 + 隔离库 headless 全链路 + CDP 驱动 GUI + MCP 协议级调用,完整报告见
+`docs/test-report-2026-11-23.md`。全程未触真实库(322MB,装机版运行中),测试实例已清理。
+
+**基线**:typecheck 0 / vitest **702 通过 2 skip** / build 通过 / `upstream:check` 7 正常 0 漂移。
+捕获 8 家(465 会话含 127 子代理、71912 消息)全员 healthy,时间戳零异常(`last_message_at=0` 为 0 条);
+首轮扫描 16.4s → 增量 2.8s;MCP 7–8 工具、38 个 IPC channel、GUI 列表/详情/搜索/记忆/设置/主题全通。
+
+**P1 演示库泄露真实会话**:`scripts/seed-demo.ts` 的 `demoPlugins` 名单停在旧 14 家,
+新增 10 家(mimocode/goose/droid/cline/pi/omp/omo/grok/minimax/deveco/copilot)未关闭 →
+应用启动按「源存在即启用」把真实会话导进演示库(实测 13 → 465 条,含真实任务标题)。
+`take-screenshots.mjs` 走同一流程,宣传图会带真实会话。修法:名单从 `BUILTIN_PLUGIN_IDS` 派生全部 `capture-*`。
+
+**P2**(均给出复现与建议,见报告):①`settings.json` 带 UTF-8 BOM → `JSON.parse` 失败静默清空全设置
+并覆盖原文件(deviceId 漂移 `dev-ff7fecbc→dev-a8077dc7`);②语义检索恒 `TAR_BAD_ARCHIVE` —— fastembed 的
+`storage.googleapis.com/qdrant-fastembed` 返回 **403**,错误体 399B 被写成 `.tar.gz` 缓存,删了重试再毒化;
+③项目总结弹窗在 `project-digest` 插件禁用时永久「加载中」(`App.tsx:1470` 缺错误分支);
+④同一物理路径因 `\`/`/` 分裂成两个项目(MemorySQL 50/7、temp 139/14、money 各一份)。
+
+**连带发现**:IPC `memory-core:save` 不拒绝重复内容(同内容两条);`memory_search` 传错参数名返回「未找到」;
+`pluginSetting` 对 `plaintextAck` 误报 `restartNeeded`;跨设备同步只并内容不同步标题;`--reindex` 未启用时只报
+`Unknown channel`。**未覆盖**:打包版/自动更新、Spotlight 托盘热键、连接向导写真实配置、LLM 真实调用、mac/Linux。
+
+---
+
+## 2026-11-23 · 项目串台 + MCP 主动调用:三级项目解析 + 指令加强(未发版)
+
+**用户报障:记忆/总结的调用输出有问题,会话 #574 出现了问题。** 复盘 #574
+(mimocode,项目 new-chat):agent 调 `memory_get_context` 后得出「memorysql 把
+当前项目 `new-chat` 解析成**两个同名项目合并**」—— 真凶是项目关键词匹配:
+
+- 过去 `name LIKE '%关键词%'` 全命中就合并 → `new-chat` 把 6 月的
+  `new-chat-7`(项目 #8)也并了进来,#574 的"项目记忆/总结"一半来自另一个项目;
+- 同类风险:关键词「课程」「桌面」等都会把同名前缀/同目录的无关项目混进来。
+
+**修复 1:三级项目解析(`src/shared/project-match.ts`,core-schema 与
+project-digest 共用)**:
+1. **项目名精确相等**(忽略大小写/空白)→ 全部合并 —— 换机/换盘的同名项目是
+   同一项目的多份登记(真库实测「MemorySQL」精确命中 4 个 id,合并是对的);
+2. **路径段精确相等**(用户贴路径/目录名)→ 合并;
+3. **子串兜底 → 只取最近活跃的 1 个**,其余作为候选列出(「new-ch」会提示
+   #8 未纳入,而不是悄悄合并)。
+输出侧:context / brief / digest / list_sessions / search 在**非精确单命中**时
+追加「项目解析」行(合并了谁、按什么口径、还能怎么改参数),agent 因此能自查纠偏。
+真库回放:`new-chat` → 仅 #60;`new-ch` → #60 + 候选 #8;`MemorySQL` → 4 个合并;
+「桌面」→ 精确命中项目 #33(不再路径子串拉进 24 个)。
+
+**修复 2:MCP 主动调用引导加强**:initialize `instructions` 改为「**任何新任务的
+第一步**就调 memory_get_context,不必等用户说用记忆库」+ 工具选择速查(digest 最省
+token / brief 交接 / search→get_session 找出处);`memory_get_context`、
+`memory_get_project_brief`、`memory_get_project_digest` 描述同步改写成
+「第一步/更省 token/二选一」并说明「项目解析」行的读法。
+⚠ 对忽略 `instructions` 的客户端(opencode 系/mimocode),规则文件仍是唯一可靠抓手
+—— 设置→连接向导「写入规则」写 AGENTS.md 标记块。
+
+**修复 3:规则提炼问句误报**:全局记忆 #25 是一条问句(「…新增一个极简插件需要
+哪些文件…」),「极简」被 STYLE_RE 当成风格偏好,污染每一份项目简报。新增
+`QUESTION_RE`(哪些/哪个/什么/怎么/如何/是否/吗/[?？])跳过问句句。
+
+**验证**:vitest **702/704**(2 skip;新增 project-match 11 条 + mcp-tools 2 条
+子串回归 + distill 1 条问句)、typecheck 0、build 通过;真库回放匹配口径如上。
+**待办(需用户确认)**:真库里 `memories #25` 这条误报仍在,可在记忆页 retire。
+
+## 2026-11-23 · 项目总结「刚开始说话就总结」:安静期锚点修正(未发版)
+
+**用户报障:项目总结好像还是刚入库就跑了。** 查真库今天三条 digest:
+
+| digest | 覆盖 | 窗口结束 | 生成 | 差 |
+|---|---|---|---|---|
+| #156 MemorySQL | #71 等 3 条 | 13:20:22 | 15:42:20 | 2h22m |
+| #157 temp | #188/#552 | 13:21:06 | 15:42:58 | 2h22m |
+| #158 new-chat | #574 | 13:31:49 | 15:43:16 | 2h11m |
+
+**内容没总结错**(都安静了 2 小时以上,cutoff 过滤正常);错的是**触发时刻**:
+定时器按「入库事件时刻 + quietMinutes」排,而批量入库可能远晚于消息 —— 13:20
+就安静下来的会话 13:41 才落地,闹钟 15:41 才响,恰好用户 15:43 重新开口,
+观感就是"我一说话它就总结"。三个缺陷:①起算点用入库事件而非最后消息;
+②同项目任何入库事件(含子代理会话)都重置闹钟,触发时刻不可预测;③到点不复核
+项目是否又活跃了。
+
+**修复**(`src/plugins/project-digest/index.ts`):
+- `scheduleAfterQuiet(projectId)`:按「项目内非子代理会话的最后活动 + quietMinutes」
+  定点(过了期就 5 秒后跑,合并同批事件);**到点再复核一次**,等待期间用户又开口
+  就把闹钟顺延到新的安静期 —— 总结只在真正安静满期后跑。
+- `ingest:result` 收集项目时 `AND is_subagent = 0`:子代理是父会话内部过程,
+  不该给项目排总结、也不该重置闹钟。
+- 启动补跑原有 hot 跳过逻辑不变。
+
+**验证**:vitest **690/692**(2 skip;新增 3 条:迟到入库不再等满 quietMinutes /
+活跃期不顺延不提前跑 / 子代理不排总结)、typecheck 0、build 通过。
+**生效范围**:装机版 0.7.8 仍是旧逻辑,下次发版生效。
+
+## 2026-11-22 · 「会话记录没有用户输入」排查 + harness 噪声分类器(未发版)
+
+**用户报障:会话记录好像没有用户输入的部分。** 排查结论:**数据零丢失**,所有出口
+(库、详情页、MCP get_session/get_context、导出 MD、备份)都有用户输入;真问题是
+**各家 harness 把系统上下文/通知写成 user 角色**,真实用户输入被淹没 —— 真库统计:
+**zcode 的 user 消息 85.5% 是噪声**(6535/7639),codex 20.9%、mimocode 19.8%,
+claudecode/hermes/opencode 基本干净。当前会话尾部 200 条里 45 条 "user" 只有 ~2 条
+是人话,其余是 `# Environment…`、`<task-notification>`、TodoWrite/total_tokens 提醒等。
+
+排查中排除的两个假线索(避免下次重查):①装机版 16:18 被 0.7.8 自动更新重启后
+**捕获并没有断**——zcode 的 watcher 路径不推进 `scanWatermark`(只有 scan() 推),
+水位停在重启前一刻是**正常**的;当时误判「停止入库」是把 UTC 时间戳当本地时间读
+(`12:30Z` = 本地 20:30)+ 副本没带 WAL。②`desktop:local_*` 8 条零消息会话是
+Claude Desktop 自己标的 `transcriptUnavailable`(transcript 已不存在),非解析问题。
+
+**修复(全部读侧,库内不清洗)**:
+- 新增 `src/shared/harness-noise.ts`:`isHarnessNoiseUserMessage`(行首锚定话术 +
+  嵌入式标签,误伤评估见文件头)+ `firstRealUserMessage`(前 12 条里找真实输入,
+  全噪声返回 null,宁缺毋滥)。
+- `core-schema` `sessions:get`:user 消息带 `system: true` 标注;详情页(App.tsx +
+  styles.css)系统注入降权展示(`msg-system`:55% 透明、小字号、96px 限高滚动),
+  标签显示「user · 系统注入」—— 真实输入一眼可辨。
+- `project-digest` 素材:`firstUser` 曾是 SQL 里 `role='user' ORDER BY seq LIMIT 1`,
+  直接取到系统注入 → `fixFirstUser` 对噪声首条回查前 12 条真实输入(发给 LLM 的
+  prompt 里「用户:」终于是人话)。
+- `core-schema` `fallbackTitle`:无 LLM 兜底标题不再产出「# Environment You have
+  been invoked…」。
+- `memory-core` `distill`:噪声不进候选提取,也不再撑大「短句画像」的分母
+  (实测噪声英文会误中 don't/remember 信号词、并把 5/9=0.56 的短句占比稀释到不触发)。
+- MCP `memory_get_session`:噪声行标注为 `USER(系统注入)`,agent 不再把系统上下文
+  当「用户说过的话」。
+
+**验证**:vitest **686/688**(2 skip;新增 harness-noise 5 + distill 1 + ingest-sync 1 +
+project-digest-plugin 1 + sessions-paging 1,样本全部来自真库)、typecheck 0、build 通过;
+真库全量回放:zcode 85.5%/codex 20.9%/mimocode 19.8% 噪声全部正确识别,#71 前 30 条
+内真实首条输入取词正确。诊断手段留档:装机版可带 `--remote-debugging-port=9223` 启动,
+从渲染层 `window.memorysql.invoke('<channel>', payload)` 直调任意 IPC 实时观测
+(测完已恢复正常启动)。
+
+**同日追加(用户拍板)**:会话列表改按**最后消息时间**排。旧行为按 `started_at` 倒序,
+当天还在聊的长会话(9 月开始的 #71)沉底、一次性探针会话浮顶。三处同步改:
+SQL `sessions:list` 的 `ORDER BY`(决定分页窗口)、渲染层分组键 `newestAt`
+(`lastMessageAt ?? startedAt`)、行排序 `effKey`(手动 sortKey 仍最优先)。
+锁测试 1 条(老会话新消息 > 缺 last_message 回落 > 新会话旧消息)。全量复验:
+vitest **687/689**、typecheck 0、build 通过。
+
+## 2026-11-22 · 看板巡检:omp 台账修复 + pi 系上 NAS + claude 升级
+
+**巡检结论:无适配发版需求。** 黑盒 0 漂移、0 检查器故障;本机 `upstream:check`
+7 家带源(zcode/dsh/hermes/mimocode/claudecode/codex/opencode)全部 schema 匹配;
+看板的 2 高/7 中风险都是 changelog 风险评估,不是实测漂移。三个跟进项全部落地:
+
+1. **omp 白盒 404(监控自身故障)**:台账 `canopicjars/omp` 已 404(当初标注
+   「待黑盒复核」),真项目是 **can1357/oh-my-pi**(Stencil Labs,39.6k stars,
+   release 活跃 v19.x)→ 台账改定(`82f6706`),服务器 pull 后白盒恢复
+   (fetchErrors 清零,LLM 对新 changelog 判 high)。
+2. **pi 系上 NAS(看守表 7→11 家)**:pi v1.6.0 的 `extension render()` 破坏性
+   变更(白盒高风险)在本机/NAS 都没有样本,pi 系一家改格式三家跟着改,只能
+   NAS 装 CLI 补样本。安装方式与实测坑:
+   - pi = npm `@earendil-works/pi-coding-agent --ignore-scripts`(1.6.0;bin `pi`);
+   - omp = `omp.sh` 安装器(R2 预编译二进制 ~300MB,NAS 下载 40 分钟,19.1.0);
+     **首次从 canopicjars 时代就没人装过**,omp.sh 直连常被 reset,重试可过;
+   - omo = 官方二进制安装器 `get.omo.dev`(**npm omo-ai 在 NAS 上 25 分钟装不完,
+     弃用**;5.1.81);
+   - cline = npm `cline`(3.0.75)。
+   **NAS 实测纠错**:omo 5.1.81 **没有 `run` 子命令**,print 模式是主命令上的
+   `-p/--print`(docs 的 `run <message>` 是 OpenCode 版用法)→ 会话命令已按实测
+   改定并锁测试。面板一键登录:omo/cline 可点;pi/omp 登录在 TUI(/login)。
+   四家版本已播种进 `versions.json`,防止明早全量轮把 300MB 的 omp 重装一遍
+   (探针 updateCmd 超时 300s 根本装不完 —— 已知限制:omp 真升级时会超时,
+   记 versionError,人工重跑安装器即可)。第一轮 `--skip-update` 已上报
+   (24 条,ledger match),4 家 🟡 absent 等登录出样本。
+3. **claudecode 升级**:winget 2.1.263→**2.1.330**,跑了一条最小会话(API 错误
+   也落 transcript),现行 parser 实测解析成功 → 黑盒对 2.1.330 有效。
+   codex/dsh/opencode/mimocode/hermes 均为桌面应用形态,更新走各自应用内,
+   等自然使用产生新样本后探针自动判定(当前 schema 全部匹配,无风险)。
+
+**验证**:vitest **677/679**(2 skip;新增看守表台账同步/安装形态/omo -p 断言、
+面板 11 家断言)、typecheck 0。看板:ledger **match**、黑盒 0 漂移(09:32 新鲜轮)。
+**跟进闭环(同日)**:四家已登录并各跑一条最小会话(pi/omp/omo 全回 `ok`、cline 回
+`ok` + submit_and_exit)→ 黑盒 **ok 11→15、0 漂移**(看板 10:15 重算)。**pi v1.6.0
+render() 破坏性变更实测不影响适配器**——新样本现行 pi parser 直接解析;attention 里
+四家只剩白盒 changelog 风险标注,黑盒证实兼容。
+
+---
+
 ## 2026-11-20 · v0.7.8 已发版(总结不追活会话 + 整理容错)
 
 - 版本 0.7.7 → **0.7.8**,tag `v0.7.8` → `39d4637`;CI tag run `44712618109` **6/6 全绿**,

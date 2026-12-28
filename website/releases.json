@@ -1,0 +1,56 @@
+{
+  "generatedAt": "2026-12-26T14:42:35.372Z",
+  "version": "0.8.2",
+  "publishedAt": "2026-12-26T14:42:26Z",
+  "releaseUrl": "https://github.com/Logic647/MemorySQL/releases/tag/v0.8.2",
+  "assets": [
+    {
+      "name": "MemorySQL-0.8.2-arm64.dmg",
+      "size": 119469920,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.8.2/MemorySQL-0.8.2-arm64.dmg",
+      "kind": "dmg",
+      "arch": "arm64",
+      "digest": "sha256:14b390972e58a620490748d697c3d46f27a21e959a455dbdeb426aa0659c0ff5"
+    },
+    {
+      "name": "MemorySQL-0.8.2-x64.dmg",
+      "size": 125060942,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.8.2/MemorySQL-0.8.2-x64.dmg",
+      "kind": "dmg",
+      "arch": "x64",
+      "digest": "sha256:60d0a15635564a9e8269b7f499310b1bf6b779a6bc750bfe947f2cd28acb06ed"
+    },
+    {
+      "name": "MemorySQL-0.8.2.AppImage",
+      "size": 126207976,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.8.2/MemorySQL-0.8.2.AppImage",
+      "kind": "appimage",
+      "arch": null,
+      "digest": "sha256:573944fee57943b7fa0e631cbba623e2121d44797d04a1d384abfb249e7c4499"
+    },
+    {
+      "name": "memorysql-0.8.2.tar.gz",
+      "size": 120165347,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.8.2/memorysql-0.8.2.tar.gz",
+      "kind": "targz",
+      "arch": null,
+      "digest": "sha256:f742fd2f7ad71adacd0819458df7c0afa5ba26066a35b2d27789de82b01524f7"
+    },
+    {
+      "name": "MemorySQL-Setup-0.8.2.exe",
+      "size": 104432598,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.8.2/MemorySQL-Setup-0.8.2.exe",
+      "kind": "installer",
+      "arch": null,
+      "digest": "sha256:524625d65a581bb8668c056e438313f8541525e49d3672e8dc627a06d11f5a52"
+    },
+    {
+      "name": "memorysql_0.8.2_amd64.deb",
+      "size": 100223496,
+      "url": "https://github.com/Logic647/MemorySQL/releases/download/v0.8.2/memorysql_0.8.2_amd64.deb",
+      "kind": "deb",
+      "arch": null,
+      "digest": "sha256:b83e43d7d23ece2acd7cac67e23b19ca9cc5fe74d6d44d1d8ee17e976505c9f0"
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { backupOnce } from './backup'
 
 /**
  * DeepSeek Harness(dsh)的 MCP 配置写入。
@@ -94,7 +95,7 @@ export function upsertDshPatch(configPath: string, mcpUrl: string): string {
   fs.mkdirSync(path.dirname(configPath), { recursive: true })
   const existed = fs.existsSync(configPath)
   const raw = existed ? fs.readFileSync(configPath, 'utf-8') : ''
-  if (existed) fs.copyFileSync(configPath, `${configPath}.bak-memorysql`)
+  if (existed) backupOnce(configPath)
 
   // CRLF 兼容:Windows 上按 `\n` 切分会把 `\r` 留在行尾,使条目匹配失败 →
   // 重跑产生重复条目,而上游明确拒绝同名双 server。

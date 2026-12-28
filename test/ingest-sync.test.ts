@@ -73,6 +73,24 @@ describe('ingest rename/cwd sync (content_hash gate)', () => {
     expect(hit?.rowid).toBe(get('s1').id)
   })
 
+  /**
+   * 内容没变但会话又被打开过:哈希相同的分支以前只刷新 last_message_at,
+   * ended_at 会一直停在第一次入库时的值。
+   */
+  it('内容未变但适配器报了更晚的结束时间 → 刷新 ended_at(单调,不回退)', async () => {
+    await ingest.ingestSessions([session({ externalId: 's1', startedAt: 100, endedAt: 200 })])
+    expect(get('s1').ended_at).toBe(200)
+
+    const res = await ingest.ingestSessions([session({ externalId: 's1', startedAt: 100, endedAt: 900 })])
+    expect(res).toMatchObject({ updated: 1, skipped: 0 })
+    expect(get('s1').ended_at).toBe(900)
+
+    // 更早的结束时间不会把本地拉回去;没有别的变化 → 跳过
+    const again = await ingest.ingestSessions([session({ externalId: 's1', startedAt: 100, endedAt: 300 })])
+    expect(again).toMatchObject({ updated: 0, skipped: 1 })
+    expect(get('s1').ended_at).toBe(900)
+  })
+
   it('does not clobber a user-locked local title', async () => {
     const r = await ingest.ingestSessions([session({ externalId: 's1', title: 'external' })])
     const id = r.sessionIds[0]
@@ -184,5 +202,116 @@ describe('summary cache (content_hash gate)', () => {
     // 再扫一次同样的内容:仍然只用了 2 次
     await svc.ingestSessions([untitled(grown)])
     expect(calls()).toBe(2)
+  })
+})
+
+describe('fallbackTitle (无 LLM 时的兜底标题)', () => {
+  // 走 fallbackTitle = 不带 summarizer 的基础 ingest(getSummarizer: () => null)
+  it('跳过 harness 注入的首条 user,拿真实输入当标题;全噪声回落 externalId', async () => {
+    const env = '# Environment\nYou have been invoked in the following environment: \n - Primary working directory: C:\\'
+    const imported = await ingest.ingestSessions([
+      session({
+        externalId: 'noise-first',
+        title: undefined,
+        messages: [
+          { role: 'user', content: env },
+          { role: 'assistant', content: '好的' },
+          { role: 'user', content: '帮我把语义检索默认关掉' }
+        ]
+      }),
+      session({
+        externalId: 'noise-only',
+        title: undefined,
+        messages: [
+          { role: 'user', content: env },
+          { role: 'assistant', content: 'ok' }
+        ]
+      })
+    ])
+    expect(imported.imported).toBe(2)
+    expect(get('noise-first').title).toBe('帮我把语义检索默认关掉')
+    // 全噪声 → 与旧行为一致回落 externalId,绝不把系统上下文写成标题
+    expect(get('noise-only').title).toBe('noise-only')
+  })
+})
+
+/**
+ * 铁律 3「LLM 不可用时自动降级回规则」的完整含义:
+ * 过去只覆盖「没配置」(available()=false),「配置了但调用失败」会直接落到
+ * 最粗糙的 fallbackTitle,summary 为空串,而 content_hash 不变后也不再补总结 ——
+ * 一次网络故障就永久丢掉这批会话的摘要。
+ */
+describe('LLM 摘要调用失败 → 继续尝试下一个可用 provider', () => {
+  it('首个 provider 抛错时用规则摘要器,而不是空摘要 + 首行标题', async () => {
+    const svc = createIngestService({
+      sqlite: db,
+      getSummarizer: () => ({
+        id: 'llm',
+        available: () => true,
+        summarize: async () => {
+          throw new Error('connect ECONNREFUSED')
+        }
+      }),
+      getFallbackSummarizers: () => [
+        {
+          id: 'llm',
+          available: () => true,
+          summarize: async () => {
+            throw new Error('dup')
+          }
+        },
+        {
+          id: 'rules',
+          available: () => true,
+          summarize: () => ({ title: '规则标题', summary: '目标: 演示\n结果: 完成' })
+        }
+      ],
+      onIngest: () => {}
+    })
+
+    await svc.ingestSessions([session({ externalId: 'fb-1', title: undefined })])
+    const row = get('fb-1')
+    expect(row.title).toBe('规则标题')
+    expect(row.summary).toBe('目标: 演示\n结果: 完成')
+  })
+
+  it('所有 provider 都失败才回落 fallbackTitle(行为不变)', async () => {
+    const svc = createIngestService({
+      sqlite: db,
+      getSummarizer: () => ({
+        id: 'llm',
+        available: () => true,
+        summarize: () => null
+      }),
+      getFallbackSummarizers: () => [{ id: 'rules', available: () => true, summarize: () => null }],
+      onIngest: () => {}
+    })
+
+    await svc.ingestSessions([
+      session({ externalId: 'fb-2', title: undefined, messages: [{ role: 'user', content: '首行就是标题' }] })
+    ])
+    const row = get('fb-2')
+    expect(row.title).toBe('首行就是标题')
+    expect(row.summary).toBe('')
+  })
+})
+
+describe('device_id:不再恒为 local', () => {
+  it('入库的会话与消息都带真实设备 id(同步时能区分来源)', async () => {
+    const svc = createIngestService({
+      sqlite: db,
+      getSummarizer: () => null,
+      getDeviceId: () => 'dev-test123',
+      onIngest: () => {}
+    })
+    await svc.ingestSessions([session({ externalId: 'dev-1' })])
+    const s = get('dev-1') as { id: number; device_id: string }
+    expect(s.device_id).toBe('dev-test123')
+    const msgs = db
+      .prepare(`SELECT device_id, updated_at FROM session_messages WHERE session_id = ?`)
+      .all(s.id) as Array<{ device_id: string; updated_at: number }>
+    expect(msgs.length).toBeGreaterThan(0)
+    expect(msgs.every((m) => m.device_id === 'dev-test123')).toBe(true)
+    expect(msgs.every((m) => m.updated_at > 0)).toBe(true)
   })
 })

@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Brain, Settings2, History, Sun, Moon } from 'lucide-react'
 import appIcon from './assets/icon.png'
-import type { SearchHit, SessionSummaryRow } from '../../shared/types'
+import type { MessageRow, SearchHit, SessionSummaryRow } from '../../shared/types'
+import { describeEarlyAgents } from '../../shared/agent-processes'
 import { api, type DigestLatest, type DigestStatusInfo, type Overview, type SessionDetail } from './api'
 import { edgeScrollDelta } from './drag-autoscroll'
 import { orderAgentChips } from './chips-order'
+import { describeProcess, groupTimeline, type ProcessGroup } from './message-groups'
 import MemoriesView from './MemoriesView'
 import SettingsView from './SettingsView'
 
@@ -44,12 +46,32 @@ const CAPTURE_PLUGINS: Array<{ id: string; label: string }> = [
   { id: 'capture-minimax', label: 'MiniMax Code' },
   { id: 'capture-deveco', label: 'DevEco Code' },
   { id: 'capture-mimocode', label: 'MiMo Code' },
-  { id: 'capture-copilot', label: 'Copilot CLI' }
+  { id: 'capture-copilot', label: 'Copilot CLI' },
+  { id: 'capture-antigravity', label: 'Antigravity' }
 ]
 
 function fmtTime(ts: number | null | undefined): string {
   if (!ts) return '—'
   return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false })
+}
+
+/** 单条消息卡片(对话正文与展开后的过程条目共用) */
+function MessageCard({ m }: { m: MessageRow }): ReactNode {
+  return (
+    <div className={`msg msg-${m.role}${m.system ? ' msg-system' : ''}`}>
+      <div className="msg-role">
+        {m.role === 'thinking'
+          ? '💭 思考过程'
+          : m.role === 'tool'
+            ? `🔧 ${m.toolName ?? 'tool'}`
+            : m.role === 'user' && m.system
+              ? 'user · 系统注入'
+              : m.role}
+        {m.ts ? <span className="msg-ts"> · {fmtTime(m.ts)}</span> : null}
+      </div>
+      <pre className="msg-content">{m.content}</pre>
+    </div>
+  )
 }
 
 const pad2 = (n: number): string => (n < 10 ? `0${n}` : String(n))
@@ -256,6 +278,30 @@ export default function App() {
   // 子代理会话:默认折叠在父会话下面(它们过去直接把列表挤满 —— 真机 100 条
   // zcode 里 37 条是子代理),点开才按需拉取,不占列表分页的名额
   const [expandedSubs, setExpandedSubs] = useState<Set<number>>(new Set())
+  /** 会话详情过程折叠组(思考过程 / 工具调用 / 系统注入):默认收起,按组首条消息 id 记展开态 */
+  const [expandedProcesses, setExpandedProcesses] = useState<Set<number>>(new Set())
+  // 会话详情时间线:把连续的过程消息归并成一个折叠组(真正对话内容不再被淹没)
+  const timeline = useMemo(() => (selected ? groupTimeline(selected.messages) : []), [selected])
+  const processKeys = useMemo(
+    () => timeline.filter((e): e is ProcessGroup => e.kind === 'process').map((e) => e.key),
+    [timeline]
+  )
+  const allProcessesOpen = processKeys.length > 0 && processKeys.every((k) => expandedProcesses.has(k))
+  // 切到另一个会话时收起全部过程组;同会话刷新/加载更早消息保留展开态
+  useEffect(() => {
+    setExpandedProcesses(new Set())
+  }, [selected?.session.id])
+  const toggleProcess = useCallback((key: number): void => {
+    setExpandedProcesses((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }, [])
+  const toggleAllProcesses = useCallback((): void => {
+    setExpandedProcesses(allProcessesOpen ? new Set() : new Set(processKeys))
+  }, [allProcessesOpen, processKeys])
   const [subagentRows, setSubagentRows] = useState<Record<number, SessionSummaryRow[]>>({})
   const [draggingId, setDraggingId] = useState<number | null>(null)
   const [dropLine, setDropLine] = useState<{ afterId: number; below: boolean } | null>(null)
@@ -274,6 +320,25 @@ export default function App() {
     error?: string
     progress?: { percent: number; transferred: number; total: number }
   } | null>(null)
+  /**
+   * 「有 agent 比 MemorySQL 先启动」的提示。MCP 客户端(ZCode 0.18 实测)是会话
+   * 打开时连一次、失败不重试:MemorySQL 起晚了,那些已经打开的会话里就没有
+   * memorysql 工具,而失败的连接到不了服务端 —— 只能靠 mcp-server 启动时回头查
+   * 进程表(见 shared/agent-processes.ts)。放壳横幅是因为用户不知道该去设置里找。
+   */
+  const [mcpHint, setMcpHint] = useState<string | null>(null)
+  /** 端口被占用自动顺延时的提示 —— 否则 agent 配置里的旧端口会连不上 */
+  const [mcpPortNote, setMcpPortNote] = useState<string | null>(null)
+  useEffect(() => {
+    void api
+      .mcpStatus()
+      .then((m) => {
+        setMcpHint(describeEarlyAgents(m))
+        setMcpPortNote(m.portNote ?? null)
+      })
+      .catch(() => {})
+  }, [])
+  const mcpBanner = [mcpPortNote, mcpHint].filter(Boolean).join(' · ')
   // "later" dismissal of the ready-to-install dialog, keyed by version so a
   // NEWLY downloaded version re-asks instead of staying silenced
   const [updateAskDismissed, setUpdateAskDismissed] = useState<string | null>(null)
@@ -282,6 +347,8 @@ export default function App() {
 
   // 项目滚动总结:总开关关闭时 digestInfo.enabled=false,组头不渲染任何总结 UI
   const [digestInfo, setDigestInfo] = useState<DigestStatusInfo | null>(null)
+  /** 插件未启用/加载失败时的错误(用于弹窗错误态,避免永久「加载中」) */
+  const [digestErr, setDigestErr] = useState<string | null>(null)
   const [digestCards, setDigestCards] = useState<Record<number, DigestLatest | null>>({})
   const [openDigest, setOpenDigest] = useState<Set<number>>(new Set())
   const openDigestRef = useRef<Set<number>>(new Set())
@@ -302,6 +369,17 @@ export default function App() {
   const [listLimit, setListLimit] = useState(200)
   // 首帧 sessions 恒为空数组,不加这个标记会把「加载中」渲染成「暂无会话」
   const [listLoaded, setListLoaded] = useState(false)
+  /** 列表读取失败:不能把失败渲染成「暂无会话」(用户会去反复点「立即扫描」) */
+  const [listError, setListError] = useState<string | null>(null)
+
+  // 首帧图标要与 <html data-theme> 同源:localStorage 缓存可能落后于
+  // 主进程解析出的真实值(跟随系统 + 系统在应用没运行期间换过主题)
+  useEffect(() => {
+    void api
+      .theme()
+      .then((t) => setTheme(t.effective))
+      .catch(() => {})
+  }, [])
 
   // 主进程切换主题后同步按钮图标(实际配色由 main.tsx 的桥接改 data-theme)
   useEffect(() => {
@@ -311,7 +389,9 @@ export default function App() {
     })
   }, [])
 
+  const refreshSeqRef = useRef(0)
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current
     try {
       // three independent reads — run them together instead of a serial waterfall
       const [rows, ov, hp] = await Promise.all([
@@ -319,17 +399,28 @@ export default function App() {
         api.overview(),
         api.hostPlugins().catch(() => null)
       ])
+      if (seq !== refreshSeqRef.current) return
       setSessions(rows)
       setOverview(ov)
+      setListError(null)
       if (hp) {
         const map: Record<string, boolean> = {}
         for (const p of hp.plugins) if (p.id.startsWith('capture-')) map[p.id] = p.enabled
-        setEnabledCaptures(map)
+        // 内容相同就保留旧对象引用:否则 loadCaptureStatuses 的 useCallback
+        // 每次 refresh 都变 → 挂载 effect 被拆掉重挂 → 24 个 captureStatus
+        // 被反复重拉(一次扫描可打出上千次 IPC)
+        setEnabledCaptures((prev) => {
+          const keys = Object.keys(map)
+          return keys.length === Object.keys(prev).length && keys.every((k) => prev[k] === map[k]) ? prev : map
+        })
       }
+    } catch (err) {
+      if (seq !== refreshSeqRef.current) return
+      setListError(err instanceof Error ? err.message : String(err))
     } finally {
       // even on failure stop claiming "loading" — otherwise the empty state
       // stays hidden forever
-      setListLoaded(true)
+      if (seq === refreshSeqRef.current) setListLoaded(true)
     }
   }, [filter, showArchived, listLimit])
 
@@ -377,23 +468,32 @@ export default function App() {
   }, [loadCaptureStatuses, refresh])
 
   useEffect(() => {
+    if (view !== 'sessions') return
     void api.mcpStatus().then(setMcp).catch(() => setMcp(null))
-  }, [])
+  }, [view])
 
   const refreshDigest = useCallback(async (): Promise<void> => {
     try {
       setDigestInfo(await api.digestStatus())
+      setDigestErr(null)
       // 展开中的卡片同步刷新内容(总结刚完成时能看到新产物)
-      for (const pid of openDigestRef.current) {
+      const pids = new Set(openDigestRef.current)
+      // 弹窗里选中的项目也要刷新:它不在 openDigestRef 里,过去点「立即总结」
+      // 后卡片永远停在「还没生成」(表现为「点了没反应」)
+      if (digestModalSel != null) pids.add(digestModalSel)
+      for (const pid of pids) {
         void api
           .digestLatest(pid)
           .then((d) => setDigestCards((prev) => ({ ...prev, [pid]: d })))
           .catch(() => {})
       }
-    } catch {
+    } catch (err) {
+      // 插件被禁用时 channel 根本不存在(不是 enabled=false),必须单独记错误态 ——
+      // 否则弹窗永久停在「加载中」(2026-11-23 测试报告 P2-4)
       setDigestInfo(null)
+      setDigestErr(err instanceof Error ? err.message : String(err))
     }
-  }, [])
+  }, [digestModalSel])
 
   // 总结开始/完成都会推 digest:changed —— 徽标与卡片跟着刷新
   useEffect(() => {
@@ -421,7 +521,10 @@ export default function App() {
 
   const runDigestNow = useCallback(
     (projectId: number): void => {
-      void api.digestRun(projectId).then(() => void refreshDigest())
+      void api
+        .digestRun(projectId)
+        .then(() => void refreshDigest())
+        .catch((err) => setKbMsg(`触发项目总结失败: ${String(err)}`))
     },
     [refreshDigest]
   )
@@ -442,29 +545,42 @@ export default function App() {
     return api.onUpdateStatus(show)
   }, [])
 
+  /** 会话详情请求序号:慢响应不能覆盖用户后点的会话 */
+  const openSeq = useRef(0)
   const openSession = useCallback(async (id: number) => {
-    setSelected(await api.getSession(id))
+    const seq = ++openSeq.current
+    try {
+      const detail = await api.getSession(id)
+      if (seq !== openSeq.current) return // 用户已点开别的会话,丢弃过期响应
+      setSelected(detail)
+    } catch (err) {
+      if (seq !== openSeq.current) return
+      setKbMsg(`读取会话 #${id} 失败: ${String(err)}`)
+    }
   }, [])
+
+  /** 「加载更早的消息」防重入(过去按钮在请求返回前一直可点,同一页会拼两遍) */
+  const loadingEarlier = useRef(false)
 
   // walk back one page of messages (tail-first paging keeps big sessions out
   // of the renderer until the user asks for them)
   const loadEarlier = useCallback(async () => {
-    setSelected((cur) => {
-      if (!cur || !cur.hasMore || cur.firstSeq == null) return cur
-      const sid = cur.session.id
-      void api
-        .getSession(sid, { beforeSeq: cur.firstSeq })
-        .then((prev) => {
-          setSelected((c) =>
-            c && c.session.id === sid
-              ? { ...prev, messages: [...prev.messages, ...c.messages] }
-              : c
-          )
-        })
-        .catch((err) => setKbMsg(`加载更早消息失败: ${String(err)}`))
-      return cur
-    })
-  }, [])
+    // 请求不能再放进 setSelected 的更新函数里:更新函数必须是纯函数,
+    // StrictMode 会双调用它 → 同一页消息被追加两次(P+P+M)。
+    const cur = selected
+    if (!cur || !cur.hasMore || cur.firstSeq == null || loadingEarlier.current) return
+    loadingEarlier.current = true
+    try {
+      const prev = await api.getSession(cur.session.id, { beforeSeq: cur.firstSeq })
+      setSelected((c) =>
+        c && c.session.id === cur.session.id ? { ...prev, messages: [...prev.messages, ...c.messages] } : c
+      )
+    } catch (err) {
+      setKbMsg(`加载更早消息失败: ${String(err)}`)
+    } finally {
+      loadingEarlier.current = false
+    }
+  }, [selected])
 
   // Ctrl+1..3 switch views (command-driven navigation)
   useEffect(() => {
@@ -481,7 +597,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', handler)
   }, [])
 
-  // spotlight result → open the session in the main window
+  // spotlight result → open the session or memories view in the main window
   useEffect(() => {
     const off = window.memorysql.on('push:open-session', (...args: unknown[]) => {
       const id = Number(args[0])
@@ -492,12 +608,26 @@ export default function App() {
     return off
   }, [openSession])
 
+  useEffect(() => {
+    return api.onOpenMemories(() => setView('memories'))
+  }, [])
+
+  const searchSeqRef = useRef(0)
   const runSearch = useCallback(async () => {
+    const seq = ++searchSeqRef.current
     if (!query.trim()) {
       setHits(null)
       return
     }
-    setHits(await api.search(query))
+    setView('sessions')
+    try {
+      const res = await api.search(query)
+      if (seq !== searchSeqRef.current) return
+      setHits(res)
+    } catch (err) {
+      if (seq !== searchSeqRef.current) return
+      setKbMsg(`搜索失败: ${String(err)}`)
+    }
   }, [query])
 
   const scanAll = useCallback(async () => {
@@ -767,7 +897,15 @@ export default function App() {
               重命名
             </button>
             {s.similarTo != null ? (
-              <button className="link" onClick={() => void api.setRelay(s.id, null).then(refresh)}>
+              <button
+                className="link"
+                onClick={() =>
+                  void api
+                    .setRelay(s.id, null)
+                    .then(refresh)
+                    .catch((err) => setKbMsg(`取消续接失败: ${String(err)}`))
+                }
+              >
                 取消续接
               </button>
             ) : (
@@ -778,7 +916,15 @@ export default function App() {
                 设为续接
               </button>
             )}
-            <button className="link" onClick={() => void api.archiveSession(s.id, s.archived !== 1).then(refresh)}>
+            <button
+              className="link"
+              onClick={() =>
+                void api
+                  .archiveSession(s.id, s.archived !== 1)
+                  .then(refresh)
+                  .catch((err) => setKbMsg(`${s.archived === 1 ? '取消归档' : '归档'}失败: ${String(err)}`))
+              }
+            >
               {s.archived === 1 ? '取消归档' : '归档'}
             </button>
           </span>
@@ -831,6 +977,7 @@ export default function App() {
           onKeyDown={(e) => {
             if (e.key === 'Enter') void runSearch()
             if (e.key === 'Escape') {
+              searchSeqRef.current++
               setQuery('')
               setHits(null)
             }
@@ -843,6 +990,7 @@ export default function App() {
           <button
             className="btn btn-ghost"
             onClick={() => {
+              searchSeqRef.current++
               setHits(null)
               setQuery('')
             }}
@@ -888,7 +1036,11 @@ export default function App() {
           className="btn btn-ghost theme-toggle"
           title={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'}
           aria-label={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'}
-          onClick={() => void api.setTheme(theme === 'light' ? 'dark' : 'light')}
+          onClick={() =>
+            void api
+              .setTheme(theme === 'light' ? 'dark' : 'light')
+              .catch((e) => console.warn('[theme] setTheme failed:', e))
+          }
         >
           {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
         </button>
@@ -917,7 +1069,12 @@ export default function App() {
             <button
               className="btn btn-accent btn-small"
               style={{ marginLeft: 10 }}
-              onClick={() => void api.updateInstallNow()}
+              onClick={() =>
+                void api.updateInstallNow().catch((e) => {
+                  setUpBanner((b) => (b ? { ...b, error: `安装失败: ${String(e)}` } : b))
+                  setKbMsg(`安装更新失败: ${String(e)}`)
+                })
+              }
             >
               立即重启安装
             </button>
@@ -951,6 +1108,24 @@ export default function App() {
         </div>
       )}
 
+      {mcpBanner && (
+        <div className="update-banner mcp-early-banner" role="status">
+          <span className="mcp-early-text">{mcpBanner}</span>
+          <button className="btn btn-small" style={{ marginLeft: 10 }} onClick={() => setView('settings')}>
+            查看
+          </button>
+          <button
+            className="btn btn-ghost btn-small"
+            onClick={() => {
+              setMcpHint(null)
+              setMcpPortNote(null)
+            }}
+          >
+            知道了
+          </button>
+        </div>
+      )}
+
       <div className="body">
         {view === 'sessions' && (
         <aside className="sidebar">
@@ -961,22 +1136,30 @@ export default function App() {
                 agent 默认开启,0 条 = 本机未装/未用到,不是故障) */}
             {(() => {
               const counts = new Map((overview?.byAgent ?? []).map((x) => [x.agent_type, x.sessions]))
+              const enabledAgents = CAPTURE_PLUGINS.filter(({ id }) => enabledCaptures[id] !== false).map(({ id }) =>
+                id.replace('capture-', '')
+              )
+              const known = new Set(enabledAgents)
+              for (const x of overview?.byAgent ?? []) {
+                if (x.sessions > 0 && !known.has(x.agent_type)) {
+                  known.add(x.agent_type)
+                  enabledAgents.push(x.agent_type)
+                }
+              }
               // 「显示取决于检测到了多少」:数量降序;未检测到(0 条)的 agent 不占位
-              const chips = orderAgentChips(
-                CAPTURE_PLUGINS.filter(({ id }) => enabledCaptures[id] !== false).map(({ id }) => id.replace('capture-', '')),
-                counts
-              ).filter((c) => c.count > 0)
+              const chips = orderAgentChips(enabledAgents, counts).filter((c) => c.count > 0)
               return ['all', ...chips.map((c) => c.agent)].map((a) => {
                 const count = a === 'all'
                   ? overview?.byAgent.reduce((n, x) => n + x.sessions, 0) ?? 0
                   : counts.get(a) ?? 0
+                const label = a === 'all' ? '全部' : a === 'imported' ? '导入' : a
                 return (
                   <button
                     key={a}
                     className={`side-item ${filter === a ? 'active' : ''}`}
                     onClick={() => setFilter(a)}
                   >
-                    {a === 'all' ? '全部' : a}
+                    {label}
                     <span className="count">{count}</span>
                   </button>
                 )
@@ -998,7 +1181,11 @@ export default function App() {
                   const n = counts.get(id.replace('capture-', '')) ?? 0
                   return (
                     <div key={id} className={`capture-status ${n === 0 ? 'dim' : ''}`}>
-                      <span className={`dot ${statuses[id]?.startsWith('错误') ? 'err' : 'ok'}`} />
+                      <span
+                        className={`dot ${
+                          statuses[id]?.startsWith('错误') || statuses[id] === '不可用' ? 'err' : 'ok'
+                        }`}
+                      />
                       <div>
                         <div className="capture-name">{label}</div>
                         <div className="capture-detail">{statuses[id] ?? '…'}</div>
@@ -1018,12 +1205,20 @@ export default function App() {
                 className="btn btn-small"
                 onClick={() => {
                   void api.exportArchive().then(
-                    (r) => {
-                      setKbMsg(`已导出 ${(r.bytes / 1024 / 1024).toFixed(1)} MB,已打开备份文件夹`)
-                      void api
-                        .paths()
-                        .then((pp) => api.openPath(pp.backupsDir))
-                        .catch(() => {})
+                    async (r) => {
+                      let opened = false
+                      try {
+                        const pp = await api.paths()
+                        await api.openPath(pp.backupsDir)
+                        opened = true
+                      } catch {
+                        /* 自定义备份目录在 dataDir 之外或打开失败时仍展示落盘路径 */
+                      }
+                      setKbMsg(
+                        `已导出 ${(r.bytes / 1024 / 1024).toFixed(1)} MB → ${r.path}(整库备份含会话/记忆明文,API key 已打码)${
+                          opened ? ' · 已打开备份文件夹' : ''
+                        }`
+                      )
                     },
                     (e) => setKbMsg(`导出失败: ${String(e)}`)
                   )
@@ -1069,7 +1264,15 @@ export default function App() {
                     key={`${h.kind}-${h.id}`}
                     className="hit"
                     data-agent={h.agentType ?? undefined}
-                    onClick={() => h.sessionId && void openSession(h.sessionId)}
+                    onClick={() => {
+                      if (h.kind === 'memory') {
+                        searchSeqRef.current++
+                        setHits(null)
+                        setView('memories')
+                      } else if (h.sessionId) {
+                        void openSession(h.sessionId)
+                      }
+                    }}
                   >
                     <div className="hit-head">
                       <AgentBadge type={h.agentType ?? '?'} />
@@ -1108,12 +1311,16 @@ export default function App() {
                     if (bucket) bucket.push(s)
                     else groups.set(key, [s])
                   }
-                  // 每组的最新开始时间只算一次。原来是 sort 比较器里对每组
-                  // 重新 Math.max(...map()) —— 分组多+行多时是 O(组×行) 的重复扫描
+                  // 每组的最新活动时间只算一次(按最后消息排:还在聊的会话/项目浮顶,
+                  // 不再按 started_at 让老会话压住今天活跃的)。原来是 sort 比较器里
+                  // 对每组重新 Math.max(...map()) —— 分组多+行多时是 O(组×行) 的重复扫描
                   const newestAt = new Map<string, number>()
                   for (const [k, list] of groups) {
                     let m = 0
-                    for (const r of list) if ((r.startedAt ?? 0) > m) m = r.startedAt ?? 0
+                    for (const r of list) {
+                      const t = r.lastMessageAt ?? r.startedAt ?? 0
+                      if (t > m) m = t
+                    }
                     newestAt.set(k, m)
                   }
                   const keys = [...groups.keys()].sort((x, y) => {
@@ -1133,7 +1340,9 @@ export default function App() {
                         children.set(r.similarTo, arr)
                       } else origins.push(r)
                     }
-                    const effKey = (r: SessionSummaryRow): number => r.sortKey ?? r.startedAt ?? 0
+                    // 手动拖动的 sortKey 优先;否则按最后消息排(与列表口径一致)
+                    const effKey = (r: SessionSummaryRow): number =>
+                      r.sortKey ?? r.lastMessageAt ?? r.startedAt ?? 0
                     const byTime = (x: SessionSummaryRow, y: SessionSummaryRow): number =>
                       effKey(y) - effKey(x)
                     origins.sort(byTime)
@@ -1154,8 +1363,11 @@ export default function App() {
                         const stack = [...kids]
                         while (stack.length) {
                           const c = stack.shift()!
+                          if (seen.has(c.id)) continue
                           seen.add(c.id)
-                          for (const g of children.get(c.id) ?? []) stack.push(g)
+                          for (const g of children.get(c.id) ?? []) {
+                            if (!seen.has(g.id)) stack.push(g)
+                          }
                         }
                         return
                       }
@@ -1200,7 +1412,7 @@ export default function App() {
                           e.depth,
                           {
                             ordered: entries.filter((x) => x.kind === 'row').map((x) => x.r),
-                            projectId: rows[0]?.projectId ?? -1,
+                            projectId: rows[0]?.projectId ?? null,
                             stagger: staggerIdx++
                           },
                           draggingId,
@@ -1232,7 +1444,7 @@ export default function App() {
                                 e.depth + 1,
                                 {
                                   ordered: entries.filter((x) => x.kind === 'row').map((x) => x.r),
-                                  projectId: rows[0]?.projectId ?? -1,
+                                  projectId: rows[0]?.projectId ?? null,
                                   stagger: 0
                                 },
                                 draggingId,
@@ -1382,7 +1594,10 @@ export default function App() {
                   </div>
                 )}
                 {!listLoaded && <div className="empty">正在加载会话…</div>}
-                {listLoaded && sessions.length === 0 && (
+                {listLoaded && listError && (
+                  <div className="empty">会话列表读取失败:{listError}</div>
+                )}
+                {listLoaded && !listError && sessions.length === 0 && (
                   <div className="empty">暂无会话 — 点击右上角「立即扫描」导入 agent 会话</div>
                 )}
               </div>
@@ -1407,7 +1622,12 @@ export default function App() {
                     <button
                       className="sess-id copyable"
                       title="复制会话 id(agent 可用 memory_get_session 读取)"
-                      onClick={() => void navigator.clipboard.writeText(String(selected.session.id)).then(() => setKbMsg(`已复制会话 id: ${selected.session.id}`))}
+                      onClick={() =>
+                        void navigator.clipboard
+                          .writeText(String(selected.session.id))
+                          .then(() => setKbMsg(`已复制会话 id: ${selected.session.id}`))
+                          .catch((err) => setKbMsg(`复制失败: ${String(err)}`))
+                      }
                     >
                       #{selected.session.id} ⧉
                     </button>
@@ -1421,13 +1641,25 @@ export default function App() {
                     <button
                       className="btn btn-small"
                       onClick={() =>
-                        void api.exportSession(selected.session.id).then((r) => {
-                          if (r.saved) setKbMsg(`已导出(脱敏 ${r.redactions ?? 0} 处): ${r.filePath}`)
-                        })
+                        void api
+                          .exportSession(selected.session.id)
+                          .then((r) => {
+                            if (r.saved) setKbMsg(`已导出(脱敏 ${r.redactions ?? 0} 处): ${r.filePath}`)
+                          })
+                          .catch((err) => setKbMsg(`导出会话失败: ${String(err)}`))
                       }
                     >
                       导出 MD(脱敏)
                     </button>
+                    {processKeys.length > 0 && (
+                      <button
+                        className="btn btn-small"
+                        title="过程 = 模型思考过程 + 工具调用 + 系统注入,默认折叠;点这里一次展开/收起全部"
+                        onClick={toggleAllProcesses}
+                      >
+                        {allProcessesOpen ? '收起全部过程' : `展开全部过程(${processKeys.length})`}
+                      </button>
+                    )}
                   </div>
                   {selected.session.summary && (
                     <pre className="detail-summary">{selected.session.summary}</pre>
@@ -1439,15 +1671,36 @@ export default function App() {
                       加载更早的消息(已显示 {selected.messages.length} / {selected.total})
                     </button>
                   )}
-                  {selected.messages.map((m) => (
-                    <div key={m.id} className={`msg msg-${m.role}`}>
-                      <div className="msg-role">
-                        {m.role === 'tool' ? `🔧 ${m.toolName ?? 'tool'}` : m.role}
-                        {m.ts ? <span className="msg-ts"> · {fmtTime(m.ts)}</span> : null}
+                  {timeline.map((entry) => {
+                    if (entry.kind === 'message') return <MessageCard key={entry.msg.id} m={entry.msg} />
+                    const open = expandedProcesses.has(entry.key)
+                    const tsRange =
+                      entry.firstTs != null
+                        ? `${fmtTime(entry.firstTs)}${entry.lastTs != null && entry.lastTs !== entry.firstTs ? ` ~ ${fmtTime(entry.lastTs)}` : ''}`
+                        : null
+                    return (
+                      <div key={`p-${entry.key}`} className={`process-group${open ? ' open' : ''}`}>
+                        <button
+                          className="process-head"
+                          aria-expanded={open}
+                          title="模型思考过程、工具调用与系统注入默认折叠,点击展开查看原内容"
+                          onClick={() => toggleProcess(entry.key)}
+                        >
+                          <span className="process-caret">{open ? '▾' : '▸'}</span>
+                          <span className="process-title">{describeProcess(entry)}</span>
+                          {tsRange && <span className="process-ts">{tsRange}</span>}
+                          <span className="process-hint">{open ? '收起' : '展开'}</span>
+                        </button>
+                        {open && (
+                          <div className="process-body">
+                            {entry.items.map((m) => (
+                              <MessageCard key={m.id} m={m} />
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      <pre className="msg-content">{m.content}</pre>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               </>
             ) : (
@@ -1468,7 +1721,16 @@ export default function App() {
                 <button className="btn btn-small" onClick={() => setUpdateAskDismissed(upBanner.version ?? '')}>
                   稍后手动重启
                 </button>
-                <button className="btn btn-accent btn-small" onClick={() => void api.updateInstallNow()}>
+                <button
+                  className="btn btn-accent btn-small"
+                  onClick={() =>
+                    void api.updateInstallNow().catch((e) => {
+                      setUpdateAskDismissed(upBanner.version ?? '')
+                      setUpBanner((b) => (b ? { ...b, error: `安装失败: ${String(e)}` } : b))
+                      setKbMsg(`安装更新失败: ${String(e)}`)
+                    })
+                  }
+                >
                   立即重启安装
                 </button>
               </div>
@@ -1479,7 +1741,11 @@ export default function App() {
           <div className="modal-overlay" onClick={() => setDigestModal(false)}>
             <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
               <div className="modal-title">项目总结 · 各项目滚动摘要</div>
-              {digestInfo == null ? (
+              {digestErr ? (
+                <p className="hint">
+                  项目总结插件未启用或加载失败 —— 在 设置 → 插件 中开启「项目总结」后重启应用。({digestErr})
+                </p>
+              ) : digestInfo == null ? (
                 <p className="hint">加载中…</p>
               ) : !digestInfo.enabled ? (
                 <p className="hint">
@@ -1596,12 +1862,15 @@ export default function App() {
             <div className="modal" onClick={(e) => e.stopPropagation()}>
               <div className="modal-title">把会话 #{relayPick.id} 设为哪条会话的续接?</div>
               <div className="modal-list">
-                {sessions
-                  .filter(
+                {(() => {
+                  const candidates = sessions.filter(
                     (r) =>
                       r.id !== relayPick.id && (r.project ?? '(未分配项目)') === relayPick.project
                   )
-                  .map((r) => (
+                  if (candidates.length === 0) {
+                    return <p className="hint">该项目下暂无其他可选会话</p>
+                  }
+                  return candidates.map((r) => (
                     <button
                       key={r.id}
                       className="modal-item"
@@ -1615,8 +1884,8 @@ export default function App() {
                           .catch((err) => setKbMsg(`设置失败: ${String(err)}`))
                       }}
                     >
-                      <span className="sess-id">#{r.id}</span> {r.title ?? '(无标题)'}
                       <span className="sess-id">#{r.id}</span>
+                      <span className="session-title">{r.title ?? '(无标题)'}</span>
                       <span className="session-times">
                         <span className="session-time">
                           <span className="session-time-key">开始</span>
@@ -1631,7 +1900,8 @@ export default function App() {
                         </span>
                       </span>
                     </button>
-                  ))}
+                  ))
+                })()}
               </div>
               <button className="btn btn-small" onClick={() => setRelayPick(null)}>
                 取消

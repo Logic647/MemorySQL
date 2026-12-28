@@ -17,6 +17,8 @@ interface RolloutLine {
     type?: string
     role?: string
     content?: Array<{ type?: string; text?: string }>
+    /** response_item type=reasoning:思考摘要/正文(两者可能只出现其一) */
+    summary?: Array<{ type?: string; text?: string }>
     session_id?: string
     id?: string
     cwd?: string
@@ -75,6 +77,10 @@ export function parseCodexRollout(filePath: string, text: string): RawSession | 
           if (text2.trim()) {
             messages.push({ role: p.role === 'user' ? 'user' : 'assistant', content: text2, ts })
           }
+        } else if (p.type === 'reasoning') {
+          // 模型思考过程(加密的 encrypted_content 不可读,只取可读的 summary/content)
+          const think = contentText(p.summary) || contentText(p.content)
+          if (think.trim()) messages.push({ role: 'thinking', content: think, ts })
         } else if (p.type === 'function_call' && typeof p.name === 'string') {
           messages.push({
             role: 'tool',

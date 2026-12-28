@@ -15,7 +15,7 @@
 | **NAS 黑盒校准后新增** | 1 | **GitHub Copilot CLI**(2026-11-10 NAS 真机登录跑通,events.jsonl 格式已定) |
 | **黑盒队列(格式已定位,待装机校准)** | 5 | Devin / Command Code / Snow CLI / fx / AtomCode |
 | **黑盒队列(存储未定位)** | 5 | Muse Code / QwenPaw / OpenHanako / Empryo / Mister Morph |
-| **不可行/不值得** | — | Antigravity 桌面版(正文加密)、Copilot 云端同步部分、Devin 云端会话主体、各桌面壳(Cindy/Lody/AionUi/Cherry Studio/Alma/Raft 等,内嵌引擎的会话已被上游捕获) |
+| **不可行/不值得** | — | ~~Antigravity 桌面版~~(2026-12-20 复测:2.x 已明文落盘 `transcript_full.jsonl`,已完成适配)、Copilot 云端同步部分、Devin 云端会话主体、各桌面壳(Cindy/Lody/AionUi/Cherry Studio/Alma/Raft 等,内嵌引擎的会话已被上游捕获) |
 
 ## 二、本轮新增的 10 家(实现细节)
 
@@ -55,7 +55,7 @@
 
 ### 不可行/不做
 
-- **Antigravity 桌面版**:消息正文静态加密(magpie 实测),只能读到 usage;CLI 版(agy,`~/.gemini/antigravity-cli/brain/<id>/` + conversation_summaries.db)可捕获,待用户需求再排。
+- ~~**Antigravity 桌面版**:消息正文静态加密(magpie 实测),只能读到 usage;CLI 版(agy,`~/.gemini/antigravity-cli/brain/<id>/` + conversation_summaries.db)可捕获,待用户需求再排。~~ **已于 2026-12-20 完成适配(`capture-antigravity`)**:Antigravity 2.x 桌面 App 与 CLI 均在 `brain/<id>/.system_generated/logs/transcript_full.jsonl` 明文落盘并配 `conversation_summaries.db`,已统一捕获并接通 Streamable HTTP MCP。
 - **Devin 云端会话 / Copilot 云端同步**:会话主体在云端。
 - **桌面壳类**(Cindy/Lody/AionUi/Cherry Studio/Alma/Raft/PI-Desktop/Kimi Code Desktop…):内嵌引擎写的会话已被对应上游适配器捕获,壳本身不加第二个入口(Alma 的 SQLite 若用户有需求再评估)。
 - **VS Code Chat / JetBrains Air / Zed**:IDE 内置会话存储复杂(state.vscdb/全局存储),未列入队列。

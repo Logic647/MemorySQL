@@ -35,6 +35,8 @@ export default createCapturePlugin({
   id: 'capture-cline',
   name: 'Capture: Cline CLI',
   agentType: 'cline',
+  // 2026-12-26 起解析器捕获思考过程(role:thinking);升版让已入库的旧会话重读补齐
+  parserVersion: 2,
   defaultRoot: CLINE_SESSIONS,
   collect: (root) => collectCline(root),
   watch: {

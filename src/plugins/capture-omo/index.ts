@@ -48,6 +48,8 @@ export default createCapturePlugin({
   id: 'capture-omo',
   name: 'Capture: OmO',
   agentType: 'omo',
+  // 2026-12-26 起解析器捕获思考过程(role:thinking);升版让已入库的旧会话重读补齐
+  parserVersion: 2,
   defaultRoot: omoAgentDirs()[0],
   collect: (root) => collectOmo(root),
   sourceExists: (root) => omoRoots(root).some((d) => fs.existsSync(path.join(d, 'sessions'))),

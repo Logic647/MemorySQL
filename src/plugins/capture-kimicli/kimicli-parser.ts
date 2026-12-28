@@ -7,7 +7,7 @@ import type { RawMessage, RawSession } from '../../shared/types'
  *   ~/.kimi/sessions/<md5(workdir)>/<uuid>/context.jsonl   (current)
  *   ~/.kimi/sessions/<md5(workdir)>/<uuid>.jsonl           (legacy, auto-migrated)
  * Each context line is a kosong Message (Pydantic): { role, content, tool_calls? }.
- * content is a string or a list of parts — TextPart{text}, ThinkPart (skip),
+ * content is a string or a list of parts — TextPart{text}, ThinkPart(→ role:'thinking',界面折叠),
  * ToolCall{id,name,arguments}. Roles starting with "_" are metadata records.
  * A sibling state.json carries { custom_title, archived, ... }.
  * context.jsonl has no per-record timestamps — file mtime is the session's
@@ -56,17 +56,26 @@ export function parseKimiContext(text: string): RawMessage[] {
     if (!role || role.startsWith('_') || (role !== 'user' && role !== 'assistant')) continue
 
     let text = ''
+    const thinkings: string[] = []
     if (isTexty(entry.content)) {
       text = entry.content
     } else if (Array.isArray(entry.content)) {
       const texts: string[] = []
       for (const part of entry.content as KimiPart[]) {
         if (!part || typeof part !== 'object') continue
-        if (isTexty(part.text)) texts.push(part.text)
-        // thinking/thought parts and tool-call parts carry no turn text here
+        // kosong ThinkPart: { thinking: '...' }(也有 { thought: '...' } 的早期形态)
+        if (isTexty(part.thinking)) {
+          thinkings.push(part.thinking)
+        } else if (isTexty(part.thought)) {
+          thinkings.push(part.thought)
+        } else if (isTexty(part.text)) {
+          texts.push(part.text)
+        }
+        // tool-call parts carry no turn text here
       }
       text = texts.join('')
     }
+    for (const tk of thinkings) messages.push({ role: 'thinking', content: tk })
     if (text.trim()) messages.push({ role, content: text })
 
     // OpenAI-style tool calls (assistant asking for tools)

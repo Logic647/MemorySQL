@@ -1,5 +1,5 @@
 import type { RawMessage, RawSession } from '../../shared/types'
-import { openForeignDb } from '../../main/core/sqlite-ro.ts'
+import { ForeignDbOpenError, openForeignDb } from '../../main/core/sqlite-ro.ts'
 
 /**
  * Goose (Block → aaif-goose/goose,Rust)会话库。2026-11 源码核对
@@ -92,7 +92,9 @@ function contentToRaw(json: string, role: 'user' | 'assistant', ts: number | und
     if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
       text += (text ? '\n' : '') + b.text
     } else if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
-      // 思考内容并入正文前的独立消息会打断时间线 —— 丢弃,与其他适配器口径一致
+      // 思考过程:入库为 thinking(界面折叠;agent 读侧/摘要/FTS 跳过)
+      flush()
+      out.push({ role: 'thinking', content: b.thinking, ts })
     } else if (b.type === 'toolRequest') {
       const call = b.toolCall?.value
       if (call?.name) {
@@ -129,8 +131,9 @@ export function parseGooseSessions(dbPath: string, since?: number): RawSession[]
   let cleanup: () => void
   try {
     ;({ db, cleanup } = openForeignDb(dbPath))
-  } catch {
-    return []
+  } catch (err) {
+    if (err instanceof ForeignDbOpenError && err.reason === 'missing') return []
+    throw err
   }
   try {
     const tables = new Set(
@@ -165,7 +168,7 @@ export function parseGooseSessions(dbPath: string, since?: number): RawSession[]
         updated_at: string | null
       }>
       const keep = new Set(
-        stamps.filter((r) => (secondsOf(r.updated_at) ?? 0) > sinceSec).map((r) => r.id)
+        stamps.filter((r) => (secondsOf(r.updated_at) ?? 0) >= sinceSec).map((r) => r.id)
       )
       sessions = []
       const full = db.prepare(`SELECT ${select} FROM sessions WHERE id = ?`)
@@ -175,7 +178,7 @@ export function parseGooseSessions(dbPath: string, since?: number): RawSession[]
     }
 
     const msgStmt = db.prepare(
-      'SELECT role, content_json, created_timestamp FROM messages WHERE session_id = ? ORDER BY created_timestamp, id'
+      'SELECT role, content_json, created_timestamp FROM messages WHERE session_id = ? ORDER BY created_timestamp, rowid'
     )
 
     const out: RawSession[] = []

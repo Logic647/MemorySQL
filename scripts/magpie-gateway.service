@@ -1,0 +1,31 @@
+# magpie gateway 常驻单元(NAS 无桌面,用 headless 的 web --gateway 模式)
+#
+# 为什么需要:NAS 上 11 家 CLI 的模型都指向 magpie 网关 127.0.0.1:3425,
+# 探针跑「最小会话」时全靠它。此前是手工 setsid 起的进程,NAS 一重启就没了 →
+# 所有会话失败(报 "Cannot connect to API"),而探针只能笼统提示「可能登录过期」。
+#
+# 安装(在 NAS 上):
+#   ln -sf "$HOME/下载/magpie-linux-amd64" "$HOME/.local/bin/magpie"   # 路径含中文,先做稳定软链
+#   sudo install -m 644 scripts/magpie-gateway.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now magpie-gateway
+#   ss -ltnp | grep -E '3425|3426'
+#
+# ⚠ 两个端口**必须错开**(2026-12-09 实测):web 页面与 gateway 抢同一端口时,
+# magpie 的插件宿主会对自己狂连,一分钟内堆出 28,232 个 TIME_WAIT(正好等于本机
+# 临时端口总数 32768–60999),之后所有出站连接报 `cannot assign requested address`。
+# 因此页面用 3426、gateway 保持默认 3425。
+[Unit]
+Description=magpie gateway (headless, serves agent model routing for NAS probes)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=logic
+Environment=HOME=/home/logic
+ExecStart=/home/logic/.local/bin/magpie web --gateway --no-open --addr 127.0.0.1:3426
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

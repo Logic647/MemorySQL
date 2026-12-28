@@ -31,6 +31,8 @@ export default createCapturePlugin({
   id: 'capture-goose',
   name: 'Capture: Goose',
   agentType: 'goose',
+  // 2026-12-26 起解析器捕获思考过程(role:thinking);升版让已入库的旧会话重读补齐
+  parserVersion: 2,
   defaultRoot: defaultRoot(),
   collect: (root) => collectGoose(root),
   collectSince: (root, sinceMs) => {
@@ -41,8 +43,8 @@ export default createCapturePlugin({
   },
   sourceExists: (root) => fs.existsSync(path.join(sessionsDirOf(root), 'sessions.db')),
   watch: {
-    // SQLite store — any change (db/wal/shm) triggers a watermark rescan
-    match: /sessions\.db(-wal|-shm)?$/i,
+    // SQLite store — exclude -shm (churns on read-only queries)
+    match: /sessions\.db(-wal)?$/i,
     rescan: true
   }
 })

@@ -15,13 +15,19 @@ const UA = 'memorysql-upstream-watch'
 const TIMEOUT_MS = 15000
 
 export async function httpJson(url, opts = {}) {
+  let isGithubApi = false
+  try {
+    isGithubApi = new URL(url).hostname === 'api.github.com'
+  } catch {
+    isGithubApi = false
+  }
   const headers = {
     'User-Agent': UA,
-    Accept: 'application/vnd.github+json',
+    Accept: isGithubApi ? 'application/vnd.github+json' : 'application/json',
     ...(opts.headers ?? {})
   }
-  // GitHub 匿名限流 60/h,带 token 5000/h —— 有就用
-  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`
+  // GitHub 匿名限流 60/h,带 token 5000/h —— 只发给 api.github.com,绝不泄给 registry.npmjs.org 等外部源
+  if (isGithubApi && process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`
 
   let lastErr
   for (let attempt = 0; attempt < 3; attempt++) {

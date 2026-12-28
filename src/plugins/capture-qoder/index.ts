@@ -70,6 +70,8 @@ export default createCapturePlugin({
   id: 'capture-qoder',
   name: 'Capture: Qoder CLI',
   agentType: 'qoder',
+  // 2026-12-26 起解析器捕获思考过程(role:thinking);升版让已入库的旧会话重读补齐
+  parserVersion: 2,
   defaultRoot: globalRoot,
   collect: (root): RawSession[] => {
     const sessions: RawSession[] = []

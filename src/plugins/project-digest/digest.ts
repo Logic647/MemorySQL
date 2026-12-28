@@ -409,7 +409,8 @@ export function buildRulesDigest(
   projectName: string,
   sessions: DigestSessionInput[],
   prev: PrevDigest | null,
-  pendingProgress: string[]
+  pendingProgress: string[],
+  reason: 'unconfigured' | 'fallback' = 'unconfigured'
 ): DigestResult {
   const recentLines: string[] = []
   const perSession: DigestSessionNote[] = []
@@ -429,9 +430,13 @@ export function buildRulesDigest(
       }
     }
   }
+  const reasonNote =
+    reason === 'fallback'
+      ? 'LLM 调用失败或截断,本次降级为规则摘要'
+      : 'LLM 引擎未配置,未生成项目总览'
   const summary = prev?.summary?.trim()
     ? prev.summary
-    : `项目「${projectName}」的规则总结(LLM 引擎未配置,未生成项目总览;以下为最近进展与会话清单)。`
+    : `项目「${projectName}」的规则总结(${reasonNote};以下为最近进展与会话清单)。`
   const todos: DigestTodo[] = [
     ...(prev?.todos.filter((t) => t.status === 'open') ?? []),
     ...pendingProgress.map((c) => ({ content: clip(c, 200) ?? '', status: 'open' as const }))

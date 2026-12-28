@@ -1,4 +1,5 @@
 import type { MemorySqlApi } from '../../preload/index'
+import type { EarlyAgent } from '../../shared/agent-processes'
 import type {
   CaptureStatus,
   MessageRow,
@@ -73,6 +74,62 @@ export interface DigestLatest {
   periodStart: number | null
   periodEnd: number | null
   sessionsCovered: number
+  createdAt: number
+}
+
+// memory-core / core-schema 分层记忆与工作台交接卡
+export type MemoryTier = 'core' | 'recall'
+
+export interface MemoryRow {
+  id: number
+  kind: string
+  content: string
+  source: string | null
+  status: string
+  agentType: string | null
+  tags?: string | null
+  projectId: number | null
+  projectName: string | null
+  scope: 'global' | 'project'
+  locked: number
+  tier: MemoryTier
+  topicKey: string | null
+  supersededBy: number | null
+  sourceSessionId: number | null
+  curationBatchId: number | null
+  memoryUid: string | null
+  accessCount: number
+  lastAccessAt: number | null
+  updated_at: number
+}
+
+export interface HandoffRow {
+  id: number
+  handoffUid: string
+  projectId: number | null
+  projectName: string | null
+  projectHint: string | null
+  done: string
+  nextSteps: string | null
+  blockers: string | null
+  touchedFiles: string | null
+  agentType: string | null
+  source: string | null
+  sourceSessionId: number | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CurationBatchRow {
+  id: number
+  scope: 'global' | 'project'
+  projectId: number | null
+  projectName: string | null
+  model: string | null
+  added: number
+  updated: number
+  archived: number
+  revertedAt: number | null
   createdAt: number
 }
 
@@ -164,21 +221,37 @@ export const api = {
   overview: (): Promise<Overview> =>
     window.memorysql.invoke('core-schema:stats:overview') as Promise<Overview>,
   memories: (opts?: {
+    limit?: number
     offset?: number
     scope?: 'global' | 'project'
     projectId?: number
     kind?: string
     status?: string
-  }): Promise<Array<Record<string, unknown>>> =>
-    window.memorysql.invoke('core-schema:memories:list', opts ?? {}) as Promise<
-      Array<Record<string, unknown>>
-    >,
+    tier?: MemoryTier
+    includeArchived?: boolean
+  }): Promise<MemoryRow[]> =>
+    window.memorysql.invoke('core-schema:memories:list', opts ?? {}) as Promise<MemoryRow[]>,
   memoriesProjects: (): Promise<Array<{ id: number; name: string; count: number }>> =>
     window.memorysql.invoke('core-schema:memories:projects') as Promise<
       Array<{ id: number; name: string; count: number }>
     >,
+  handoffsList: (opts?: { projectId?: number | null; limit?: number }): Promise<HandoffRow[]> =>
+    window.memorysql.invoke('core-schema:handoffs:list', opts ?? {}) as Promise<HandoffRow[]>,
+  handoffsSave: (input: {
+    id?: number
+    projectId?: number | null
+    done: string
+    nextSteps?: string | null
+    blockers?: string | null
+    touchedFiles?: string[] | null
+  }): Promise<{ id: number; handoffUid?: string }> =>
+    window.memorysql.invoke('core-schema:handoffs:save', input) as Promise<{ id: number; handoffUid?: string }>,
+  handoffsDelete: (id: number): Promise<{ ok: boolean }> =>
+    window.memorysql.invoke('core-schema:handoffs:delete', { id }) as Promise<{ ok: boolean }>,
   memoriesSetLocked: (id: number, locked: boolean): Promise<{ ok: boolean }> =>
     window.memorysql.invoke('memory-core:setLocked', { id, locked }) as Promise<{ ok: boolean }>,
+  memoriesSetTier: (id: number, tier: MemoryTier): Promise<{ ok: boolean }> =>
+    window.memorysql.invoke('memory-core:setTier', { id, tier }) as Promise<{ ok: boolean }>,
   // memory-curator(从项目总结自动整理全局/项目记忆)
   curatorStatus: (): Promise<CuratorStatusInfo> =>
     window.memorysql.invoke('memory-curator:status') as Promise<CuratorStatusInfo>,
@@ -191,6 +264,14 @@ export const api = {
     window.memorysql.invoke('memory-curator:runAll') as Promise<{ ok: boolean; queued?: number }>,
   curatorRunGlobal: (): Promise<{ ok: boolean; queued?: boolean }> =>
     window.memorysql.invoke('memory-curator:runGlobal') as Promise<{ ok: boolean; queued?: boolean }>,
+  curatorBatches: (opts?: { projectId?: number | null; limit?: number }): Promise<CurationBatchRow[]> =>
+    window.memorysql.invoke('memory-curator:batches', opts ?? {}) as Promise<CurationBatchRow[]>,
+  curatorUndoBatch: (batchId: number): Promise<{ ok: boolean; restored: number; message: string }> =>
+    window.memorysql.invoke('memory-curator:undoBatch', { batchId }) as Promise<{
+      ok: boolean
+      restored: number
+      message: string
+    }>,
   captureStatus: (pluginId: string): Promise<CaptureStatus> =>
     window.memorysql.invoke(`${pluginId}:status`) as Promise<CaptureStatus>,
   scanNow: (pluginId: string): Promise<CaptureStatus> =>
@@ -221,6 +302,7 @@ export const api = {
       cb((args[0] ?? {}) as { projectId: number })
     }),
   onSessionsChanged: (cb: () => void): (() => void) => window.memorysql.on('push:sessions:changed', cb),
+  onOpenMemories: (cb: () => void): (() => void) => window.memorysql.on('push:open-memories', cb),
   // core-launcher (开机自启动)
   launcherGet: (): Promise<{ supported: boolean; openAtLogin: boolean; launchHidden: boolean }> =>
     window.memorysql.invoke('core-launcher:get') as Promise<{
@@ -247,7 +329,17 @@ export const api = {
   importArchive: (): Promise<{ relaunched: boolean; reason?: string }> =>
     window.memorysql.invoke('sync-archive:import') as Promise<{ relaunched: boolean; reason?: string }>,
   // mcp-server
-  mcpStatus: (): Promise<{ enabled: boolean; port: number; requestedPort?: number; running: boolean; toolCount: number; portNote?: string | null }> =>
+  /** listeningSince / earlyAgents:MCP 开始监听时回头看进程表的结果,见 shared/agent-processes.ts */
+  mcpStatus: (): Promise<{
+    enabled: boolean
+    port: number
+    requestedPort?: number
+    running: boolean
+    toolCount: number
+    portNote?: string | null
+    listeningSince?: number | null
+    earlyAgents?: EarlyAgent[]
+  }> =>
     window.memorysql.invoke('mcp-server:status') as Promise<{
       enabled: boolean
       port: number
@@ -255,6 +347,8 @@ export const api = {
       running: boolean
       toolCount: number
       portNote?: string | null
+      listeningSince?: number | null
+      earlyAgents?: EarlyAgent[]
     }>,
   /**
    * 立刻重启 MCP 监听。
@@ -277,18 +371,24 @@ export const api = {
     scope?: 'global' | 'project'
     projectId?: number | null
     locked?: boolean
+    tier?: MemoryTier
+    topicKey?: string | null
+    supersedesId?: number | null
   }): Promise<{ id: number }> =>
     window.memorysql.invoke('memory-core:save', input) as Promise<{ id: number }>,
   memoriesDelete: (id: number): Promise<{ ok: boolean }> =>
     window.memorysql.invoke('memory-core:delete', { id }) as Promise<{ ok: boolean }>,
   memoriesSetStatus: (id: number, status: string): Promise<{ ok: boolean }> =>
     window.memorysql.invoke('memory-core:setStatus', { id, status }) as Promise<{ ok: boolean }>,
-  memoriesDetectConflicts: (): Promise<{
+  memoriesDetectConflicts: (opts?: {
+    scope?: 'all' | 'global' | 'project'
+    projectId?: number | null
+  }): Promise<{
     ok: boolean
     message: string
     conflicts: Array<{ aId: number; bId: number; reason: string; aExcerpt: string; bExcerpt: string }>
   }> =>
-    window.memorysql.invoke('memory-core:detectConflicts') as Promise<{
+    window.memorysql.invoke('memory-core:detectConflicts', opts ?? {}) as Promise<{
       ok: boolean
       message: string
       conflicts: Array<{ aId: number; bId: number; reason: string; aExcerpt: string; bExcerpt: string }>
@@ -301,6 +401,7 @@ export const api = {
     dims?: number
     rows?: number
     runtimeMissing?: boolean
+    modelMissing?: boolean
   }> =>
     window.memorysql.invoke('semantic-search:status') as Promise<{
       enabled: boolean
@@ -310,6 +411,21 @@ export const api = {
       dims?: number
       rows?: number
       runtimeMissing?: boolean
+      modelMissing?: boolean
+    }>,
+  semanticDownloadModel: (): Promise<{
+    ok: boolean
+    message?: string
+    source?: string
+    downloaded?: string[]
+    modelDir?: string
+  }> =>
+    window.memorysql.invoke('semantic-search:downloadModel') as Promise<{
+      ok: boolean
+      message?: string
+      source?: string
+      downloaded?: string[]
+      modelDir?: string
     }>,
   semanticInstallRuntime: (): Promise<{ ok: boolean; message?: string; available?: boolean; version?: string }> =>
     window.memorysql.invoke('semantic-search:installRuntime') as Promise<{
@@ -333,12 +449,12 @@ export const api = {
     window.memorysql.invoke('summarizer-llm:getConfig') as Promise<Record<string, unknown>>,
   llmSetConfig: (patch: Record<string, unknown>): Promise<{ ok: boolean }> =>
     window.memorysql.invoke('summarizer-llm:setConfig', patch) as Promise<{ ok: boolean }>,
-  llmListModels: (): Promise<{ ok: boolean; models?: string[]; message?: string }> =>
-    window.memorysql.invoke('summarizer-llm:listModels') as Promise<{
-      ok: boolean
-      models?: string[]
-      message?: string
-    }>,
+  llmListModels: (
+    cfg?: Record<string, unknown>
+  ): Promise<{ ok: true; models: string[] } | { ok: false; message: string }> =>
+    window.memorysql.invoke('summarizer-llm:listModels', cfg) as Promise<
+      { ok: true; models: string[] } | { ok: false; message: string }
+    >,
   llmTestConnection: (cfg?: Record<string, unknown>): Promise<{ ok: boolean; message: string; ms?: number }> =>
     window.memorysql.invoke('summarizer-llm:testConnection', cfg) as Promise<{
       ok: boolean
@@ -393,6 +509,16 @@ export const api = {
       user: { file: string; existed: boolean } | null
       evidence: string
       note?: string
+      error?: string
+    }>,
+  rulesRemove: (
+    agent: string,
+    projectDir?: string
+  ): Promise<{ ok: boolean; removed: string[]; skipped: string[]; error?: string }> =>
+    window.memorysql.invoke('memorysql:host:rulesRemove', { agent, projectDir }) as Promise<{
+      ok: boolean
+      removed: string[]
+      skipped: string[]
       error?: string
     }>,
   rulesWrite: (
