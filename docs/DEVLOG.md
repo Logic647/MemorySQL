@@ -4,6 +4,15 @@
 
 ---
 
+## 2027-01-01 · 社区 PR #3159 rebase 解冲突：插件版本定为 0.9.5
+
+- **冲突原因**：PR #3159（原 0.9.3，基于 main `e23fc2f`）提出后，上游 main 于 2026-12-31 合入两个页面安全提交 —— `ed3e0e39`（18 个带页面服务插件补 `frame-ancestors` CSP，memorysql 0.9.2→0.9.3）与 `703b4b1c`（`wails.localhost` 仅 Windows 放行，memorysql 0.9.3→0.9.4），并改了 `service.mjs`/`test/service.test.mjs` 的 CSP 断言；我们的分支也改了版本号与同文件，GitHub 显示 `mergeable_state: dirty`。
+- **解决**：fork 分支 `Logic647/plugins` 的 `memorysql-0.9.3-v2` rebase 到最新上游 main `a221bbf3`，提交 `e0fa9ec5`；唯一冲突 `packages/memorysql/package.json` 取上游版本线并顺延为 **0.9.5**（0.9.3/0.9.4 已被上游安全修复占用），保留我们的同步功能描述；`service.mjs`、`test/service.test.mjs` 自动合并同时保留上游 CSP 修复与新增同步路由/断言。PR 恢复 `mergeable: true`，CI 重跑。
+- **同步**：`magpiebranch` 提交 `bce625c` 把 `magpie-plugin/` 同步为 0.9.5 + 上游 CSP 修复（`docs/magpie-plugin.md` 版本引用同步）；`node --test` **94（93 pass/1 skip）**、Bun 1.4.5 同（15 文件）；`scripts/check.mjs memorysql`：ports/framing/page icons 通过。
+- **文档**：`AGENTS.md`、`docs/releases/v0.8.2-notes.md` 的插件版本引用改为 0.9.5；GitHub Release v0.8.2 正文两处 0.9.3 也已通过 API 更正为 0.9.5。
+
+---
+
 ## 2026-12-26 · v0.8.2 发版(会话详情折叠思考/工具调用 + 捕获模型思考 + 截断自动提额 + 应用↔插件双向记忆同步)
 
 - **GitHub Release**:https://github.com/Logic647/MemorySQL/releases/tag/v0.8.2 (tag `5c1b531`,**20 资产**,mac 双架构 `latest-mac.yml` 合并后 811B、`VERIFY OK`)。
