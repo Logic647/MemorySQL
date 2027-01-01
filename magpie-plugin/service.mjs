@@ -55,9 +55,10 @@ const STATIC = new Map([
 
 function securityHeaders(res, port) {
   const origin = `http://127.0.0.1:${port}`
-  // 不设 frame-ancestors：magpie 的插件页是 sandbox iframe，带路页会
-  // location.replace 到本服务；'none' 会让 magpie 窗口里整个页面被浏览器拒绝
-  // （实机症状：插件页打不开）。API 仍靠每次启动的随机 token + Host/Origin 校验。
+  // frame-ancestors 只放行 magpie 自己的窗口：macOS / Linux 桌面是 wails:，Windows 是
+  // http://wails.localhost，浏览器里是回环地址。不能写 'none'，magpie 的插件页就是
+  // iframe，会整页打不开；也不能不写，页面里带着 token，任何网站都能把它透明地盖在
+  // 自己页面上骗人点击。
   res.setHeader('content-security-policy', [
     `default-src 'self' ${origin}`,
     `script-src 'self' ${origin}`,
@@ -65,7 +66,8 @@ function securityHeaders(res, port) {
     `img-src 'self' data: ${origin}`,
     `connect-src 'self' ${origin}`,
     "base-uri 'none'",
-    "form-action 'none'"
+    "form-action 'none'",
+    `frame-ancestors 'self' http://127.0.0.1:* http://localhost:* ${process.platform === "win32" ? "http://wails.localhost:*" : "wails:"}`
   ].join('; '))
   res.setHeader('referrer-policy', 'no-referrer')
   res.setHeader('x-content-type-options', 'nosniff')

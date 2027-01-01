@@ -28,7 +28,9 @@ test('页面服务：状态/项目/静态页/token/CORS/来源校验', async (t)
   // magpie 的插件页是 sandbox iframe，带路页会导航到本服务；frame-ancestors 'none'
   // 会让整个页面被浏览器拒绝（实机症状：插件页打不开）。
   const csp = page.headers.get('content-security-policy') ?? ''
-  assert.ok(!/frame-ancestors/i.test(csp), 'CSP 不能禁止被 magpie 的 iframe 嵌入')
+  // 但只放行 magpie 自己的窗口：不写或写 * 的话，任何网站都能把带 token 的页面盖在自己页面上骗人点击。
+  // wails.localhost 只有在 Windows 上才是 magpie 的窗口，其他系统上谁都能冒用。
+  assert.equal(csp.split('; ').find((d) => d.startsWith('frame-ancestors ')), `frame-ancestors 'self' http://127.0.0.1:* http://localhost:* ${process.platform === "win32" ? "http://wails.localhost:*" : "wails:"}`)
   assert.match(csp, /connect-src 'self' http:\/\/127\.0\.0\.1:/)
   const html = await page.text()
   assert.match(html, /MemorySQL/)

@@ -209,7 +209,7 @@ journal/synchronous/foreign_keys，`busy_timeout=500ms`；导入关闭时状态�
    「导入所选」、应用数据目录输入与状态行）；列表默认跨全部项目（记忆页没有「当前
    项目」概念，最多 50 场）。app 后端模式没有内置 `ui`，该区块不显示。
 
-### 3.4.2 与应用双向同步记忆(可选，0.9.3)
+### 3.4.2 与应用双向同步记忆(可选，0.9.5)
 
 内置存储与应用（桌面版）的记忆/交接卡**双向**合并：
 
@@ -374,9 +374,9 @@ schema 一改就漂移。app 模式走 MCP 契约；embedded 模式用自己的�
 
 ## 6. 验证
 
-2026-12-26（与应用双向记忆同步，0.9.3）：
+2026-12-26（与应用双向记忆同步；社区版最终定为 0.9.5，0.9.3/0.9.4 已被上游页面 CSP 安全修复占用）：
 
-- 插件：schema v6 迁移/回填/触发器、导出（墓碑/状态归一/项目/设备 ID）、合并（新增/LWW/同毫秒破平/墓碑保护/内容认领 uid/项目路径/交接卡）、`exchangeWithApp` 真实 HTTP 假应用、`createEmbeddedBackend` 开关/立即同步/写入推送、页面路由；`node --test` **95 项（94 pass / 1 skip）**；Bun 测试见 CI。
+- 插件：schema v6 迁移/回填/触发器、导出（墓碑/状态归一/项目/设备 ID）、合并（新增/LWW/同毫秒破平/墓碑保护/内容认领 uid/项目路径/交接卡）、`exchangeWithApp` 真实 HTTP 假应用、`createEmbeddedBackend` 开关/立即同步/写入推送、页面路由；`node --test` **94 项（93 pass / 1 skip）**；Bun 1.4.5 同（93 pass / 1 skip，15 文件）。
 - 应用：`test/memory-sync.test.ts` 7 条 + `test/memory-sync-http.test.ts` 端点；全套 vitest **992 passed / 7 skipped**；并与插件侧临时联调（应用 MemorySync ⇄ 插件 backend，HTTP 真连接）验证记忆/交接卡双向、归档/恢复、应用修改拉回插件。
 - 实机联调未做（需重编译应用并重启 magpie）；覆盖按单测 + 临时端到端。
 
